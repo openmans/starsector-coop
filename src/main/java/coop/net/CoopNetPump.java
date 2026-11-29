@@ -12490,40 +12490,103 @@ public class CoopNetPump implements EveryFrameScript {
         return liveCombatClient;
     }
 
-    private coop.combat.live.CoopLiveCombatAuthority.Transport liveCombatTransport() {
+    /**
+     * The live-combat transport. Package-private rather than private so the routing tests can drive
+     * it against {@code RecordingNetService}: "addressed" versus "broadcast" is decided right here,
+     * and that decision is the one thing R5-2 M1 has to prove.
+     */
+    coop.combat.live.CoopLiveCombatAuthority.Transport liveCombatTransport() {
         return new coop.combat.live.CoopLiveCombatAuthority.Transport() {
             @Override
             public void sendTcp(CoopMessages.Type type, String body) {
-                if (!service.isConnected() || body == null) {
-                    return;
-                }
-                CoopMessages.Message msg = buildLiveCombatMessage(type, body);
-                if (msg == null) {
-                    return;
-                }
-                String targetPeer = liveCombatSession.partnerPlayerId();
-                if (service.role() == CoopConnectionRole.HOST
-                        && targetPeer != null && !targetPeer.isBlank()) {
-                    service.sendTo(targetPeer, msg);
-                } else {
-                    service.send(msg);
-                }
+                sendLiveCombatTcp("", type, body);
+            }
+
+            @Override
+            public void sendTcp(String peerId, CoopMessages.Type type, String body) {
+                sendLiveCombatTcp(peerId, type, body);
             }
 
             @Override
             public void sendUdp(CoopMessages.Type type, String body, long nowMillis) {
-                if (!service.isConnected() || body == null) {
-                    return;
-                }
-                long epoch = ++liveCombatUdpEpoch;
-                String token = sessionToken();
-                String sender = localSenderToken();
-                CoopMessages.DatagramSection section =
-                        new CoopMessages.DatagramSection(epoch, nowMillis, 0, body);
-                String wire = CoopMessages.datagram(token, sender, type, java.util.List.of(section));
-                sendStateDatagram(wire);
+                sendLiveCombatUdp("", type, body, nowMillis);
+            }
+
+            @Override
+            public void sendUdp(String peerId, CoopMessages.Type type, String body, long nowMillis) {
+                sendLiveCombatUdp(peerId, type, body, nowMillis);
             }
         };
+    }
+
+    /**
+     * A blank {@code peerId} is the pre-R5 1:1 path verbatim: on a host, {@code sendTo} the partner
+     * when its id is known, otherwise {@code send} (the socket decides). A named peer is a real
+     * unicast through the same {@link CoopNetService#sendTo} a kick uses, so no other client
+     * receives the frame.
+     */
+    private void sendLiveCombatTcp(String peerId, CoopMessages.Type type, String body) {
+        if (!service.isConnected() || body == null) {
+            return;
+        }
+        CoopMessages.Message msg = buildLiveCombatMessage(type, body);
+        if (msg == null) {
+            return;
+        }
+        String targetPeer = peerId == null || peerId.isBlank()
+                ? liveCombatSession.partnerPlayerId() : peerId.trim();
+        if (service.role() == CoopConnectionRole.HOST
+                && targetPeer != null && !targetPeer.isBlank()) {
+            service.sendTo(targetPeer, msg);
+        } else {
+            service.send(msg);
+        }
+    }
+
+    /** UDP half of {@link #sendLiveCombatTcp}: blank peer keeps the 1:1 broadcast, else unicast. */
+    private void sendLiveCombatUdp(String peerId, CoopMessages.Type type, String body, long nowMillis) {
+        if (!service.isConnected() || body == null) {
+            return;
+        }
+        long epoch = ++liveCombatUdpEpoch;
+        String token = sessionToken();
+        String sender = localSenderToken();
+        CoopMessages.DatagramSection section =
+                new CoopMessages.DatagramSection(epoch, nowMillis, 0, body);
+        String wire = CoopMessages.datagram(token, sender, type, java.util.List.of(section));
+        if (peerId == null || peerId.isBlank()) {
+            sendStateDatagram(wire);
+        } else {
+            sendStateDatagramTo(peerId.trim(), wire);
+        }
+    }
+
+    /**
+     * Unicast form of {@link #sendStateDatagram}: the same size budget and the same TCP fallback,
+     * but only the named peer's queue is fed. The oversized escalation keeps using the broadcast
+     * helper because it has no addressed {@code STATE_DATAGRAM} form yet; it is the rare path and
+     * reads the same on both peers.
+     */
+    private void sendStateDatagramTo(String peerId, String datagram) {
+        if (datagram == null) {
+            return;
+        }
+        if (peerId == null || peerId.isBlank() || service.role() != CoopConnectionRole.HOST) {
+            sendStateDatagram(datagram);
+            return;
+        }
+        if (!stateStreamFallbackActive) {
+            int bytes = CoopMessages.utf8Length(datagram);
+            if (bytes <= service.datagramPlaintextBudget()) {
+                service.sendDatagramTo(peerId, datagram);
+                return;
+            }
+            escalateOversizedDatagram(datagram, bytes);
+            return;
+        }
+        wiretap.recordSend(datagram, datagram.getBytes(java.nio.charset.StandardCharsets.UTF_8).length);
+        service.sendTo(peerId, CoopMessages.stateDatagram(sessionState.sessionId(), service.nextSeq(),
+                clockMillis.getAsLong(), datagram));
     }
 
     private CoopMessages.Message buildLiveCombatMessage(CoopMessages.Type type, String body) {

@@ -12,9 +12,12 @@ import coop.combat.live.CoopCombatNetCodec.ShipSpawn;
 import coop.combat.live.CoopCombatNetCodec.ShipStateBatch;
 
 import java.util.ArrayDeque;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Thread-safe session state and bounded inbound buffers shared between campaign networking
@@ -103,6 +106,14 @@ public final class CoopLiveCombatSession {
     // Authority inbound events from client (PILOT_SWITCH, PAUSE, etc.)
     private final Deque<CombatEvent> authorityInboundEvents = new ArrayDeque<>();
 
+    /**
+     * R5-2 M1: every client this battle serves, in registration order. A 1:1 battle has exactly one
+     * entry - the partner - so code that used to read {@link #partnerPlayerId} can read this set
+     * instead and stay correct. Nothing in the live-combat path drives more than that entry yet;
+     * the N-pilot assignment (per-client ships and inputs) is the next step.
+     */
+    private final Set<String> clientPlayerIds = new LinkedHashSet<>();
+
     // Per-ship desired pilot assignment map (partnerPlayerId -> netId)
     private final Map<String, Integer> pilotShipByPlayer = new HashMap<>();
 
@@ -124,9 +135,54 @@ public final class CoopLiveCombatSession {
 
     /** Authority-side flag: partner accepted {@code JOIN_LIVE_COMBAT} for the upcoming engagement. */
     public synchronized void armAuthorityForPartner(String partnerId, String partnerName) {
+        String previousPartner = this.partnerPlayerId;
         this.partnerPlayerId = partnerId == null ? "" : partnerId.trim();
         this.partnerDisplayName = partnerName == null || partnerName.isBlank() ? "Partner" : partnerName.trim();
+        // Keep the client set and the single partner field in step: a re-arm for a different guest
+        // must not leave the previous one listed as a live client.
+        if (!previousPartner.isEmpty() && !previousPartner.equals(this.partnerPlayerId)) {
+            clientPlayerIds.remove(previousPartner);
+        }
+        if (!this.partnerPlayerId.isEmpty()) {
+            clientPlayerIds.add(this.partnerPlayerId);
+        }
         this.liveCombatRequestedForNextBattle = true;
+    }
+
+    /**
+     * Registers another client for this battle (R5-2 M1). Blank ids are ignored; returns whether the
+     * set actually changed, so a repeated {@code JOIN} is not mistaken for a new participant.
+     */
+    public synchronized boolean addClient(String playerId) {
+        String id = playerId == null ? "" : playerId.trim();
+        return !id.isEmpty() && clientPlayerIds.add(id);
+    }
+
+    /**
+     * Forgets a client that left, was kicked, or whose link died, together with the ship it was
+     * assigned to: an id that no longer takes part must not keep a seat in {@link #pilots()}.
+     */
+    public synchronized boolean removeClient(String playerId) {
+        String id = playerId == null ? "" : playerId.trim();
+        if (id.isEmpty()) {
+            return false;
+        }
+        pilotShipByPlayer.remove(id);
+        return clientPlayerIds.remove(id);
+    }
+
+    /** Immutable snapshot of the client ids, in registration order. */
+    public synchronized Set<String> clients() {
+        return Collections.unmodifiableSet(new LinkedHashSet<>(clientPlayerIds));
+    }
+
+    /**
+     * Immutable snapshot of the desired pilot assignments ({@code playerId -> ship netId}). This is
+     * the map a per-client AI will read; {@link #setPilotedShipNetId(int)} still fills the single
+     * partner entry exactly as before.
+     */
+    public synchronized Map<String, Integer> pilots() {
+        return Collections.unmodifiableMap(new HashMap<>(pilotShipByPlayer));
     }
 
     public synchronized boolean isAuthorityArmed() {
@@ -155,6 +211,10 @@ public final class CoopLiveCombatSession {
         clearQueuesLocked();
         this.role = Role.CLIENT;
         this.battleId = init.battleId();
+        // A client has no clients of its own: the only remote participant is the authority, which
+        // stays in partnerPlayerId. Leaving a stale authority-side roster here would make
+        // clients() lie after a role flip in the same pump.
+        this.clientPlayerIds.clear();
         this.partnerPlayerId = authorityPlayerId == null ? "" : authorityPlayerId.trim();
         this.partnerDisplayName = init.authorityName().isEmpty() ? "Partner" : init.authorityName();
         this.pendingClientInit = init;
@@ -183,6 +243,11 @@ public final class CoopLiveCombatSession {
         return activeClientInit;
     }
 
+    /**
+     * Seats the currently driven ship on the partner's seat and mirrors it into {@link #pilots()}.
+     * The single {@code pilotedShipNetId} is what the 1:1 client reads; the map is what a per-client
+     * assignment (R5-2 M2) will read. Both are written here so neither can drift from the other.
+     */
     public synchronized void setPilotedShipNetId(int netId) {
         this.pilotedShipNetId = netId;
         if (!partnerPlayerId.isEmpty() && netId > 0) {
@@ -338,6 +403,7 @@ public final class CoopLiveCombatSession {
         remotePaused = false;
         pausedByName = "";
         pilotShipByPlayer.clear();
+        clientPlayerIds.clear();
         clearQueuesLocked();
     }
 

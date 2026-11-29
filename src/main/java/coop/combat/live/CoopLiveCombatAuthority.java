@@ -64,11 +64,28 @@ public final class CoopLiveCombatAuthority {
     /** ~1.3 Hz set-difference of tracked netIds against {@code engine.getShips()}. */
     private static final long REMOVAL_SWEEP_INTERVAL_MILLIS = 750L;
 
-    /** Transport seam decoupled from {@code CoopNetPump} for clean unit testing. */
+    /**
+     * Transport seam decoupled from {@code CoopNetPump} for clean unit testing.
+     *
+     * <p>The two-argument forms are the 1:1 wire exactly as it always was ("to the partner"). The
+     * addressed overloads (R5-2 M1) let a caller name the peer; their default bodies delegate to the
+     * broadcast form, so every existing transport - including every test fake - keeps working
+     * unchanged, and the pump is the only place that turns an id into a real unicast.
+     */
     public interface Transport {
         void sendTcp(CoopMessages.Type type, String body);
 
         void sendUdp(CoopMessages.Type type, String body, long nowMillis);
+
+        /** Sends {@code body} to {@code peerId} only. Defaults to the 1:1 broadcast form. */
+        default void sendTcp(String peerId, CoopMessages.Type type, String body) {
+            sendTcp(type, body);
+        }
+
+        /** Sends {@code body} to {@code peerId} only. Defaults to the 1:1 broadcast form. */
+        default void sendUdp(String peerId, CoopMessages.Type type, String body, long nowMillis) {
+            sendUdp(type, body, nowMillis);
+        }
     }
 
     private static final class TrackedProj {
@@ -136,6 +153,16 @@ public final class CoopLiveCombatAuthority {
     }
 
     public void onFrame(CombatEngineAPI engine, Set<String> partnerFleetMemberIds, long nowMillis) {
+        onFrame(engine, memberIdsByPlayer(partnerFleetMemberIds), nowMillis);
+    }
+
+    /**
+     * R5-2 M1: the same frame, but with every remote player's fleet members. Ownership of a spawned
+     * ship is decided per member id, so with two clients each gets its own {@code ownerPlayerId}
+     * instead of one shared "partner". Only discovery/ownership is per-player here: the pilot seat
+     * (and therefore the input stream) is still the single 1:1 one until M2.
+     */
+    public void onFrame(CombatEngineAPI engine, Map<String, Set<String>> memberIdsByPlayer, long nowMillis) {
         if (engine == null || session.role() != CoopLiveCombatSession.Role.AUTHORITY) {
             return;
         }
@@ -144,7 +171,7 @@ public final class CoopLiveCombatAuthority {
         try {
             // 1. Discover any new ships/fighters/modules & assign netIds
             List<ShipAPI> allShips = engine.getShips();
-            List<ShipSpawn> newSpawns = discoverNewShips(battleId, allShips, partnerFleetMemberIds);
+            List<ShipSpawn> newSpawns = discoverNewShips(battleId, allShips, memberIdsByPlayer);
 
             // 2. First frame: send COMBAT_INIT before COMBAT_SPAWN
             if (!initialized) {
@@ -259,8 +286,21 @@ public final class CoopLiveCombatAuthority {
         activeRemoteAI = null;
     }
 
-    private List<ShipSpawn> discoverNewShips(String battleId, List<ShipAPI> allShips,
-                                             Set<String> partnerFleetMemberIds) {
+    /**
+     * Lifts the 1:1 argument into the N-owner shape without changing its meaning: one non-empty set
+     * becomes exactly one entry keyed by the partner, and an empty set becomes no owners at all -
+     * which is what {@code partnerFleetMemberIds == null || isEmpty} already did.
+     */
+    private Map<String, Set<String>> memberIdsByPlayer(Set<String> partnerFleetMemberIds) {
+        if (partnerFleetMemberIds == null || partnerFleetMemberIds.isEmpty()) {
+            return Map.of();
+        }
+        return Map.of(session.partnerPlayerId(), partnerFleetMemberIds);
+    }
+
+    /** Package-private so ownership can be pinned without an engine; see the multi-client test. */
+    List<ShipSpawn> discoverNewShips(String battleId, List<ShipAPI> allShips,
+                                     Map<String, Set<String>> memberIdsByPlayer) {
         if (allShips == null || allShips.isEmpty()) {
             return List.of();
         }
@@ -276,16 +316,26 @@ public final class CoopLiveCombatAuthority {
 
             FleetMemberAPI member = ship.getFleetMember();
             String memberId = member != null && member.getId() != null ? member.getId() : "";
-            // Only the partner's mirror ships count. `ship.isAlly()` is true for the fight owner's
-            // own fleet as well, so using it as an OR made every friendly ship "the partner's" and
-            // the pilot pick landed on the owner's flagship.
-            boolean isPartnerShip = !ship.isFighter() && ship.getOwner() == 0
-                    && partnerFleetMemberIds != null && !partnerFleetMemberIds.isEmpty()
-                    && partnerFleetMemberIds.contains(memberId);
-            if (isPartnerShip) {
+            // Only a mirror ship of some remote player counts. `ship.isAlly()` is true for the fight
+            // owner's own fleet as well, so using it as an OR made every friendly ship "the
+            // partner's" and the pilot pick landed on the owner's flagship. With more than one
+            // remote player the member id decides whose ship this is; the first owner that lists it
+            // wins, and the owners' iteration order is the caller's (registration order in the pump).
+            boolean remoteOwned = false;
+            String ownerPlayerId = "";
+            if (!ship.isFighter() && ship.getOwner() == 0 && memberIdsByPlayer != null) {
+                for (Map.Entry<String, Set<String>> entry : memberIdsByPlayer.entrySet()) {
+                    Set<String> memberIds = entry.getValue();
+                    if (memberIds != null && !memberIds.isEmpty() && memberIds.contains(memberId)) {
+                        remoteOwned = true;
+                        ownerPlayerId = entry.getKey() == null ? "" : entry.getKey();
+                        break;
+                    }
+                }
+            }
+            if (remoteOwned) {
                 partnerOwnedShipNetIds.add(netId);
             }
-            String ownerPlayerId = isPartnerShip ? session.partnerPlayerId() : "";
 
             int parentNetId = 0;
             boolean isModule = ship.isStationModule() && ship.getParentStation() != null;

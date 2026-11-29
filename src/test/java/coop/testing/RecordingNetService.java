@@ -83,6 +83,13 @@ public class RecordingNetService extends CoopNetService {
     /** Datagrams that went out over the real UDP path (Phase 20.1 M2 fallback tests). */
     public final List<String> datagrams = new ArrayList<>();
 
+    /**
+     * R5-2 M1: sender ids handed to {@link #sendDatagramTo}. The base class falls back to a
+     * broadcast when it cannot resolve the id (there are no real peers here), so without this
+     * override a unicast live-combat tick would look exactly like a broadcast one.
+     */
+    public final List<String> datagramTargets = new ArrayList<>();
+
     /** Datagrams a test wants {@link #pollDatagram()} to return. */
     public final Queue<String> inboundDatagrams = new ArrayDeque<>();
 
@@ -240,6 +247,13 @@ public class RecordingNetService extends CoopNetService {
 
     @Override
     public void sendDatagram(String payload) {
+        datagrams.add(payload);
+    }
+
+    /** R5-2 M1: records the unicast target as well as the payload. */
+    @Override
+    public void sendDatagramTo(String senderId, String payload) {
+        datagramTargets.add(senderId);
         datagrams.add(payload);
     }
 
