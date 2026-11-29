@@ -7,6 +7,7 @@ import com.fs.starfarer.api.campaign.listeners.CampaignInputListener;
 import com.fs.starfarer.api.campaign.listeners.CampaignUIRenderingListener;
 import com.fs.starfarer.api.combat.ViewportAPI;
 import com.fs.starfarer.api.input.InputEventAPI;
+import com.fs.starfarer.api.util.Misc;
 import coop.config.CoopOptionsRegistry;
 import coop.config.CoopOptionsStore;
 import coop.net.CoopNetPump;
@@ -86,6 +87,24 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
     /** The vanilla UI font. */
     static final String FONT_PATH = "graphics/fonts/insignia15LTaa.fnt";
 
+    /** Padding inside the ally economy box, in UI-coordinate pixels. */
+    static final float PANEL_PAD_X = 8f;
+    static final float PANEL_PAD_Y = 6f;
+    /** Gap between the last HUD row and the panel's nearest edge. */
+    static final float PANEL_GAP = 6f;
+    /** Fill alpha of the panel; the engine's panel colour at full opacity hides the map under it. */
+    static final float PANEL_FILL_ALPHA = 0.88f;
+    /** Border alpha: the engine's highlight used as a hairline, not as a frame. */
+    static final float PANEL_EDGE_ALPHA = 0.35f;
+
+    /**
+     * Fallbacks for {@code Misc.getPanelBGColor()} / {@code Misc.getHighlightColor()}. Only reached
+     * when the settings object is absent or the lookup throws — see {@link CoopColors} for why the
+     * vanilla class is never touched without a game.
+     */
+    static final Color PANEL_BG_FALLBACK = new Color(8, 12, 18);
+    static final Color HIGHLIGHT_FALLBACK = new Color(120, 190, 255);
+
     /** Wall-clock throttle: the link state is re-read at most this often, not once per frame. */
     private static final long REFRESH_INTERVAL_MILLIS = 100L;
 
@@ -159,6 +178,13 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
     private String cachedVoteBanner = "";
     /** Clickable top-center prompt shown when the player closed the spectator window while partner is still in a dialog. */
     private String cachedRejoinBanner = "";
+    /**
+     * The ally economy box, already laid out line by line by {@link CoopAllyEconomy#format}. Empty
+     * when there is no partner or the HUD is hidden, which is what keeps the box off a solo screen.
+     */
+    private java.util.List<String> cachedEconomyLines = java.util.List.of();
+    /** Log-once guard for a broken economy read, like {@link #statusFailureLogged}. */
+    private static boolean economyFailureLogged;
 
     private CoopLinkHud(CoopNetPump pump, CoopHudCorner corner) {
         this.pump = pump;
@@ -303,9 +329,13 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
 
         if (hiddenByOption
                 || (cachedLine.isEmpty() && cachedStatusLine.isEmpty()
-                        && cachedNetFaultLine.isEmpty() && cachedNoticeLine.isEmpty())) {
+                        && cachedNetFaultLine.isEmpty() && cachedNoticeLine.isEmpty()
+                        && cachedEconomyLines.isEmpty())) {
             return;
         }
+        // The first row's top edge, independent of any particular line's width: every stacked row
+        // below is placed relative to it, and so is the ally panel under the last one.
+        float firstRowY = anchor(corner, screenWidth, screenHeight, 0f, lineHeight).y();
         if (!cachedLine.isEmpty()) {
             float badgeWidth = font.width(cachedBadge);
             float totalWidth = font.width(cachedLine);
@@ -355,6 +385,96 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
             HudAnchor noticeAnchor = anchor(corner, screenWidth, screenHeight, noticeWidth, lineHeight);
             font.draw(cachedNoticeLine, noticeAnchor.x(),
                     rowY(corner, noticeAnchor.y(), lineHeight, row), NOTICE_COLOR);
+            row++;
+        }
+
+        if (!cachedEconomyLines.isEmpty()) {
+            drawEconomyPanel(screenWidth, firstRowY, lineHeight, row);
+        }
+    }
+
+    /**
+     * The ally economy box: the engine's panel colour under the engine's highlight hairline, the
+     * partner's name in the highlight colour, the readings in the ordinary text colour.
+     *
+     * <p>Geometry is {@link #panelBox} — pure, so the four corners are unit-testable without GL. The
+     * colours are the vanilla UI's own, guarded through {@link CoopColors#settingsPresent()} for the
+     * same reason every other engine colour in this mod is: touching {@code Misc} with no settings
+     * poisons the class for the rest of the JVM.
+     */
+    private void drawEconomyPanel(float screenWidth, float firstRowY, float lineHeight, int firstRow) {
+        float textWidth = 0f;
+        for (String line : cachedEconomyLines) {
+            textWidth = Math.max(textWidth, font.width(line));
+        }
+        PanelBox box = panelBox(corner, screenWidth, firstRowY, lineHeight, firstRow, textWidth,
+                cachedEconomyLines.size(), PANEL_PAD_X, PANEL_PAD_Y, PANEL_GAP);
+        Color panelBg = panelBackgroundColor();
+        Color edge = highlightColor();
+        CoopTitleScreenOverlay.drawRect(box.x(), box.y(), box.w(), box.h(),
+                panelBg.getRed() / 255f, panelBg.getGreen() / 255f, panelBg.getBlue() / 255f,
+                PANEL_FILL_ALPHA);
+        CoopTitleScreenOverlay.drawBorder(box.x(), box.y(), box.w(), box.h(),
+                edge.getRed() / 255f, edge.getGreen() / 255f, edge.getBlue() / 255f,
+                PANEL_EDGE_ALPHA);
+        float textTop = box.y() + box.h() - PANEL_PAD_Y;
+        for (int i = 0; i < cachedEconomyLines.size(); i++) {
+            font.draw(cachedEconomyLines.get(i), box.x() + PANEL_PAD_X,
+                    textTop - i * lineHeight, i == 0 ? edge : TEXT_COLOR);
+        }
+    }
+
+    /** The box's bottom-left corner and size in UI coordinates, for {@link CoopLinkHud#panelBox}. */
+    record PanelBox(float x, float y, float w, float h) {
+    }
+
+    /**
+     * Places the ally panel one {@code gap} away from the last HUD row, growing away from the screen
+     * edge exactly like the rows themselves: downward from a top corner, upward from a bottom one.
+     *
+     * <p>Pure and GL-free, like {@link #anchor} and {@link #rowY}, so the four placements are
+     * unit-testable.
+     *
+     * @param firstRow     index of the panel's first text row, in the same stacking {@link #rowY}
+     *                     uses for the HUD's own lines
+     * @param textWidth    the widest line in the box
+     * @param lineCount    how many lines the box holds
+     * @return the rectangle passed to the engine's quad draw (origin bottom-left, y up)
+     */
+    static PanelBox panelBox(CoopHudCorner corner, float screenWidth, float firstRowY,
+                             float lineHeight, int firstRow, float textWidth, int lineCount,
+                             float padX, float padY, float gap) {
+        CoopHudCorner effective = corner == null ? CoopHudCorner.DEFAULT : corner;
+        boolean top = effective == CoopHudCorner.TOP_LEFT || effective == CoopHudCorner.TOP_RIGHT;
+        boolean left = effective == CoopHudCorner.TOP_LEFT || effective == CoopHudCorner.BOTTOM_LEFT;
+        float w = textWidth + padX * 2f;
+        float h = Math.max(0, lineCount) * lineHeight + padY * 2f;
+        float rowTop = rowY(effective, firstRowY, lineHeight, firstRow);
+        float y = top ? rowTop - gap - h : rowTop + gap;
+        float x = left ? SIDE_MARGIN : screenWidth - SIDE_MARGIN - w;
+        return new PanelBox(x, y, w, h);
+    }
+
+    /**
+     * The panel's fill. This API build exposes no {@code Misc.getPanelBGColor()} (checked with
+     * {@code javap} against {@code starfarer.api.jar}), so the engine's panel shade is spelled out —
+     * the same dark navy the mod's own dialogs use, which is what the vanilla panels read as at this
+     * opacity. {@code Misc.renderQuad} would take a colour, not make one.
+     */
+    private static Color panelBackgroundColor() {
+        return PANEL_BG_FALLBACK;
+    }
+
+    /** {@code Misc.getHighlightColor()} behind the same guard; the panel's heading and hairline. */
+    private static Color highlightColor() {
+        if (!CoopColors.settingsPresent()) {
+            return HIGHLIGHT_FALLBACK;
+        }
+        try {
+            Color color = Misc.getHighlightColor();
+            return color == null ? HIGHLIGHT_FALLBACK : color;
+        } catch (RuntimeException | LinkageError ex) {
+            return HIGHLIGHT_FALLBACK;
         }
     }
 
@@ -436,6 +556,26 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
         cachedNoticeLine = CoopHudNotice.current(now);
         cachedVoteBanner = pump.dialogVoteBanner(now);
         cachedRejoinBanner = pump.dialogSpectatorRejoinBanner();
+        refreshEconomyPanel(now);
+    }
+
+    /**
+     * The ally economy box. Its own {@code catch}, like the status row: a broken economy read must
+     * blank one box rather than trip the render catch that turns the whole HUD off for the session.
+     * The panel's own staleness rule ("no data" after five seconds) is applied inside
+     * {@link CoopAllyEconomy#format}, against the same clock the tick just read.
+     */
+    private void refreshEconomyPanel(long now) {
+        try {
+            cachedEconomyLines = CoopAllyEconomy.format(pump.allyEconomy(), now, separator);
+        } catch (Throwable ex) {
+            cachedEconomyLines = java.util.List.of();
+            if (!economyFailureLogged) {
+                economyFailureLogged = true;
+                CoopLog.warn(CoopLinkHud.class,
+                        "Coop ally economy panel could not be read; drawing the HUD without it", ex);
+            }
+        }
     }
 
     /**

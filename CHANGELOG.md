@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.48 (the partner's supplies, fuel and cargo on a small panel)
+
+- **A small panel under the COOP line shows the partner's economy**: supplies and their daily drain,
+  fuel with its maximum and the per-light-year cost, and cargo fill with the percentage. The numbers
+  come from the game itself - `getCargo().getCommodityQuantity`, `getFuel()/getMaxFuel()`,
+  `getSpaceUsed()/getMaxCapacity()` and `getLogistics().getTotalSuppliesPerDay()` - so they always
+  match what the partner sees in their own HUD.
+- Starsector has no fuel-per-day: the panel shows fuel per light year, which is the game's own
+  measure, instead of inventing a daily figure.
+- Both sides send a sample every two seconds over a new `ALLY_ECONOMY` message; a frame with no
+  numbers draws nothing, and a sample older than five seconds reads `нет данных` rather than showing
+  stale figures as if they were live. No partner, no panel.
+- Tests: 29 new, 5 037 total.
+
 ## 0.2.47 (a pause that cannot stick, a spectator window you can close, and why the world stopped)
 
 - **The screen pause is heartbeated.** A guest used to forward its screen level only when it changed,

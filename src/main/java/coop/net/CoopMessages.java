@@ -423,7 +423,24 @@ public final class CoopMessages {
          * connection that no longer exists, and comparing it after the resume would report the
          * resume's own rebroadcast window as a desync.
          */
-        WORLD_FINGERPRINT
+        WORLD_FINGERPRINT,
+        /**
+         * Ally economy panel: both directions, every ~2 s while a gameplay session is live, each
+         * side's own campaign fleet priced in supplies, fuel and holds — see
+         * {@code coop.ui.CoopAllyEconomy} for the panel it feeds.
+         *
+         * <p>Body: {@code supplies|suppliesPerDay|fuel|fuelMax|fuelPerLightYear|cargoUsed|cargoMax},
+         * floats with a dot in quoted strings like every other Phase 12 body. Starsector has no
+         * "fuel per day", so the honest game metric is used instead: fuel burned per light year
+         * ({@code FleetLogisticsAPI.getFuelCostPerLightYear()}).
+         *
+         * <p><b>Purely cosmetic, and losing one costs a panel refresh.</b> Not on
+         * {@link #isReliableOneShot} (the producer sends another one two seconds later), never
+         * coalesced, and it does not survive the drop edge: a sample taken before the socket died
+         * describes a fleet the resume is about to re-describe anyway. A peer built before this type
+         * existed cannot name it and drops the frame — no panel, no error.
+         */
+        ALLY_ECONOMY
     }
 
     /**
@@ -525,6 +542,9 @@ public final class CoopMessages {
                   // R4-2: a periodic sample, superseded by the next one in 30 s. Replaying a stale
                   // sample after a resume would describe a world that has already moved on.
                   WORLD_FINGERPRINT,
+                  // Ally economy: another sample arrives in two seconds, and the panel it feeds
+                  // already declares anything older than five seconds "no data".
+                  ALLY_ECONOMY,
                   PING, PONG, UDP_PROBE, PATH_PROBE -> false;
         };
     }
@@ -3121,6 +3141,108 @@ public final class CoopMessages {
                 payload.requiredString("rep"),
                 payload.requiredString("npc"));
         return new WorldFingerprint(fingerprint, payload.optionalString("systemId", ""));
+    }
+
+    /**
+     * Ally economy sample: the sender's own campaign fleet, in the four numbers a player actually
+     * watches — supplies on hand and how fast they are going, fuel against the tank, and how full
+     * the holds are.
+     *
+     * <p>Floats travel as quoted strings, the way every Phase 12 body writes them: {@code CoopJson}
+     * renders a bare {@code Float} through {@code toString} anyway, and a string keeps the reader's
+     * {@code parseFloat} the single conversion in the path.
+     */
+    public static Message allyEconomy(String sessionId, long seq, long sentAtMillis,
+                                      float supplies, float suppliesPerDay,
+                                      float fuel, float fuelMax, float fuelPerLightYear,
+                                      float cargoUsed, float cargoMax) {
+        return new Message(Type.ALLY_ECONOMY, requireText(sessionId, "sessionId"), seq, sentAtMillis,
+                "{\"supplies\":\"" + wireFloat(supplies) + "\","
+                        + "\"suppliesPerDay\":\"" + wireFloat(suppliesPerDay) + "\","
+                        + "\"fuel\":\"" + wireFloat(fuel) + "\","
+                        + "\"fuelMax\":\"" + wireFloat(fuelMax) + "\","
+                        + "\"fuelPerLightYear\":\"" + wireFloat(fuelPerLightYear) + "\","
+                        + "\"cargoUsed\":\"" + wireFloat(cargoUsed) + "\","
+                        + "\"cargoMax\":\"" + wireFloat(cargoMax) + "\"}");
+    }
+
+    /**
+     * Decoded {@link Type#ALLY_ECONOMY} body. Fields only: the panel's wording and its staleness
+     * clock belong to the presentation layer, so this record is the wire's own shape.
+     */
+    public record AllyEconomy(float supplies, float suppliesPerDay, float fuel, float fuelMax,
+                              float fuelPerLightYear, float cargoUsed, float cargoMax) {
+    }
+
+    /**
+     * Tolerant reader for {@link Type#ALLY_ECONOMY}.
+     *
+     * <p>Returns {@code null} — never throws — when the payload is unparseable or carries none of
+     * the seven keys, because the only honest answer to "this is not an economy sample" is to draw
+     * nothing. A single bad number degrades to 0 instead of taking the whole body down with it.
+     */
+    public static AllyEconomy parseAllyEconomy(Message message) {
+        if (message == null) {
+            return null;
+        }
+        Map<String, Object> fields;
+        try {
+            fields = decodePayload(message);
+        } catch (RuntimeException ex) {
+            return null;
+        }
+        if (fields == null || fields.isEmpty()) {
+            return null;
+        }
+        boolean any = false;
+        for (String key : ALLY_ECONOMY_KEYS) {
+            if (fields.containsKey(key)) {
+                any = true;
+                break;
+            }
+        }
+        if (!any) {
+            return null;
+        }
+        return new AllyEconomy(
+                tolerantFloat(fields.get("supplies")),
+                tolerantFloat(fields.get("suppliesPerDay")),
+                tolerantFloat(fields.get("fuel")),
+                tolerantFloat(fields.get("fuelMax")),
+                tolerantFloat(fields.get("fuelPerLightYear")),
+                tolerantFloat(fields.get("cargoUsed")),
+                tolerantFloat(fields.get("cargoMax")));
+    }
+
+    /** Every key an {@link AllyEconomy} body may carry; the reader needs just one to accept it. */
+    static final String[] ALLY_ECONOMY_KEYS = {
+            "supplies", "suppliesPerDay", "fuel", "fuelMax", "fuelPerLightYear",
+            "cargoUsed", "cargoMax"};
+
+    /**
+     * A float on the wire: {@code Float.toString} renders the dot form the reader expects, and a
+     * non-finite value (which {@code Float.toString} would render as {@code NaN} / {@code Infinity})
+     * is written as 0 rather than shipped as a token the panel would then have to special-case.
+     */
+    private static String wireFloat(float value) {
+        return Float.toString(Float.isFinite(value) ? value : 0f);
+    }
+
+    /** Quoted string or bare number, anything else is 0; see {@link #parseAllyEconomy}. */
+    private static float tolerantFloat(Object value) {
+        if (value instanceof Number number) {
+            float parsed = number.floatValue();
+            return Float.isFinite(parsed) ? parsed : 0f;
+        }
+        if (value instanceof String text) {
+            try {
+                float parsed = Float.parseFloat(text.trim());
+                return Float.isFinite(parsed) ? parsed : 0f;
+            } catch (NumberFormatException ignored) {
+                return 0f;
+            }
+        }
+        return 0f;
     }
 
     public static Message playerSaveSync(String sessionId, long seq, long sentAtMillis,

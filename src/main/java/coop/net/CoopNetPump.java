@@ -731,6 +731,22 @@ public class CoopNetPump implements EveryFrameScript {
     private String worldFingerprintSessionId;
     private final coop.desync.CoopWorldFingerprintMonitor worldFingerprintMonitor =
             new coop.desync.CoopWorldFingerprintMonitor();
+
+    // ---- ally economy panel -----------------------------------------------------------------------
+    /**
+     * How often each side samples its own fleet for the partner's panel. Two seconds is the rate the
+     * panel was asked for: fast enough that a purchase shows up while the player is still looking at
+     * the trade screen, slow enough that the message is lost in the noise of the state streams.
+     */
+    private static final long ALLY_ECONOMY_INTERVAL_MILLIS = 2_000L;
+    private long nextAllyEconomySendAtMillis;
+    /**
+     * The partner's last sample, already formatted into the panel record (name, readings, local
+     * arrival clock). Null outside a session, and reset by {@link #tickAllyEconomy} whenever the
+     * session goes away — the next sample describes a different fleet.
+     */
+    private coop.ui.CoopAllyEconomy partnerEconomy;
+
     /** Day count carried out of the save, so a reload does not freeze the monotonic gauge. */
     private float statsDayOffset;
     /** {@code getTimestamp()} at the first sample after a load; 0 means "not taken yet". */
@@ -3926,6 +3942,121 @@ public class CoopNetPump implements EveryFrameScript {
                 arenaPilots);
     }
 
+    // ---- ally economy panel -----------------------------------------------------------------------
+
+    /**
+     * The partner's economy for {@link coop.ui.CoopLinkHud}'s box, or null when there is nobody to
+     * show one for.
+     *
+     * <p>Three answers, deliberately distinct:
+     * <ul>
+     *   <li>{@code null} — no gameplay session: the HUD draws no box at all, which is the right
+     *   reading of "solo".</li>
+     *   <li>a record with {@code hasData == false} — a live session whose first sample has not
+     *   arrived yet, or whose {@link CoopMessages.Type#ALLY_ECONOMY} never will (an older peer
+     *   cannot name the type). The panel draws its heading and "no data".</li>
+     *   <li>the received sample — the panel draws the numbers, and says "no data" on its own once
+     *   the sample is older than {@link coop.ui.CoopAllyEconomy#STALE_AFTER_MILLIS}.</li>
+     * </ul>
+     *
+     * <p>Cosmetic and cheap, like {@link #sessionStatus()}: no traffic, no measurement, just a field
+     * read plus the session gate.
+     */
+    public coop.ui.CoopAllyEconomy allyEconomy() {
+        if (service.role() == CoopConnectionRole.NONE || !isGameplaySessionActive()) {
+            return null;
+        }
+        coop.ui.CoopAllyEconomy sample = partnerEconomy;
+        return sample == null
+                ? coop.ui.CoopAllyEconomy.pending(safeRemoteDisplayName())
+                : sample;
+    }
+
+    /** {@link #remoteDisplayName()} with its own guard: the HUD's box must not be an exception path. */
+    private String safeRemoteDisplayName() {
+        try {
+            return remoteDisplayName();
+        } catch (RuntimeException | LinkageError ex) {
+            return "";
+        }
+    }
+
+    /**
+     * Frame tick for the panel: drops the sample when there is no session to attribute it to, and
+     * sends this side's own fleet every {@link #ALLY_ECONOMY_INTERVAL_MILLIS}.
+     *
+     * <p>Both roles run it. The host needs the guest's numbers as much as the guest needs the host's,
+     * and neither can derive the other's holds from anything already on the wire.
+     */
+    private void tickAllyEconomy(long now) {
+        if (service.role() == CoopConnectionRole.NONE || !isGameplaySessionActive()) {
+            // The sample belonged to the session that just ended. Keeping it would put the old
+            // partner's supplies on screen after a reconnect to somebody else.
+            partnerEconomy = null;
+            return;
+        }
+        if (now < nextAllyEconomySendAtMillis) {
+            return;
+        }
+        nextAllyEconomySendAtMillis = now + ALLY_ECONOMY_INTERVAL_MILLIS;
+        maybeSendAllyEconomy(now);
+    }
+
+    /** One sample of this side's own fleet. Missing cargo or logistics is a silent skip, not an error. */
+    private void maybeSendAllyEconomy(long now) {
+        if (service.role() == CoopConnectionRole.NONE || !service.isConnected()
+                || !peerProvenForOutbound() || sessionState.sessionId() == null) {
+            return;
+        }
+        try {
+            SectorAPI sector = sectorOrNull();
+            CampaignFleetAPI fleet = sector == null ? null : sector.getPlayerFleet();
+            com.fs.starfarer.api.campaign.CargoAPI cargo = fleet == null ? null : fleet.getCargo();
+            com.fs.starfarer.api.fleet.FleetLogisticsAPI logistics =
+                    fleet == null ? null : fleet.getLogistics();
+            if (cargo == null && logistics == null) {
+                return;
+            }
+            // CoopMessages.allyEconomy reads the game's own names: the cargo id is the item id the
+            // engine uses ("supplies"), and the logistics getters are what the fleet screen shows.
+            CoopMessages.Message message = CoopMessages.allyEconomy(sessionState.sessionId(),
+                    service.nextSeq(), now,
+                    cargo == null ? 0f : cargo.getCommodityQuantity("supplies"),
+                    logistics == null ? 0f : logistics.getTotalSuppliesPerDay(),
+                    cargo == null ? 0f : cargo.getFuel(),
+                    cargo == null ? 0f : cargo.getMaxFuel(),
+                    logistics == null ? 0f : logistics.getFuelCostPerLightYear(),
+                    cargo == null ? 0f : cargo.getSpaceUsed(),
+                    cargo == null ? 0f : cargo.getMaxCapacity());
+            service.send(message);
+            log("outbound", message);
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop could not send ALLY_ECONOMY", ex);
+        }
+    }
+
+    /**
+     * Applies the partner's sample. Session-gated like every other campaign message routed around the
+     * replicator's {@code default} arm, and it swallows a malformed body rather than the frame: the
+     * reader is {@link CoopMessages#parseAllyEconomy}, which answers null for anything it cannot see
+     * seven keys in.
+     */
+    private void handleAllyEconomy(CoopMessages.Message message) {
+        if (!isGameplaySessionActive()) {
+            return;
+        }
+        try {
+            CoopMessages.AllyEconomy body = CoopMessages.parseAllyEconomy(message);
+            if (body == null) {
+                return;
+            }
+            partnerEconomy = coop.ui.CoopAllyEconomy.received(body, safeRemoteDisplayName(),
+                    clockMillis.getAsLong());
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Failed to apply ALLY_ECONOMY", ex);
+        }
+    }
+
     /**
      * Raw shared-pause holder token as only the host can compute it, in coordinator precedence order.
      * Feeds both the host's own HUD line and the {@code pausedBy} field of the outbound
@@ -4138,6 +4269,9 @@ public class CoopNetPump implements EveryFrameScript {
         // Phase 21: after the lobby, so the release that starts the session is already visible and
         // isSessionPlayable() is true on the very frame the first sample is taken.
         tickSessionStats(clockMillis.getAsLong());
+        // Ally economy panel: this side's own fleet, every two seconds, for the partner's HUD box.
+        // Behind the same session gate the stats tick sits behind, so a lobby shows no panel.
+        tickAllyEconomy(clockMillis.getAsLong());
         // R4-2: right behind the stats tick, which is the other once-per-30 s periodic producer. It
         // samples the same kind of campaign state and only writes when the worlds actually diverged.
         tickWorldFingerprint(clockMillis.getAsLong());
@@ -5602,6 +5736,9 @@ public class CoopNetPump implements EveryFrameScript {
                  // Applying it after the resume would compare it with a world that has just been
                  // rebroadcast, which is exactly the transient this detector must not call a desync.
                  WORLD_FINGERPRINT,
+                 // Ally economy: the resume's first frames produce a fresh sample within two
+                 // seconds, and an old one is already declared stale by the panel.
+                 ALLY_ECONOMY,
                  PING, PONG, UDP_PROBE, PATH_PROBE -> false;
         };
     }
@@ -6471,6 +6608,7 @@ public class CoopNetPump implements EveryFrameScript {
             }
             case READY_STATE -> handleReadyState(message);
             case SESSION_STATS -> handleSessionStats(message);
+            case ALLY_ECONOMY -> handleAllyEconomy(message);
             case SHIP_LOST -> handleShipLost(message);
             case WORLD_FINGERPRINT -> handleWorldFingerprint(message);
             case OPTIONS_SNAPSHOT -> handleOptionsSnapshot(message);
@@ -14793,6 +14931,8 @@ public class CoopNetPump implements EveryFrameScript {
                 || type == CoopMessages.Type.DIALOG_SYNC
                 // R4-2: periodic background chatter every 30 s; INFO would put two lines a minute in
                 // every session log for a comparison that normally has nothing to say.
-                || type == CoopMessages.Type.WORLD_FINGERPRINT;
+                || type == CoopMessages.Type.WORLD_FINGERPRINT
+                // Ally economy: one sample every two seconds per side is a stream, not an event.
+                || type == CoopMessages.Type.ALLY_ECONOMY;
     }
 }
