@@ -28,6 +28,7 @@ class CoopPreGameLobbyTest {
     @Test
     void hostAndMultipleGuestsSeeEachOtherToggleReadyAndStartGame() throws Exception {
         CoopPreGameLobby host = new CoopPreGameLobby();
+        host.forceClientLimitForTests(8);
         CoopPreGameLobby guest1 = new CoopPreGameLobby();
         CoopPreGameLobby guest2 = new CoopPreGameLobby();
         try {
@@ -87,6 +88,7 @@ class CoopPreGameLobbyTest {
     @Test
     void wrongPasswordIsRejectedClearly() throws Exception {
         CoopPreGameLobby host = new CoopPreGameLobby();
+        host.forceClientLimitForTests(8);
         CoopPreGameLobby guest = new CoopPreGameLobby();
         try {
             assertTrue(host.startHost(0, "correctpw", "Host", "MN-1111111", "normal", "mixed", 1_000L));
@@ -146,6 +148,7 @@ class CoopPreGameLobbyTest {
         assertFalse(emptySession.statusText().isEmpty());
 
         CoopPreGameLobby host = new CoopPreGameLobby();
+        host.forceClientLimitForTests(8);
         CoopInGameLauncherSession guestSession = new CoopInGameLauncherSession();
         guestSession.setRussian(true);
         guestSession.setPlayerName("Тестер");
@@ -170,6 +173,7 @@ class CoopPreGameLobbyTest {
     @Test
     void chunkedSharedSaveTransferDeliversExactZipToGuestBeforeStart() throws Exception {
         CoopPreGameLobby host = new CoopPreGameLobby();
+        host.forceClientLimitForTests(8);
         CoopPreGameLobby guest = new CoopPreGameLobby();
         try {
             assertTrue(host.startHost(0, "savedpw", "Host", "MN-11223344", "normal", "mixed", 1_000L));
@@ -219,6 +223,7 @@ class CoopPreGameLobbyTest {
     @Test
     void perPlayerSaveStreamingDeliversPersonalSaveByLobbyNameAndFallbackOtherwise() throws Exception {
         CoopPreGameLobby host = new CoopPreGameLobby();
+        host.forceClientLimitForTests(8);
         CoopPreGameLobby guestA = new CoopPreGameLobby();
         CoopPreGameLobby guestB = new CoopPreGameLobby();
         try {

@@ -288,7 +288,9 @@ class CoopDesyncDialogTest {
                         CoopReconnectCoordinator.ResumeDecision.REJECT_PLAYER_MISMATCH),
                 CoopReconnectCoordinator.LOBBY_REJECT_IN_GRACE,
                 CoopReconnectCoordinator.REASON_ENDED_BY_PLAYER,
-                CoopReconnectCoordinator.REASON_PARTNER_LEFT)) {
+                CoopReconnectCoordinator.REASON_PARTNER_LEFT,
+                // R2: a kick is the third deliberate ending, and its body has to differ from both.
+                "kicked by host")) {
             RecordingDialog panel = show(dialogFor(
                     CoopDesyncReason.classify(raw, CoopDesyncReason.Source.SESSION_RESUME)));
             titles.add(panel.text.paragraphs.get(0));

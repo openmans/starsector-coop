@@ -356,4 +356,93 @@ class CoopSessionIntelFeedTest {
             CoopSessionIntelFeed.uninstall();
         }
     }
+
+    // ---- R2: the Players section and the host's kick ----------------------------------------------
+
+    private static CoopSessionIntelFeed.PlayerRow row(String playerId, String name) {
+        return new CoopSessionIntelFeed.PlayerRow(playerId, name);
+    }
+
+    @Test
+    void playersComeFromTheInstalledFeedAndAreEmptyWithoutOne() {
+        assertEquals(List.of(), CoopSessionIntelFeed.players(), "no feed means no table to read");
+
+        CoopSessionIntelFeed.install(feed);
+        feed.publishSession(CoopConnectionRole.HOST, "session active", "Host");
+        feed.setPlayerHooks(() -> List.of(row("guest-a", "Ayo"), row("guest-b", "Bex")), id -> true);
+
+        assertEquals(List.of(row("guest-a", "Ayo"), row("guest-b", "Bex")),
+                CoopSessionIntelFeed.players());
+    }
+
+    @Test
+    void aRowWithoutAPlayerIdIsDroppedBecauseNothingCouldTargetIt() {
+        CoopSessionIntelFeed.install(feed);
+        feed.publishSession(CoopConnectionRole.HOST, "session active", "Host");
+        feed.setPlayerHooks(() -> java.util.Arrays.asList(row("", "Nameless"), null,
+                row("guest-a", "Ayo")), id -> true);
+
+        assertEquals(List.of(row("guest-a", "Ayo")), CoopSessionIntelFeed.players());
+    }
+
+    @Test
+    void kickIsOfferedToAHostWithGuestsAndToNobodyElse() {
+        CoopSessionIntelFeed.install(feed);
+        assertFalse(CoopSessionIntelFeed.isKickAvailable(), "no feed role and no table");
+
+        feed.setPlayerHooks(() -> List.of(row("guest-a", "Ayo")), id -> true);
+        feed.publishSession(CoopConnectionRole.GUEST, "session active", "Host");
+        assertFalse(CoopSessionIntelFeed.isKickAvailable(), "a guest never gets the control");
+
+        feed.publishSession(CoopConnectionRole.HOST, "session active", "Host");
+        assertTrue(CoopSessionIntelFeed.isKickAvailable());
+
+        feed.setPlayerHooks(List::of, id -> true);
+        assertFalse(CoopSessionIntelFeed.isKickAvailable(), "an empty table has nothing to kick");
+
+        feed.setPlayerHooks(() -> List.of(row("guest-a", "Ayo")), null);
+        assertFalse(CoopSessionIntelFeed.isKickAvailable(), "no pump hook, no button");
+    }
+
+    @Test
+    void requestKickHandsThePlayerIdToThePumpAndRefusesOnTheGuestSide() {
+        java.util.List<String> kicked = new java.util.ArrayList<>();
+        CoopSessionIntelFeed.install(feed);
+        feed.setPlayerHooks(() -> List.of(row("guest-a", "Ayo")), id -> {
+            kicked.add(id);
+            return true;
+        });
+
+        feed.publishSession(CoopConnectionRole.HOST, "session active", "Host");
+        assertTrue(CoopSessionIntelFeed.requestKick("  guest-a  "));
+        assertEquals(List.of("guest-a"), kicked, "the id is trimmed and never the display name");
+        assertFalse(CoopSessionIntelFeed.requestKick("   "), "a blank id is not a player");
+
+        feed.publishSession(CoopConnectionRole.GUEST, "session active", "Host");
+        assertFalse(CoopSessionIntelFeed.requestKick("guest-a"), "a guest cannot kick");
+        assertEquals(1, kicked.size(), "and nothing reached the pump");
+    }
+
+    @Test
+    void aBrokenSupplierIsAnEmptyListAndNotAnException() {
+        CoopSessionIntelFeed.install(feed);
+        feed.publishSession(CoopConnectionRole.HOST, "session active", "Host");
+        feed.setPlayerHooks(() -> {
+            throw new IllegalStateException("no guest table");
+        }, id -> true);
+
+        assertEquals(List.of(), CoopSessionIntelFeed.players());
+        assertFalse(CoopSessionIntelFeed.isKickAvailable());
+    }
+
+    @Test
+    void aBreakingKickHookAnswersFalseRatherThanPropagating() {
+        CoopSessionIntelFeed.install(feed);
+        feed.publishSession(CoopConnectionRole.HOST, "session active", "Host");
+        feed.setPlayerHooks(() -> List.of(row("guest-a", "Ayo")), id -> {
+            throw new IllegalStateException("transport gone");
+        });
+
+        assertFalse(CoopSessionIntelFeed.requestKick("guest-a"));
+    }
 }

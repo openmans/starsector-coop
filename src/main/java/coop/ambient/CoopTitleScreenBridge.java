@@ -780,14 +780,9 @@ public final class CoopTitleScreenBridge {
             }
         } catch (Throwable ignored) {
         }
-        try {
-            String osUser = System.getProperty("user.name", "").trim();
-            if (!osUser.isEmpty()) {
-                return osUser;
-            }
-        } catch (Throwable ignored) {
-        }
-        return "Player";
+        // Deliberately NOT the OS account name: it leaked "Artur"/"denis" into the lobby and the
+        // player had no idea where it came from. Empty means "show User" to the caller.
+        return "";
     }
 
     private static final String PREF_LAST_JOIN_HOST = "lastJoinHost";

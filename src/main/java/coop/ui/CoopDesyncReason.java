@@ -110,6 +110,13 @@ public final class CoopDesyncReason {
          * would have the reader checking their router over somebody else's deliberate choice.
          */
         PARTNER_LEFT,
+        /**
+         * R2: the host removed this player from the session from the Co-op Session page. The third
+         * deliberate ending, and the reason it is not folded into {@link #PARTNER_LEFT}: the dialog
+         * under that cause says the partner quit to the menu, which is the one thing a kicked player
+         * knows for certain did not happen.
+         */
+        KICKED,
         /** Session-shaped but not one of the above. */
         OTHER
     }
@@ -694,6 +701,9 @@ public final class CoopDesyncReason {
             cause = SessionCause.SLOT_TAKEN;
         } else if (lower.contains("ended by player")) {
             cause = SessionCause.ENDED_BY_PLAYER;
+        } else if (lower.contains("kicked by host")) {
+            // CoopNetPump.KICK_REASON, carried on the SESSION_LEAVE a kicked guest receives (R2).
+            cause = SessionCause.KICKED;
         } else if (lower.contains("left the game")) {
             // CoopReconnectCoordinator.REASON_PARTNER_LEFT, raised by a SESSION_LEAVE (0.1.1).
             cause = SessionCause.PARTNER_LEFT;

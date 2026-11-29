@@ -37,7 +37,9 @@ import java.util.function.LongSupplier;
  *   <li>{@link #noteEvent} on each link transition the doctor already logs;</li>
  *   <li>{@link CoopSessionIntel#ensureRegistered} in {@code onGameLoad}, plus
  *       {@link #install(CoopSessionIntelFeed)} when the pump is created and {@link #uninstall} when
- *       it is disposed.</li>
+ *       it is disposed;</li>
+ *   <li>{@link #setPlayerHooks} once the pump exists, so the R2 Players section lists the live guest
+ *       table and its Kick rows reach the pump.</li>
  * </ol>
  *
  * <p><b>Total by construction.</b> Every method tolerates nulls and none of them throws: this is
@@ -72,6 +74,8 @@ public final class CoopSessionIntelFeed {
     private volatile Runnable chatOpener;
     private volatile Runnable tradeOpener;
     private volatile java.util.function.Consumer<String> tradePartnerOpener;
+    private volatile java.util.function.Supplier<List<PlayerRow>> playerRows;
+    private volatile java.util.function.Predicate<String> kicker;
     private volatile java.util.function.BooleanSupplier dialogSpectatorRejoinAvailable;
     private volatile java.util.function.Supplier<String> dialogSpectatorRejoinLabel;
     private volatile Runnable dialogSpectatorRejoinOpener;
@@ -193,6 +197,100 @@ public final class CoopSessionIntelFeed {
         this.chatOpener = chatOpener;
         this.tradePartnerOpener = tradePartnerOpener;
         this.tradeOpener = tradePartnerOpener == null ? null : () -> tradePartnerOpener.accept(null);
+    }
+
+    /**
+     * R2: the connected players and the host's kick action, as two hooks rather than published data.
+     *
+     * <p>A supplier, where every other reading on this page is published on a cadence, because the
+     * list is the one thing a player acts on rather than reads: a row that is still on screen 5 s
+     * after the guest left - or missing for 5 s after one joined - is a row the host clicks at the
+     * wrong moment. It runs on the UI thread for one render and reads the pump's own table, which is
+     * synchronized, so there is no tear to publish around.
+     *
+     * @param rows   the guest table, host side; null or empty means the section shows "none"
+     * @param kicker the host's kick, keyed by player id, answering whether the guest was dropped
+     */
+    public void setPlayerHooks(java.util.function.Supplier<List<PlayerRow>> rows,
+                               java.util.function.Predicate<String> kicker) {
+        this.playerRows = rows;
+        this.kicker = kicker;
+    }
+
+    /** R2: one connected player, as the Players section shows it. The id is what a kick targets. */
+    public record PlayerRow(String playerId, String name) {
+        public PlayerRow {
+            playerId = playerId == null ? "" : playerId.trim();
+            String trimmed = name == null ? "" : name.trim();
+            name = trimmed.isEmpty() ? "Guest" : trimmed;
+        }
+
+        /** A row without an id cannot be kicked and is not rendered; see {@link #players()}. */
+        public boolean hasPlayerId() {
+            return !playerId.isEmpty();
+        }
+    }
+
+    /**
+     * R2: the connected players, read live from the pump. Empty when no feed is installed, when the
+     * local side is the guest, or when the supplier breaks - the page then draws "no players", which
+     * is true for every one of those cases.
+     */
+    public static List<PlayerRow> players() {
+        CoopSessionIntelFeed feed = active;
+        java.util.function.Supplier<List<PlayerRow>> supplier = feed == null ? null : feed.playerRows;
+        if (supplier == null) {
+            return List.of();
+        }
+        try {
+            List<PlayerRow> rows = supplier.get();
+            if (rows == null || rows.isEmpty()) {
+                return List.of();
+            }
+            List<PlayerRow> valid = new ArrayList<>(rows.size());
+            for (PlayerRow row : rows) {
+                if (row != null && row.hasPlayerId()) {
+                    valid.add(row);
+                }
+            }
+            return List.copyOf(valid);
+        } catch (RuntimeException | LinkageError ex) {
+            return List.of();
+        }
+    }
+
+    /**
+     * R2: whether the Kick control belongs on the page at all. Host only, with a live guest table -
+     * a guest sees the list's absence rather than a button it is not allowed to press.
+     */
+    public static boolean isKickAvailable() {
+        CoopSessionIntelFeed feed = active;
+        return feed != null && feed.kicker != null
+                && feed.currentRole() == CoopConnectionRole.HOST
+                && !players().isEmpty();
+    }
+
+    /**
+     * R2: asks the pump to remove one guest, named by player id and never by display name - two
+     * guests may share a name, and a name is not what the transport routes on.
+     *
+     * @return true when the pump says the guest was actually dropped
+     */
+    public static boolean requestKick(String playerId) {
+        CoopSessionIntelFeed feed = active;
+        if (feed == null || playerId == null || playerId.trim().isEmpty()
+                || feed.currentRole() != CoopConnectionRole.HOST) {
+            return false;
+        }
+        java.util.function.Predicate<String> kick = feed.kicker;
+        if (kick == null) {
+            return false;
+        }
+        try {
+            return kick.test(playerId.trim());
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
     }
 
     public static boolean isChatAvailable() {

@@ -22,6 +22,10 @@
   как возможность, версии/CODEBASE_MAP/CHANGELOG приведены в порядок, `roadmap_gen.js` → No drift.
 - **R0.5 — Wingman вырезан из кода:** пакет `coop/wingman`, тип `WINGMAN_HELLO`, опция
   `coop.wingmanBattles`, порт 24816, установка Wingman в Java-лаунчере и в C#-лаунчере.
+- **R2 — start:** kick гостя хостом (Intel → Coop Session → Players), cap титульного лобби по
+  `coop.maxGuests`, имя лобби из `coop.playerName` (без имени ОС). Осталось: мультигость 2–4 без
+  рестарта, внятный отказ при несовпадении `coop.encryption`, релей (multi-guest, быстрый fallback),
+  `SESSION_LOAD` (тест + fallback), авто-апдейт, пароль не должен оседать в `coop_options.json.data`.
 - **R1 — бо́льшая часть:** призраки (`EVT_SHIP_REMOVED` + флаги), выход из арены при мёртвом
   сокете, mid-battle join отмечает зеркало, guard `COMBAT_INIT`, дедлайн запуска арены, ACK на
   приказ вне боя + таймаут панели, пауза не выбивает пилота, коллизия `EVT_PILOT_SWITCH` 1/-1,

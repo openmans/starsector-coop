@@ -10478,6 +10478,149 @@ class CoopNetPumpTest {
                 service.lastOfType(CoopMessages.Type.SEED_LOCK_REJECT).type());
     }
 
+    // ---- R2: the host kicks a guest ---------------------------------------------------------------
+
+    /**
+     * The three halves of a kick: the guest is told why on the same call, only that one link is
+     * closed, and the other guests keep playing.
+     */
+    @Test
+    void hostKickTellsTheGuestWhyThenDropsOnlyThatGuest() {
+        List<String> dropped = new ArrayList<>();
+        RecordingNetService service = recordingHostWithDropTracking(dropped);
+        service.attachedPeers.add("guest-b");
+        CoopSessionState session = twoGuestHostSession();
+        AtomicLong now = new AtomicLong(1_000L);
+        Global.setSector(new RecordingSector(false).proxy());
+        CoopNetPump pump = new CoopNetPump(service, session, now::get,
+                () -> emptyManifest("0.98.5a-RC9", "commit-a"), () -> false,
+                () -> new CoopSeedSync.SeedData(123456789L, "coop-seed", "fingerprint-host"),
+                () -> "fingerprint-host",
+                () -> "coop-seed");
+        pump.advance(0f);
+
+        assertTrue(pump.kickGuest("guest-b"));
+
+        CoopMessages.Message leave = service.lastOfType(CoopMessages.Type.SESSION_LEAVE);
+        assertEquals(CoopNetPump.KICK_REASON, CoopMessages.parseSessionLeaveReason(leave),
+                "the guest has to learn why it was dropped, not just that the socket died");
+        assertTrue(service.flushed.contains(leave),
+                "closing the link discards its queue, so the leave has to reach the wire first");
+        assertEquals(List.of("guest-b"), service.sendToTargets, "a kick is unicast, never a broadcast");
+        assertEquals(List.of("guest-b"), dropped, "only the kicked guest's link is closed");
+        assertTrue(pump.gameplaySessionActiveForBridge(), "the other guest keeps the session alive");
+        assertEquals(1, session.guests().size());
+        assertEquals("guest-a", session.guests().get(0).playerId());
+    }
+
+    /** The last guest on a host: the session is over, and no window is held for somebody thrown out. */
+    @Test
+    void hostKickOfTheOnlyGuestEndsTheSessionWithoutAGraceWindow() {
+        List<String> dropped = new ArrayList<>();
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST) {
+            @Override
+            public boolean dropGuest(String senderId, String reason) {
+                dropped.add(senderId);
+                // The real one closes the last live link, so the next frame sees the drop edge.
+                connected = false;
+                return true;
+            }
+        };
+        service.attachedPeers.add("guest-player");
+        CoopSessionState session = activeHostSession();
+        AtomicLong now = new AtomicLong(1_000L);
+        Global.setSector(new RecordingSector(false).proxy());
+        CoopNetPump pump = new CoopNetPump(service, session, now::get,
+                () -> emptyManifest("0.98.5a-RC9", "commit-a"), () -> false,
+                () -> new CoopSeedSync.SeedData(123456789L, "coop-seed", "fingerprint-host"),
+                () -> "fingerprint-host",
+                () -> "coop-seed");
+        pump.advance(0f);
+        assertTrue(pump.gameplaySessionActiveForBridge());
+
+        assertTrue(pump.kickGuest("guest-player"));
+        pump.advance(0f);
+
+        assertEquals(List.of("guest-player"), dropped);
+        assertFalse(pump.gameplaySessionActiveForBridge(), "the session ended on the drop edge");
+        assertFalse(pump.reconnectCoordinatorForTest().active(),
+                "a kicked guest gets no grace window; holding one is holding a slot for nobody");
+        assertEquals(CoopLobbyState.HOST_WAITING, session.connectionState(),
+                "the host rewinds to waiting for a guest and keeps playing");
+    }
+
+    /** A stale row must be a no-op: {@code sendTo} would broadcast, and a broadcast leave ends everyone. */
+    @Test
+    void kickOfAGuestWithoutALiveLinkIsANoOpAndNeverBroadcastsTheLeave() {
+        List<String> dropped = new ArrayList<>();
+        RecordingNetService service = recordingHostWithDropTracking(dropped);
+        CoopSessionState session = twoGuestHostSession();
+        AtomicLong now = new AtomicLong(1_000L);
+        Global.setSector(new RecordingSector(false).proxy());
+        CoopNetPump pump = new CoopNetPump(service, session, now::get,
+                () -> emptyManifest("0.98.5a-RC9", "commit-a"), () -> false,
+                () -> new CoopSeedSync.SeedData(123456789L, "coop-seed", "fingerprint-host"),
+                () -> "fingerprint-host",
+                () -> "coop-seed");
+        pump.advance(0f);
+
+        // No attachedPeers: the fake answers "no live link" for every id, which is a guest whose
+        // socket died a frame ago and whose row has not been reaped yet.
+        assertFalse(pump.kickGuest("guest-b"));
+        assertFalse(pump.kickGuest("nobody-at-all"));
+        assertFalse(pump.kickGuest(null));
+        assertTrue(dropped.isEmpty(), "nothing was dropped");
+        assertTrue(service.sent.stream().noneMatch(m -> m.type() == CoopMessages.Type.SESSION_LEAVE),
+                "an unresolved id must never turn a kick into a session-wide leave");
+    }
+
+    /** The guest half is receive-only: nothing on a guest machine can remove the host. */
+    @Test
+    void aGuestCannotKickAnybody() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
+        service.attachedPeers.add("host-player");
+        AtomicLong now = new AtomicLong(1_000L);
+        Global.setSector(new RecordingSector(false).proxy());
+        CoopNetPump pump = livePump(service, activeGuestSession(), now::get);
+        pump.advance(0f);
+
+        assertFalse(pump.kickGuest("host-player"), "kick is a host action");
+        assertFalse(pump.kickGuest(null));
+        assertTrue(service.sendToTargets.isEmpty(), "nothing was addressed to the host");
+        assertTrue(service.sent.stream().noneMatch(m -> m.type() == CoopMessages.Type.SESSION_LEAVE),
+                "a guest sends no leave on behalf of the host");
+    }
+
+    /** The far side: a kick reads as a deliberate removal, and the guest stops walking back in. */
+    @Test
+    void aKickedGuestIsToldWhyAndStopsDiallingTheHost() {
+        // The feed text is localised and CoopUiLang is global state: pin the language, or a test
+        // that flipped it to RU earlier in the run makes this assertion read Russian.
+        coop.ui.CoopUiLang.setRussian(false);
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
+        AtomicLong now = new AtomicLong(1_000L);
+        Global.setSector(new RecordingSector(false).proxy());
+        CoopNetPump pump = livePump(service, activeGuestSession(), now::get);
+        pump.advance(0f);
+
+        service.inbound.add(CoopMessages.sessionLeave("session-a", 9L, now.get(),
+                CoopNetPump.KICK_REASON));
+        pump.advance(0f);
+
+        assertTrue(pump.intelFeedForBridge().bridgeEvents(20).stream()
+                        .anyMatch(event -> "kicked".equals(event.kind())
+                                && event.text().contains("removed")),
+                "the feed has to name the kick, not just 'the host left the game'");
+        assertEquals(CoopDesyncReason.SessionCause.KICKED,
+                pump.desyncReasonForTest() == null ? null
+                        : pump.desyncReasonForTest().sessionCause(),
+                "the dialog the guest is about to read must not say they quit to the menu");
+        assertEquals(List.of(CoopNetPump.KICK_REASON), service.stopReconnectingReasons,
+                "a kicked guest stops retrying, or its next connect undoes the kick");
+        assertFalse(pump.gameplaySessionActiveForBridge());
+        assertFalse(pump.reconnectCoordinatorForTest().active(), "a kick owes no grace window");
+    }
+
     @Test
     void multiGuestHostDoesNotTreatSecondGuestAttachAsSessionDrop() {
         RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST) {

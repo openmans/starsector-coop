@@ -27,11 +27,38 @@ import java.util.Set;
  */
 public final class CoopPreGameLobby {
 
-    private static final int MAX_CLIENTS = 8;
+    /** Last-resort cap when the settings cannot name one; real limit comes from coop.maxGuests. */
+    private static final int MAX_CLIENTS = 3;
     private static final int MAX_LINE_BYTES = 256 * 1024;
     private static final int SAVE_CHUNK_BYTES = 48 * 1024;
     private static final int SAVE_CHUNKS_PER_TICK = 4;
     private static final long SAVE_TRANSFER_TIMEOUT_MS = 30_000L;
+    /**
+     * The pre-game lobby is the title-screen host's door, so it must not accept more people than the
+     * co-op session can hold: it used to take eight while {@code coop.maxGuests} is 1..3, and the
+     * extras then sat in a lobby that could never start them.
+     */
+    /** Tests drive the lobby with more guests than a real session holds; -1 means "ask the setting". */
+    private int clientLimitOverride = -1;
+
+    void forceClientLimitForTests(int limit) {
+        clientLimitOverride = limit;
+    }
+
+    private int clientLimit() {
+        if (clientLimitOverride > 0) {
+            return clientLimitOverride;
+        }
+        try {
+            String raw = coop.config.CoopOptionsStore.system()
+                    .string(coop.config.CoopOptionsRegistry.MAX_GUESTS);
+            int guests = Integer.parseInt(raw == null ? "" : raw.trim());
+            return Math.max(1, Math.min(MAX_CLIENTS, guests));
+        } catch (RuntimeException ex) {
+            return 1;
+        }
+    }
+
     private static final long PING_INTERVAL_MS = 3_000L;
     private static final long PEER_TIMEOUT_MS = 12_000L;
     private static final long CONNECT_TIMEOUT_MS = 8_000L;
@@ -464,7 +491,7 @@ public final class CoopPreGameLobby {
                     if (accepted == null) {
                         break;
                     }
-                    if (clients.size() >= MAX_CLIENTS) {
+                    if (clients.size() >= clientLimit()) {
                         closeQuietly(accepted);
                         continue;
                     }

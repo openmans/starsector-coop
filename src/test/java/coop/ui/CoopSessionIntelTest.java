@@ -3,6 +3,7 @@ package coop.ui;
 import com.fs.starfarer.api.campaign.comm.IntelInfoPlugin;
 import coop.net.CoopConnectionRole;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.Set;
@@ -27,9 +28,17 @@ class CoopSessionIntelTest {
 
     private final CoopSessionIntel intel = new CoopSessionIntel();
 
+    @BeforeEach
+    void englishByDefault() {
+        // The page's wording is asserted literally below; another test in the suite may have left the
+        // shared language flag on RU.
+        CoopUiLang.setRussian(false);
+    }
+
     @AfterEach
     void clearStaticHandle() {
         CoopSessionIntelFeed.uninstall();
+        CoopUiLang.resetForTests();
     }
 
     @Test
@@ -101,5 +110,151 @@ class CoopSessionIntelTest {
         feed.endSession();
 
         assertTrue(intel.isHidden());
+    }
+
+    // ---- R2: the Players section and the host's kick ----------------------------------------------
+
+    private static CoopSessionIntelModel model(CoopConnectionRole role) {
+        return new CoopSessionIntelModel(role, "session active", "Ayo", null, null, null,
+                java.util.List.of(), null, java.util.List.of());
+    }
+
+    private static CoopSessionIntelFeed.PlayerRow row(String playerId, String name) {
+        return new CoopSessionIntelFeed.PlayerRow(playerId, name);
+    }
+
+    /** Installs a host feed whose guest table is the two names below, and returns the kick recorder. */
+    private static java.util.List<String> installHostFeed() {
+        java.util.List<String> kicked = new java.util.ArrayList<>();
+        CoopSessionIntelFeed feed = new CoopSessionIntelFeed(() -> 0L);
+        CoopSessionIntelFeed.install(feed);
+        feed.publishSession(CoopConnectionRole.HOST, "session active", "Host");
+        feed.setPlayerHooks(() -> java.util.List.of(row("guest-a", "Ayo"), row("guest-b", "Bex")),
+                id -> {
+                    kicked.add(id);
+                    return true;
+                });
+        return kicked;
+    }
+
+    @Test
+    void hostPageListsEveryGuestAndTheKickButtonCarriesThePlayerId() {
+        installHostFeed();
+        RecordingPage page = new RecordingPage();
+
+        intel.render(page.proxy(), model(CoopConnectionRole.HOST), 700f);
+
+        assertTrue(page.headings.contains("Players"), "the host gets the section");
+        assertTrue(page.paras.stream().anyMatch(line -> line.startsWith("Ayo") && line.contains("guest-a")),
+                "each row names the guest and shows its id: " + page.paras);
+        assertTrue(page.paras.stream().anyMatch(line -> line.startsWith("Bex") && line.contains("guest-b")));
+        assertEquals(java.util.List.of("Kick Ayo", "Kick Bex"),
+                page.buttonLabels.stream().filter(label -> label.startsWith("Kick ")).toList());
+        assertEquals(java.util.List.of(new CoopSessionIntel.KickButton("guest-a"),
+                        new CoopSessionIntel.KickButton("guest-b")),
+                page.buttonIds.stream().filter(CoopSessionIntel.KickButton.class::isInstance).toList(),
+                "the button targets the id, not the name");
+    }
+
+    @Test
+    void guestPageHasNoPlayersSectionAndNoKickButton() {
+        installHostFeed();
+        RecordingPage page = new RecordingPage();
+
+        intel.render(page.proxy(), model(CoopConnectionRole.GUEST), 700f);
+
+        assertFalse(page.headings.contains("Players"), "a guest has no table to show");
+        assertTrue(page.buttonIds.stream().noneMatch(id -> id instanceof CoopSessionIntel.KickButton),
+                "and nothing on its page can remove the host: " + page.buttonLabels);
+    }
+
+    @Test
+    void aHostWithNoGuestsIsToldSoInsteadOfGettingAnEmptySection() {
+        CoopSessionIntelFeed feed = new CoopSessionIntelFeed(() -> 0L);
+        CoopSessionIntelFeed.install(feed);
+        feed.publishSession(CoopConnectionRole.HOST, "waiting for a guest", "n/a");
+        feed.setPlayerHooks(java.util.List::of, id -> true);
+        RecordingPage page = new RecordingPage();
+
+        intel.render(page.proxy(), model(CoopConnectionRole.HOST), 700f);
+
+        assertTrue(page.headings.contains("Players"));
+        assertTrue(page.paras.contains("No guests are connected."));
+        assertTrue(page.buttonIds.stream().noneMatch(id -> id instanceof CoopSessionIntel.KickButton),
+                "no rows, no controls");
+    }
+
+    @Test
+    void aKickTakesTheEnginesConfirmStepAndPressesByPlayerId() {
+        java.util.List<String> kicked = installHostFeed();
+        CoopSessionIntel.KickButton button = new CoopSessionIntel.KickButton("guest-b");
+
+        assertTrue(intel.doesButtonHaveConfirmDialog(button), "one stray click must not end somebody's evening");
+        assertFalse(intel.doesButtonHaveConfirmDialog(CoopSessionIntel.BUTTON_OPEN_CHAT));
+        assertFalse(intel.doesButtonHaveConfirmDialog(new CoopSessionIntel.KickButton("   ")),
+                "a button with no id could not target anyone");
+        assertTrue(intel.getConfirmationPromptWidth(button) > 550f, "room for three short lines");
+
+        // A null IntelUIAPI must not throw: the handler runs on the engine's thread.
+        intel.buttonPressConfirmed(button, null);
+
+        assertEquals(java.util.List.of("guest-b"), kicked);
+    }
+
+    @Test
+    void theConfirmPromptNamesTheGuestItWillRemove() {
+        installHostFeed();
+        RecordingPage prompt = new RecordingPage();
+
+        intel.createConfirmationPrompt(new CoopSessionIntel.KickButton("guest-a"), prompt.proxy());
+
+        assertEquals(1, prompt.paras.size());
+        String text = prompt.paras.get(0);
+        assertTrue(text.contains("Kick Ayo"), text);
+        assertTrue(text.contains("Everybody else stays connected"), text);
+    }
+
+    @Test
+    void shortPlayerIdKeepsTheRowReadable() {
+        assertEquals("guest-a", CoopSessionIntel.shortPlayerId("guest-a"));
+        assertEquals("12345678", CoopSessionIntel.shortPlayerId("12345678-90ab-cdef-1234-567890abcdef"));
+        assertEquals("", CoopSessionIntel.shortPlayerId(null));
+    }
+
+    /**
+     * A {@code TooltipMakerAPI} that records what the page draws. The page's whole job is wording and
+     * rows, so the assertions above are about calls rather than about pixels - and the engine-free
+     * colour helpers in {@link CoopSessionIntel} are what let this run without a running game.
+     */
+    private static final class RecordingPage {
+        final java.util.List<String> paras = new java.util.ArrayList<>();
+        final java.util.List<String> headings = new java.util.ArrayList<>();
+        final java.util.List<String> buttonLabels = new java.util.ArrayList<>();
+        final java.util.List<Object> buttonIds = new java.util.ArrayList<>();
+
+        com.fs.starfarer.api.ui.TooltipMakerAPI proxy() {
+            return (com.fs.starfarer.api.ui.TooltipMakerAPI) java.lang.reflect.Proxy.newProxyInstance(
+                    com.fs.starfarer.api.ui.TooltipMakerAPI.class.getClassLoader(),
+                    new Class<?>[]{com.fs.starfarer.api.ui.TooltipMakerAPI.class},
+                    (proxy, method, args) -> switch (method.getName()) {
+                        case "addPara" -> {
+                            paras.add(String.valueOf(args[0]));
+                            yield null;
+                        }
+                        case "addSectionHeading" -> {
+                            headings.add(String.valueOf(args[0]));
+                            yield null;
+                        }
+                        case "addButton" -> {
+                            buttonLabels.add(String.valueOf(args[0]));
+                            buttonIds.add(args[1]);
+                            yield null;
+                        }
+                        case "toString" -> "RecordingPage";
+                        case "hashCode" -> System.identityHashCode(proxy);
+                        case "equals" -> proxy == args[0];
+                        default -> throw new UnsupportedOperationException(method.getName());
+                    });
+        }
     }
 }

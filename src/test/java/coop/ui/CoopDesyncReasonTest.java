@@ -319,6 +319,17 @@ class CoopDesyncReasonTest {
                 classifyResume(CoopReconnectCoordinator.REASON_PARTNER_LEFT).kind());
     }
 
+    /** R2: the host's kick is a deliberate ending of its own, not a partner quitting. */
+    @Test
+    void aKickMapsToItsOwnCauseAndNotToPartnerLeft() {
+        CoopDesyncReason reason = classifyResume("kicked by host");
+
+        assertEquals(CoopDesyncReason.SessionCause.KICKED, reason.sessionCause(),
+                "reusing PARTNER_LEFT would tell the kicked player they quit to the menu");
+        assertEquals(CoopDesyncReason.Kind.SESSION, reason.kind());
+        assertFalse(reason.retryable(), "the host's decision is not something a retry can change");
+    }
+
     @Test
     void everyResumeRejectTextMapsToItsOwnCause() {
         // CoopNetPump wraps the host's reject text behind REASON_HOST_REJECTED before handing it on.

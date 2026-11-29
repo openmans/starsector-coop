@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.34 (kick, a lobby that matches the session, and a name you chose)
+
+- **The host can kick a guest.** Intel -> Coop Session -> **Players** lists every connected guest
+  with a `Kick <name>` button (the button carries the playerId, not the name) and the engine's
+  confirmation prompt. The guest is told "the host removed you from the session", the retry loop
+  stops instead of dialling back in, and the desync dialog says the host removed them rather than
+  claiming they quit to the menu. Everybody else stays connected; kicking the only guest ends the
+  session with no grace window. Guests never see the section.
+- **The title-screen lobby accepts only as many people as the session can hold** - `coop.maxGuests`
+  (1..3) instead of a hard-coded eight, which used to seat guests a host could never start.
+- **The lobby name is yours.** `coop.playerName` now wins, then the name you typed on the title
+  screen, then `User`. The OS account name is no longer used - it was how a Windows username
+  ("Artur", "denis") appeared in the lobby out of nowhere.
+- Tests: +19 for kick (4772 total, 0 failures; one order-dependent feed assertion pinned to English).
+
 ## 0.2.33 (Wingman removed from the code; live-battle leftovers)
 
 - **The Wingman seam is gone.** `coop/wingman` (3 classes), the `WINGMAN_HELLO` message type, the

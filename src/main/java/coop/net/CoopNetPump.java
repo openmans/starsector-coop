@@ -152,6 +152,8 @@ public class CoopNetPump implements EveryFrameScript {
     private static final String FEED_SAVE_CAUGHT_UP = "saveCaughtUp";
     private static final String FEED_SAVE_ABANDONED = "saveAbandoned";
     private static final String FEED_PARTNER_LEFT = "partnerLeft";
+    /** R2: a guest the host removed, seen from either side. */
+    private static final String FEED_KICKED = "kicked";
     private static final String FEED_DESYNC = "desync";
     private static final String FEED_OPTIONS = "options";
     private static final java.awt.Color FEED_WARN_COLOR = new java.awt.Color(255, 220, 120);
@@ -706,6 +708,15 @@ public class CoopNetPump implements EveryFrameScript {
      * session's link blip, where refusing the grace would end a session the players could have kept.
      */
     private boolean partnerLeftDeliberately;
+    /**
+     * R2: guests the host has just kicked, by player id, until the drop edge that reports them.
+     *
+     * <p>The transport reports every proven link that went away through the same queue, so without
+     * this a kick in a multi-guest session opened a per-peer reconnect grace for the guest it had just
+     * thrown out and let their resume walk straight back into the held slot. Concurrent because the
+     * kick runs on the intel screen's thread and the drain on the campaign thread.
+     */
+    private final java.util.Set<String> kickedPeerIds = java.util.concurrent.ConcurrentHashMap.newKeySet();
     /** 0.1.1: one leave per process; the watchdog latches too, this covers the onGameLoad path. */
     private boolean sessionLeaveSent;
     /** Log-once flag for traffic dropped while an unproven peer is on the line during a grace window. */
@@ -1186,6 +1197,10 @@ public class CoopNetPump implements EveryFrameScript {
         this.intelFeed.setDialogSpectatorHook(this::isDialogSpectatorRejoinAvailable,
                 this::dialogSpectatorRejoinLabel,
                 this::requestReopenDialogSpectator);
+        // R2: the host's Players list and its Kick rows. A supplier rather than published data: the
+        // list is what the host clicks on, so a row older than the frame it is drawn on is a row the
+        // host aims at the wrong guest.
+        this.intelFeed.setPlayerHooks(this::intelPlayerRows, this::kickGuest);
         this.sessionState.setMaxGuests(this.service.peerCapacity());
         coop.ui.CoopSessionIntelFeed.install(this.intelFeed);
         // Phase 28: same static-handle argument. The options page is constructed by the intel screen
@@ -4501,6 +4516,14 @@ public class CoopNetPump implements EveryFrameScript {
     private void drainDroppedPeerIds() {
         String peerId;
         while ((peerId = service.pollDroppedPeer()) != null) {
+            if (kickedPeerIds.remove(peerId)) {
+                // R2: the host removed this guest on purpose. Holding their slot for a grace window
+                // would be holding it for somebody the host just threw out, and their resume request
+                // would be accepted into it.
+                CoopLog.info(CoopNetPump.class, "Coop guest " + peerId
+                        + " was kicked; no per-peer grace window is opened for it");
+                continue;
+            }
             if (service.role() != CoopConnectionRole.HOST || sessionState.maxGuests() <= 1
                     || !isGameplaySessionActive() || !service.isConnected()) {
                 // Single-guest hosts and dead sessions keep the aggregate path; nothing else changed.
@@ -4832,6 +4855,9 @@ public class CoopNetPump implements EveryFrameScript {
         discardGraceBufferedInbound("the session ended before the connection proved itself");
         graceBufferedReleased = 0L;
         graceBufferedDiscarded = 0L;
+        // R2: a kicked peer the transport never reported (the link was already gone when the kick
+        // ran) would otherwise sit in this set forever. There is no session left to correlate it with.
+        kickedPeerIds.clear();
         // Phase 20.6: drop every live reading but keep the event log, so the page still explains what
         // happened after the session it described is gone.
         intelFeed.endSession();
@@ -8659,6 +8685,10 @@ public class CoopNetPump implements EveryFrameScript {
         }
         String reason = CoopMessages.parseSessionLeaveReason(message);
         long now = clockMillis.getAsLong();
+        // R2: the host removed this player. The ending is the same one a partner quitting produces -
+        // the session is over on this side - but the reason is known exactly, so it replaces the
+        // "left the game" line instead of sitting next to it.
+        boolean kicked = KICK_REASON.equalsIgnoreCase(reason == null ? "" : reason.trim());
         // Phase 27: in a multi-guest session, one guest leaving removes ONLY that guest and keeps
         // the session running for the host and remaining guests.
         if (service.role() == CoopConnectionRole.HOST && sessionState.guestCount() > 1
@@ -8672,7 +8702,13 @@ public class CoopNetPump implements EveryFrameScript {
         CoopLog.warn(CoopNetPump.class, "Coop partner left the game on purpose (" + reason
                 + ") as " + service.role() + "; ending the session now rather than holding the world"
                 + " for a reconnect that is not coming");
-        postFeed(FEED_PARTNER_LEFT, now, "Co-op: " + name + " left the game.", FEED_WARN_COLOR);
+        if (kicked) {
+            postFeed(FEED_KICKED, now, coop.ui.CoopUiLang.tr(
+                    "Co-op: the host removed you from the session.",
+                    "Кооп: хост исключил вас из сессии."), FEED_WARN_COLOR);
+        } else {
+            postFeed(FEED_PARTNER_LEFT, now, "Co-op: " + name + " left the game.", FEED_WARN_COLOR);
+        }
         // Refuse the next drop edge only while this connection is still live. A queued pre-drop
         // leave reaches an already-open grace after its edge was consumed; retaining that latch
         // would incorrectly deny a later session's unrelated reconnect.
@@ -8680,6 +8716,7 @@ public class CoopNetPump implements EveryFrameScript {
         if (reconnect.active()) {
             // The listener runs releaseReconnectHold, endSessionAfterDrop and the dialog.
             reconnect.end(CoopReconnectCoordinator.REASON_PARTNER_LEFT);
+            stopDiallingAfterKick(kicked);
             return;
         }
         String correlationId = desyncCorrelationId();
@@ -8688,13 +8725,46 @@ public class CoopNetPump implements EveryFrameScript {
         peerDroppedAfterLiveSession = false;
         service.setExpectedSessionToken(null);
         endSessionAfterDrop();
-        noteDesync(CoopReconnectCoordinator.REASON_PARTNER_LEFT,
+        noteDesync(kicked ? KICK_REASON : CoopReconnectCoordinator.REASON_PARTNER_LEFT,
                 coop.ui.CoopDesyncReason.Source.SESSION_RESUME, correlationId);
+        stopDiallingAfterKick(kicked);
+    }
+
+    /**
+     * R2: a kicked guest stops dialling the host.
+     *
+     * <p>Without this the kick is undone a few hundred milliseconds later: the guest's connect loop is
+     * independent of the session and retries every {@code 500 ms}, and the host it retries against is
+     * a host that has already rewound its lobby to "waiting for a guest" - so the only thing standing
+     * between a removed guest and its old seat is this stop. {@code stopReconnecting} keeps the role
+     * and the HUD reading GUEST, so the feed line explaining the kick is not contradicted by a
+     * vanished session; a manual rejoin from the menu re-arms the loop as it always did.
+     *
+     * <p>Only the guest half. A host that receives a {@code SESSION_LEAVE} has nothing to dial.
+     */
+    private void stopDiallingAfterKick(boolean kicked) {
+        if (!kicked || service.role() != CoopConnectionRole.GUEST) {
+            return;
+        }
+        service.stopReconnecting(KICK_REASON);
     }
 
     /** Phase 27: removes one departing guest without interrupting the rest of a multi-guest session. */
     private void removeSingleGuestFromHostSession(String guestId, String guestName,
                                                   String reason, long now) {
+        removeSingleGuestFromHostSession(guestId, guestName, reason, now, FEED_PARTNER_LEFT,
+                "Co-op: " + guestName + " left the session.");
+    }
+
+    /**
+     * The same removal, with the feed line the event deserves.
+     *
+     * <p>Split out for R2: a kicked guest leaves exactly the way a guest that pressed leave does -
+     * same table, same mirrors, same promotion of the next primary - but telling the host "X left the
+     * session" for a guest the host just removed would read as though the kick had failed.
+     */
+    private void removeSingleGuestFromHostSession(String guestId, String guestName, String reason,
+                                                  long now, String feedKind, String feedLine) {
         boolean wasPrimary = guestId.equals(sessionState.remotePlayerId());
         sessionState.hostRemoveGuest(guestId);
         pauseCoordinator.removeGuest(guestId);
@@ -8728,7 +8798,98 @@ public class CoopNetPump implements EveryFrameScript {
         CoopLog.info(CoopNetPump.class, "Coop guest " + guestName + " (" + guestId
                 + ") left multi-guest session (" + reason + "); " + sessionState.guestCount()
                 + " guest(s) remain");
-        postFeed(FEED_PARTNER_LEFT, now, "Co-op: " + guestName + " left the session.", FEED_WARN_COLOR);
+        postFeed(feedKind, now, feedLine, FEED_WARN_COLOR);
+    }
+
+    /**
+     * The reason carried on the {@code SESSION_LEAVE} a kicked guest receives, and on the host's log
+     * and feed lines. A wire string, so it is spelled once: the guest compares its own receive against
+     * it to tell a kick from the host simply quitting.
+     */
+    public static final String KICK_REASON = "kicked by host";
+
+    /**
+     * R2: the host removes one guest from the session (Intel &rarr; Coop Session &rarr; Players).
+     *
+     * <p><b>Why a leave first, and a close second.</b> A closed socket alone tells the guest nothing
+     * but "the link died" - it would sit through the reconnect grace, retry, and either walk back into
+     * the lobby or read a bare disconnect. {@code SESSION_LEAVE} already carries a free-form reason
+     * and the far side already renders it, so the guest is told <em>why</em> while its socket is still
+     * up; the close follows on the same call. The flush between the two is load-bearing: closing a
+     * link discards whatever is still queued on it, which is the same defect the terminal-stop linger
+     * exists for.
+     *
+     * <p><b>Only that one link.</b> {@code service.sendTo} falls back to a broadcast when the id names
+     * nobody, and a broadcast leave would end every other guest's session too - so the peer table is
+     * asked first, and a row whose guest already lost its link is a no-op instead of a session-wide
+     * kick.
+     *
+     * <p><b>What the rest of the session sees.</b> With other guests still connected the guest is
+     * removed from the table and the session keeps running for everybody else; when it was the only
+     * guest, the drop edge is told no reconnect grace is owed, so the host rewinds to "waiting for
+     * guest" and keeps playing - the same shape a guest pressing leave produces.
+     *
+     * @param guestPlayerId the target's player id, never its display name
+     * @return true when the transport actually detached that peer
+     */
+    public boolean kickGuest(String guestPlayerId) {
+        if (service.role() != CoopConnectionRole.HOST || guestPlayerId == null) {
+            return false;
+        }
+        String peerId = guestPlayerId.trim();
+        if (peerId.isEmpty() || !sessionState.hasGuest(peerId)) {
+            return false;
+        }
+        if (!service.isPeerAttached(peerId)) {
+            CoopLog.info(CoopNetPump.class, "Coop kick ignored for " + peerId
+                    + ": no live link is attached for that guest any more");
+            return false;
+        }
+        long now = clockMillis.getAsLong();
+        String name = sessionState.guestDisplayName(peerId);
+        boolean othersRemain = hasOtherActiveGuest(peerId);
+        String removalLine = coop.ui.CoopUiLang.tr(
+                "Co-op: " + name + " was removed from the session.",
+                "Кооп: " + name + " исключён из сессии.");
+        CoopMessages.Message leave = CoopMessages.sessionLeave(sessionState.sessionId(),
+                service.nextSeq(), now, KICK_REASON);
+        service.sendTo(peerId, leave);
+        log("outbound", leave);
+        service.flushOutbound();
+        // The drop edge reads this before it decides to hold a window: a kicked guest must not get
+        // one, or their slot is held for the whole grace and their resume walks back in.
+        kickedPeerIds.add(peerId);
+        reconnect.resumePeer(peerId);
+        if (othersRemain) {
+            removeSingleGuestFromHostSession(peerId, name, KICK_REASON, now, FEED_KICKED, removalLine);
+        }
+        boolean dropped = service.dropGuest(peerId, KICK_REASON);
+        if (!othersRemain) {
+            // Only once the transport confirms it: a latch set for a kick that never happened would
+            // deny the NEXT drop edge its grace window, which is a session ended over a link blip.
+            // Set after the call and still before any frame runs, which is where the drop edge reads
+            // it.
+            partnerLeftDeliberately = dropped;
+            if (dropped) {
+                postFeed(FEED_KICKED, now, removalLine, FEED_WARN_COLOR);
+            }
+        }
+        CoopLog.warn(CoopNetPump.class, "Coop host kicked guest " + name + " (" + peerId + "); "
+                + (othersRemain ? sessionState.guestCount() + " guest(s) remain"
+                        : "the lobby goes back to waiting for a guest"));
+        return dropped;
+    }
+
+    /** R2: the host's guest table for the intel page's Players section; empty on the guest side. */
+    private java.util.List<coop.ui.CoopSessionIntelFeed.PlayerRow> intelPlayerRows() {
+        if (service.role() != CoopConnectionRole.HOST) {
+            return java.util.List.of();
+        }
+        java.util.List<coop.ui.CoopSessionIntelFeed.PlayerRow> rows = new java.util.ArrayList<>();
+        for (coop.session.CoopSessionState.PeerSession peer : sessionState.guests()) {
+            rows.add(new coop.ui.CoopSessionIntelFeed.PlayerRow(peer.playerId(), peer.name()));
+        }
+        return rows;
     }
 
     private void drainFleetDatagrams() {

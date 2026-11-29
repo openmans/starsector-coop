@@ -99,7 +99,14 @@ public final class CoopInGameLauncherSession {
             hostAddress = CoopTitleScreenBridge.detectLocalLanAddress();
         }
         if (playerName.isEmpty()) {
-            playerName = CoopTitleScreenBridge.loadPlayerName();
+            // coop.playerName is the option a player actually sets; the preferences name is only
+            // what they typed into the title-screen field, and "" then means the "User" fallback.
+            String configured = coop.config.CoopOptionsStore.system()
+                    .string(coop.config.CoopOptionsRegistry.PLAYER_NAME);
+            playerName = configured == null ? "" : configured.trim();
+            if (playerName.isEmpty()) {
+                playerName = CoopTitleScreenBridge.loadPlayerName();
+            }
         }
         if (guestHost.isEmpty()) {
             String savedHost = CoopTitleScreenBridge.loadLastJoinHost();

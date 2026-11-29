@@ -1526,6 +1526,25 @@ public class CoopNetService {
     }
 
     /**
+     * R2: whether a sender id names a live TCP link right now.
+     *
+     * <p>The read-only half of {@link #dropGuest}, for the one caller that has to know <em>before</em>
+     * it writes: {@code CoopNetPump.kickGuest} sends a {@code SESSION_LEAVE} to the guest it is about
+     * to drop, and {@link #sendTo} treats an id it cannot resolve as "everyone" - which for a leave
+     * would end every other guest's session too. A stale guest row (a link that died and whose slot
+     * has not been reaped yet) therefore has to be answerable as "nobody" here.
+     */
+    public boolean isPeerAttached(String senderId) {
+        if (senderId == null || senderId.isEmpty()) {
+            return false;
+        }
+        synchronized (lifecycleLock) {
+            CoopPeerLink peer = peerBySenderIdLocked(senderId);
+            return peer != null && peer.channelLive();
+        }
+    }
+
+    /**
      * The host rejected this guest's lobby round (F4). Backs the retry loop off to
      * {@link #REJECTED_RETRY_DELAY_MILLIS} for the next attempt.
      *

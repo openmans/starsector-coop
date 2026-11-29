@@ -10,6 +10,7 @@ import com.fs.starfarer.api.ui.IntelUIAPI;
 import com.fs.starfarer.api.ui.SectorMapAPI;
 import com.fs.starfarer.api.ui.TooltipMakerAPI;
 import com.fs.starfarer.api.util.Misc;
+import coop.net.CoopConnectionRole;
 import coop.util.CoopLog;
 
 import java.awt.Color;
@@ -127,6 +128,21 @@ public class CoopSessionIntel extends BaseIntelPlugin {
     static final String BUTTON_OPEN_CHAT = "coop_open_chat";
     static final String BUTTON_OPEN_TRADE = "coop_open_trade";
     static final String BUTTON_TOGGLE_LANG = "coop_toggle_lang";
+
+    /**
+     * R2: button id for one guest's Kick row.
+     *
+     * <p>A value rather than a {@code "coop_kick:" + id} string because the intel framework hands the
+     * id object straight back to {@link #buttonPressConfirmed} and to
+     * {@link #doesButtonHaveConfirmDialog}, and a record compares by its player id - so no parsing,
+     * and two guests can never collide on a prefix. It carries the <b>player id</b> and never the
+     * display name: two guests may pick the same name, and the transport routes on the id.
+     */
+    public record KickButton(String playerId) {
+        public KickButton {
+            playerId = playerId == null ? "" : playerId.trim();
+        }
+    }
 
     /** Log-once guard for a broken render. Static: one warning per process, not one per open. */
     private static boolean renderFailureLogged;
@@ -394,8 +410,8 @@ public class CoopSessionIntel extends BaseIntelPlugin {
      */
     void render(TooltipMakerAPI info, CoopSessionIntelModel model, float width) {
         CoopSessionIntelModel value = model == null ? CoopSessionIntelModel.empty() : model;
-        Color highlight = Misc.getHighlightColor();
-        Color gray = Misc.getGrayColor();
+        Color highlight = highlightColor();
+        Color gray = grayColor();
 
         info.addPara(CoopUiLang.tr("Role: %s", "Роль: %s"), 10f, highlight,
                 CoopSessionIntelModel.roleText(value.localRole()));
@@ -428,11 +444,52 @@ public class CoopSessionIntel extends BaseIntelPlugin {
             info.addButton("Trade with Partner", BUTTON_OPEN_TRADE, 220f, 26f, 6f);
         }
 
+        renderPlayers(info, value, highlight, gray);
         renderLink(info, value, highlight, gray);
         renderPeer(info, value, gray);
         renderReachability(info, value, highlight);
         renderEvents(info, value, gray);
         renderHistory(info, value, highlight, gray);
+    }
+
+    /**
+     * R2: who is connected, and the host's Kick control.
+     *
+     * <p>Host only, by construction - the list is the host's guest table, and a guest has no table to
+     * show (its "Partner" line above already names the other end). Drawing an empty section on the
+     * guest would suggest it could have one.
+     *
+     * <p>One line per guest: name and a short player id. The id is what makes two guests with the
+     * same name distinguishable, and the full id - not the short one - is what the button carries.
+     */
+    private void renderPlayers(TooltipMakerAPI info, CoopSessionIntelModel model, Color highlight,
+                               Color gray) {
+        if (model.localRole() != CoopConnectionRole.HOST) {
+            return;
+        }
+        info.addSectionHeading(CoopUiLang.tr("Players", "Игроки"), Alignment.MID, 12f);
+        List<CoopSessionIntelFeed.PlayerRow> players = CoopSessionIntelFeed.players();
+        if (players.isEmpty()) {
+            info.addPara(CoopUiLang.tr("No guests are connected.", "Гости не подключены."), gray, 6f);
+            return;
+        }
+        boolean kickable = CoopSessionIntelFeed.isKickAvailable();
+        float pad = 6f;
+        for (CoopSessionIntelFeed.PlayerRow player : players) {
+            info.addPara(player.name() + "  (" + shortPlayerId(player.playerId()) + ")", pad, highlight);
+            pad = 2f;
+            if (!kickable) {
+                continue;
+            }
+            info.addButton(CoopUiLang.tr("Kick " + player.name(), "Выгнать " + player.name()),
+                    new KickButton(player.playerId()), 200f, 22f, 6f);
+        }
+    }
+
+    /** The first eight characters of a player id: enough to tell two guests apart on one line. */
+    static String shortPlayerId(String playerId) {
+        String id = playerId == null ? "" : playerId.trim();
+        return id.length() <= 8 ? id : id.substring(0, 8);
     }
 
     private void renderLink(TooltipMakerAPI info, CoopSessionIntelModel model, Color highlight,
@@ -539,10 +596,104 @@ public class CoopSessionIntel extends BaseIntelPlugin {
             CoopSessionIntelFeed.requestOpenChat();
         } else if (BUTTON_OPEN_TRADE.equals(buttonId)) {
             CoopSessionIntelFeed.requestOpenTrade();
+        } else if (buttonId instanceof KickButton kick) {
+            // The pump answers whether the guest was actually dropped. Either way the page is
+            // re-rendered: on a success the row is gone, and on a refusal the row is still there,
+            // which is the honest way to say "not now" for a guest whose link had already died.
+            CoopSessionIntelFeed.requestKick(kick.playerId());
+            if (ui != null) {
+                ui.updateUIForItem(this);
+            }
         }
     }
 
+    // ---- confirmation ----------------------------------------------------------------------------
+
+    /**
+     * R2: a kick is irreversible from the host's side - there is no "let them back in" that does not
+     * go through the whole lobby again - so it takes the engine's confirm step, exactly like the
+     * options page's destructive rows. One stray click on a list of three names must not end somebody
+     * else's evening.
+     */
+    @Override
+    public boolean doesButtonHaveConfirmDialog(Object buttonId) {
+        try {
+            return buttonId instanceof KickButton kick && !kick.playerId().isEmpty();
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    /** Wider than the base 550: the prompt is three short paragraphs, so they do not wrap into a column. */
+    @Override
+    public float getConfirmationPromptWidth(Object buttonId) {
+        return 620f;
+    }
+
+    @Override
+    public void createConfirmationPrompt(Object buttonId, TooltipMakerAPI prompt) {
+        if (!(buttonId instanceof KickButton kick)) {
+            return;
+        }
+        try {
+            String name = nameForPlayer(kick.playerId());
+            String text = CoopUiLang.tr(
+                    "Kick " + name + " from this co-op session?\n"
+                            + "Their connection is closed immediately and they are told the host removed them.\n"
+                            + "Everybody else stays connected.",
+                    "Выгнать " + name + " из сессии коопа?\n"
+                            + "Соединение будет разорвано сразу, игрок увидит, что его исключил хост.\n"
+                            + "Остальные игроки останутся в сессии.");
+            prompt.addPara(text, textColor(), 0f);
+        } catch (RuntimeException | LinkageError ex) {
+            logRenderFailureOnce(ex);
+        }
+    }
+
+    /** The live display name for a player id, falling back to a short id the host can still match. */
+    private static String nameForPlayer(String playerId) {
+        for (CoopSessionIntelFeed.PlayerRow player : CoopSessionIntelFeed.players()) {
+            if (player.playerId().equals(playerId)) {
+                return player.name();
+            }
+        }
+        String shortId = shortPlayerId(playerId);
+        return shortId.isEmpty() ? CoopUiLang.tr("this guest", "этого гостя") : shortId;
+    }
+
     // ---- colours ---------------------------------------------------------------------------------
+
+    /**
+     * The engine palette, with a plain fallback when there is no running game.
+     *
+     * <p>{@code Misc} reads every one of these out of {@code Global.getSettings()}, which is null
+     * under unit test - so an unguarded colour lookup turns the whole page into the "unavailable"
+     * line in exactly the environment the page's layout is tested in. In a real session these return
+     * the vanilla values unchanged.
+     */
+    static Color highlightColor() {
+        try {
+            return Misc.getHighlightColor();
+        } catch (RuntimeException | LinkageError ex) {
+            return Color.WHITE;
+        }
+    }
+
+    static Color grayColor() {
+        try {
+            return Misc.getGrayColor();
+        } catch (RuntimeException | LinkageError ex) {
+            return Color.GRAY;
+        }
+    }
+
+    static Color textColor() {
+        try {
+            return Misc.getTextColor();
+        } catch (RuntimeException | LinkageError ex) {
+            return Color.WHITE;
+        }
+    }
 
     /** Green while the numbers are fine, yellow once they are in the doctor's degraded range. */
     private static Color linkColor(CoopSessionIntelModel.LinkSample sample) {

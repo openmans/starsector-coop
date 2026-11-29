@@ -317,6 +317,46 @@ class CoopNetServiceTest {
         }
     }
 
+    /**
+     * R2: the read-only half of {@link CoopNetService#dropGuest}, which the host's kick asks before it
+     * writes a {@code SESSION_LEAVE}: {@code sendTo} broadcasts an id it cannot resolve, and a
+     * broadcast leave would end every other guest's session too.
+     */
+    @Test
+    void isPeerAttachedNamesTheLiveLinkAndNothingElse() throws Exception {
+        int port = reserveLocalPort();
+        CoopNetService host = new CoopNetService();
+        CoopNetService guest = new CoopNetService();
+        try {
+            assertFalse(host.isPeerAttached(null), "no id is nobody");
+            assertFalse(host.isPeerAttached(""), "an empty id is nobody");
+
+            host.startHost(port);
+            guest.connect("127.0.0.1", port);
+            waitUntil(() -> bothConnected(host, guest), "host and guest connected");
+
+            // A socket that has not stamped an id is nobody the host can name yet.
+            assertFalse(host.isPeerAttached("guest-player"));
+
+            guest.setLocalSenderId("guest-player");
+            guest.send(CoopMessages.sessionLeave("session-a", 1L, 1_000L,
+                    CoopMessages.LEAVE_REASON_MENU));
+            waitUntil(() -> {
+                guest.flushOutbound();
+                return host.pollInbound() != null;
+            }, "the host read the guest's first message and learned its id");
+
+            assertTrue(host.isPeerAttached("guest-player"), "the id now names a live link");
+
+            assertTrue(host.dropGuest("guest-player", "test"));
+            assertFalse(host.isPeerAttached("guest-player"),
+                    "a closed link is not attached, which is what stops a second kick from broadcasting");
+        } finally {
+            guest.shutdown();
+            host.shutdown();
+        }
+    }
+
     @Test
     void droppingTheActiveConnectionTakesTheOrdinaryDisconnectPathAndTheGuestRetries() throws Exception {
         int port = reserveLocalPort();

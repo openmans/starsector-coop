@@ -89,6 +89,15 @@ public class RecordingNetService extends CoopNetService {
     /** F4: reasons passed to {@link CoopNetService#stopReconnecting(String)}. */
     public final List<String> stopReconnectingReasons = new ArrayList<>();
 
+    /**
+     * R2: sender ids {@link #isPeerAttached(String)} answers true for. The fake has no sockets, so the
+     * real table is always empty; a kick test says which guest it wants to look connected.
+     */
+    public final java.util.Set<String> attachedPeers = new java.util.LinkedHashSet<>();
+
+    /** R2: the ids handed to {@link #sendTo}, so a test can prove a kick is unicast and not a broadcast. */
+    public final List<String> sendToTargets = new ArrayList<>();
+
     /** F4: {@link CoopNetService#noteLobbyRejected()} call count. */
     public int lobbyRejectBackoffs;
 
@@ -160,8 +169,15 @@ public class RecordingNetService extends CoopNetService {
 
     @Override
     public void sendTo(String senderId, CoopMessages.Message message) {
+        sendToTargets.add(senderId);
         sent.add(message);
         pendingOutbound.add(message);
+    }
+
+    /** R2: the transport's live-link predicate, answered from {@link #attachedPeers}. */
+    @Override
+    public boolean isPeerAttached(String senderId) {
+        return senderId != null && attachedPeers.contains(senderId.trim());
     }
 
     /**

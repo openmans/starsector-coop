@@ -165,7 +165,9 @@ public abstract class CoopDesyncDialog implements InteractionDialogPlugin, CoopD
             // 0.1.1: the one session ending that is not a failure to resume anything, and the feed
             // banner beside the dialog must not call a deliberate quit one.
             case SESSION -> value.sessionCause() == CoopDesyncReason.SessionCause.PARTNER_LEFT
-                    ? "partner left the game" : "session not resumed";
+                    ? "partner left the game"
+                    : value.sessionCause() == CoopDesyncReason.SessionCause.KICKED
+                            ? "host removed you" : "session not resumed";
             case UNMAPPED -> "session ended";
         };
     }
@@ -664,6 +666,7 @@ public abstract class CoopDesyncDialog implements InteractionDialogPlugin, CoopD
                         + " dropped.";
                 case ENDED_BY_PLAYER -> "The co-op session was ended by hand.";
                 case PARTNER_LEFT -> partner() + " left the game.";
+                case KICKED -> "The host removed you from the session.";
                 case OTHER -> "The co-op session ended.";
             };
         }
@@ -716,6 +719,12 @@ public abstract class CoopDesyncDialog implements InteractionDialogPlugin, CoopD
                     body.add("Nothing went wrong and nothing was lost. Start a fresh session"
                             + " whenever you are both ready: load your co-op saves and connect"
                             + " again.");
+                }
+                case KICKED -> {
+                    body.add("The host took you out of its session from the Co-op Session intel"
+                            + " page. Nothing on your side failed - your co-op save is intact.");
+                    body.add("To play again, agree a new session with the host, then load that"
+                            + " save and connect.");
                 }
                 case OTHER -> {
                     body.add("The link is down and the session was released.");
