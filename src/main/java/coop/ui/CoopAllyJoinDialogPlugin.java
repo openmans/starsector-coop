@@ -10,6 +10,7 @@ import com.fs.starfarer.api.util.Misc;
 import coop.combat.CoopAllyReinforceCoordinator.JoinChoice;
 import coop.combat.CoopAllyReinforceCoordinator.JoinOffer;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Consumer;
@@ -28,12 +29,20 @@ public final class CoopAllyJoinDialogPlugin implements InteractionDialogPlugin, 
 
     private final JoinOffer offer;
     private final Consumer<JoinChoice> onDecision;
+    /** The invited player's own name, so the prompt can say which side they are joining. */
+    private final String localPlayerName;
     private InteractionDialogAPI dialog;
     private boolean decided;
 
     public CoopAllyJoinDialogPlugin(JoinOffer offer, Consumer<JoinChoice> onDecision) {
+        this(offer, onDecision, "");
+    }
+
+    public CoopAllyJoinDialogPlugin(JoinOffer offer, Consumer<JoinChoice> onDecision,
+                                    String localPlayerName) {
         this.offer = Objects.requireNonNull(offer, "offer");
         this.onDecision = Objects.requireNonNull(onDecision, "onDecision");
+        this.localPlayerName = localPlayerName == null ? "" : localPlayerName.trim();
     }
 
     @Override
@@ -44,13 +53,13 @@ public final class CoopAllyJoinDialogPlugin implements InteractionDialogPlugin, 
         text.clear();
         opts.clearOptions();
 
-        text.addPara(CoopUiLang.tr("Partner Battle Reinforcement", "Подкрепление напарнику в бой"),
-                Misc.getHighlightColor());
-        text.addPara(CoopUiLang.tr(
-                offer.fighterName() + " is engaging " + offer.enemySummary()
-                        + " (" + offer.distanceSu() + " su away).",
-                offer.fighterName() + " вступает в бой с " + offer.enemySummary()
-                        + " (дистанция: " + offer.distanceSu() + " su)."));
+        List<String> lines = invitationLines(offer, localPlayerName);
+        text.addPara(lines.get(0), Misc.getHighlightColor());
+        // The three lines that answer "who is fighting, which side am I on, where am I": the player
+        // name and the inviting side are highlighted so nobody has to work out whose battle this is.
+        text.addPara(lines.get(1), Misc.getHighlightColor(), sideHighlights(offer, localPlayerName));
+        text.addPara(lines.get(2), Misc.getHighlightColor(), sideHighlights(offer, localPlayerName));
+        text.addPara(lines.get(3), Misc.getGrayColor());
         text.addPara(CoopUiLang.tr("Choose how your fleet should participate in this battle:",
                 "Выберите, как ваш флот примет участие в этом бою:"), Misc.getGrayColor());
         text.addPara(CoopUiLang.tr(
@@ -71,6 +80,28 @@ public final class CoopAllyJoinDialogPlugin implements InteractionDialogPlugin, 
                 "Отправить флот как ИИ-союзника (без пилотирования)"), JoinChoice.JOIN_AI);
         opts.addOption(CoopUiLang.tr("Decline (stay out of this battle)",
                 "Отказаться (не участвовать в бою)"), JoinChoice.DECLINE);
+    }
+
+
+    /** The prompt's fixed lines: heading, the fight, the sides, the distance. */
+    static List<String> invitationLines(JoinOffer offer, String localPlayerName) {
+        String you = localPlayerName == null || localPlayerName.isBlank()
+                ? CoopUiLang.tr("you", "ты") : localPlayerName.trim();
+        String fighter = offer.fighterName();
+        return List.of(
+                CoopUiLang.tr("Partner Battle Reinforcement", "Подкрепление напарнику в бой"),
+                CoopUiLang.tr(fighter + " is fighting " + offer.enemySummary() + ".",
+                        fighter + " ведёт бой против " + offer.enemySummary() + "."),
+                CoopUiLang.tr("You, " + you + ", would join " + fighter + "'s side as an ally.",
+                        "Ты, " + you + ", вступаешь на стороне " + fighter + " как союзник."),
+                CoopUiLang.tr(offer.distanceSu() + " su away.", "Дистанция: " + offer.distanceSu() + " su."));
+    }
+
+    /** Substrings to highlight: the player's own name and the side they would be fighting for. */
+    static String[] sideHighlights(JoinOffer offer, String localPlayerName) {
+        String you = localPlayerName == null ? "" : localPlayerName.trim();
+        String fighter = offer.fighterName();
+        return you.isEmpty() ? new String[] {fighter} : new String[] {you, fighter};
     }
 
     @Override

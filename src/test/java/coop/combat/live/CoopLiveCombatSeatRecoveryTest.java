@@ -19,7 +19,9 @@ import java.util.Set;
 
 import static coop.testing.ProxyDefaults.defaultValue;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -169,10 +171,14 @@ class CoopLiveCombatSeatRecoveryTest {
     @Test
     void theClientSaysItIsAnObserverExactlyOnce() {
         CoopLiveCombatSession session = new CoopLiveCombatSession();
+        // A seat that names a ship the stream never spawns: the arena opens, but this side has no
+        // hull to fly, which is exactly the observer case. A seat of zero no longer opens an arena
+        // at all (see CoopLiveCombatSession: "ship is not ready for battle, and it will not let me
+        // steer"), so it cannot be used to reach this state any more.
         session.acceptClientInit(
-                new CombatInit(BATTLE, 18_000f, 16_000f, "Host", "guest-1", 0, List.of()), "host");
+                new CombatInit(BATTLE, 18_000f, 16_000f, "Host", "guest-1", 42, List.of()), "host");
         assertTrue(session.isClientArenaActive(),
-                "the INIT arms the arena launch; the frame below is what opens it");
+                "a real seat arms the arena launch; the frame below is what opens it");
 
         CoopLiveCombatClient client = new CoopLiveCombatClient(session, new NoopTransport(), "Alex");
         LogCapture log = LogCapture.attach(CoopLiveCombatClient.class);
@@ -185,6 +191,48 @@ class CoopLiveCombatSeatRecoveryTest {
         List<String> lines = log.messages().stream()
                 .filter(m -> m.contains("observer - no seat")).toList();
         assertEquals(1, lines.size(), "one line per arena, not per frame: " + log.messages());
+    }
+
+    // ---- client: a seat-less INIT never opens an arena -------------------------------------------
+
+    @Test
+    void aSeatlessInitHoldsTheCampaignInsteadOfOpeningAnArena() {
+        CoopLiveCombatSession session = new CoopLiveCombatSession();
+        session.acceptClientInit(
+                new CombatInit(BATTLE, 18_000f, 16_000f, "Host", "guest-1", 0, List.of()), "host");
+
+        assertFalse(session.isClientArenaActive(),
+                "seat 0 would hand the player a dummy flagship that vanilla refuses to let them fly");
+        assertTrue(session.isWaitingForSeat(), "the seat is still coming");
+        assertNull(session.consumePendingClientLaunch(), "nothing may be launched yet");
+    }
+
+    @Test
+    void aLaterInitWithARealSeatOpensTheArena() {
+        CoopLiveCombatSession session = new CoopLiveCombatSession();
+        session.acceptClientInit(
+                new CombatInit(BATTLE, 18_000f, 16_000f, "Host", "guest-1", 0, List.of()), "host");
+        session.acceptClientInit(
+                new CombatInit(BATTLE, 18_000f, 16_000f, "Host", "guest-1", 42, List.of()), "host");
+
+        assertFalse(session.isWaitingForSeat(), "the seat arrived; the wait is over");
+        assertTrue(session.isClientArenaActive());
+        assertEquals(42, session.pilotedShipNetId());
+        assertNotNull(session.consumePendingClientLaunch());
+    }
+
+    @Test
+    void theSeatWaitExpiresSoAGuestNeverWaitsForever() {
+        CoopLiveCombatSession session = new CoopLiveCombatSession();
+        session.acceptClientInit(
+                new CombatInit(BATTLE, 18_000f, 16_000f, "Host", "guest-1", 0, List.of()), "host");
+
+        long since = System.currentTimeMillis();
+        assertFalse(session.seatWaitExpired(since + 1_000L, 10_000L), "one second is not a timeout");
+        assertTrue(session.seatWaitExpired(since + 10_001L, 10_000L));
+
+        session.clearSeatWait();
+        assertFalse(session.isWaitingForSeat(), "a cleared wait never expires twice");
     }
 
     // ---- fixtures ---------------------------------------------------------------------------------

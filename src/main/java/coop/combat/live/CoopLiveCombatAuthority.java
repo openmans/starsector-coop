@@ -862,9 +862,17 @@ public final class CoopLiveCombatAuthority {
             // Re-attach if this client's input resumed after an earlier timeout fallback.
             if (seat != null && seat.ship.isAlive() && !seat.ship.isHulk()) {
                 long lastInputAt = session.latestPilotInputAtMillis(playerId);
-                if (seat.ai != null && seat.ai.isFallbackTriggered()
-                        && lastInputAt > 0L
-                        && nowMillis - lastInputAt < CoopRemotePilotShipAI.INPUT_TIMEOUT_MILLIS) {
+                boolean inputFresh = lastInputAt > 0L
+                        && nowMillis - lastInputAt < CoopRemotePilotShipAI.INPUT_TIMEOUT_MILLIS;
+                // The AI hand-off after an input timeout replaces this ship's AI outright, and an AI
+                // object that was removed cannot reattach itself: once vanilla flew the hull it kept
+                // flying it, shields and all, while the pilot was still sending input ("the bot takes
+                // the controls as if the two of us fly it", 2026-11-29). Reattaching by identity
+                // rather than by the fallback flag covers every way the AI can be swapped out.
+                boolean ours = seat.ai != null && seat.ship.getShipAI() == seat.ai;
+                if (seat.ai != null && !ours && inputFresh) {
+                    attachRemotePilot(playerId, seat.ship, seat.netId);
+                } else if (seat.ai != null && seat.ai.isFallbackTriggered() && inputFresh) {
                     attachRemotePilot(playerId, seat.ship, seat.netId);
                 }
                 continue;

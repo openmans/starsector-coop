@@ -218,7 +218,17 @@ public final class CoopCombatInputCapture {
                     mask |= CoopCombatNetCodec.CMD_SHIELD_DESIRED_ON;
                 }
             } else {
-                if (rmbClicked) {
+                // Vanilla raises the shield on the right mouse button, but a pilot's hands expect
+                // Shift to do it (the 2026-11-29 report: "shift does nothing, plain presses and
+                // firing work"). Both are honoured: Shift holds the shield up, right click toggles.
+                boolean shiftHeld = safeKeyDown(Keyboard.KEY_LSHIFT)
+                        || safeKeyDown(Keyboard.KEY_RSHIFT);
+                if (shiftHeld) {
+                    if (!desiredShieldOn) {
+                        lastLocalShieldClickAtMillis = nowMillis;
+                    }
+                    desiredShieldOn = true;
+                } else if (rmbClicked) {
                     desiredShieldOn = !desiredShieldOn;
                     lastLocalShieldClickAtMillis = nowMillis;
                 }

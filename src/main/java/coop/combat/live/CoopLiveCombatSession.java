@@ -51,6 +51,8 @@ public final class CoopLiveCombatSession {
     private CombatInit pendingClientInit;
     private CombatInit activeClientInit;
     private boolean clientArenaLaunchRequested;
+    /** When a seat-less INIT first left us waiting for a real pilot seat; 0 when not waiting. */
+    private long seatWaitSinceMillis;
     private boolean clientArenaActive;
 
     // Pilot control state (R5-2 M2: one slot per client; the single 1:1 view is the partner's)
@@ -286,7 +288,21 @@ public final class CoopLiveCombatSession {
         this.pendingClientInit = init;
         this.activeClientInit = init;
         this.pilotedShipNetId = init.initialPilotNetId();
-        this.clientArenaLaunchRequested = true;
+        // A seat of zero means the authority has no hull of ours in its engine. Opening the arena
+        // anyway hands the player a dummy flagship that is not combat-ready and refuses to be
+        // flown - the 2026-11-29 "ship is not ready for battle, and it will not let me steer"
+        // report. Wait for the late INIT that names a real seat instead; the authority sends one as
+        // soon as it can seat us, and if it never does the wait expires with a feed line rather
+        // than a broken battle.
+        if (init.initialPilotNetId() > 0) {
+            this.clientArenaLaunchRequested = true;
+            this.seatWaitSinceMillis = 0L;
+        } else {
+            this.clientArenaLaunchRequested = false;
+            if (this.seatWaitSinceMillis == 0L) {
+                this.seatWaitSinceMillis = System.currentTimeMillis();
+            }
+        }
         this.clientArenaActive = false;
         this.remotePaused = false;
         this.pausedByName = "";
@@ -306,6 +322,22 @@ public final class CoopLiveCombatSession {
         clientArenaLaunchRequested = false;
         clientArenaActive = true;
         return pendingClientInit;
+    }
+
+    /**
+     * True while a seat-less {@code COMBAT_INIT} is waiting for the authority to name a real pilot
+     * ship; {@code timeoutMillis} bounds the wait so a guest never sits in the campaign forever.
+     */
+    public synchronized boolean seatWaitExpired(long nowMillis, long timeoutMillis) {
+        return seatWaitSinceMillis > 0L && nowMillis - seatWaitSinceMillis >= timeoutMillis;
+    }
+
+    public synchronized boolean isWaitingForSeat() {
+        return seatWaitSinceMillis > 0L;
+    }
+
+    public synchronized void clearSeatWait() {
+        seatWaitSinceMillis = 0L;
     }
 
     public synchronized boolean isClientArenaActive() {
@@ -650,12 +682,14 @@ public final class CoopLiveCombatSession {
         clientPlayerIds.clear();
         localPlayerId = "";
         clearQueuesLocked();
+        this.seatWaitSinceMillis = 0L;
     }
 
     public synchronized void reset() {
         endBattle();
         partnerPlayerId = "";
         partnerDisplayName = "";
+        this.seatWaitSinceMillis = 0L;
     }
 
     private boolean matchesActiveBattle(String incomingBattleId) {

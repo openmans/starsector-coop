@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.45 (the seat, the shield, and whose battle this is)
+
+- **A seat-less battle is never opened.** A `COMBAT_INIT` whose pilot seat is zero used to launch the
+  puppet arena anyway, which handed the player a dummy flagship that vanilla calls "not ready for
+  battle" and refuses to fly. The arena now waits for the INIT that names a real seat - the authority
+  sends one as soon as it can seat the guest - and gives up with a feed line after ten seconds instead
+  of leaving a broken battle on screen.
+- **The AI no longer takes the hull away from the pilot.** A missed input packet used to hand the ship
+  to vanilla AI immediately, and `resetDefaultAI()` cannot be undone by the AI object that was
+  removed: the hull kept flying and raising its own shields while the pilot was still sending input
+  ("the bot takes the controls as if the two of us fly it"). The hull now coasts for 3.5 s, only goes
+  to vanilla AI after 12 s of silence, and the authority reattaches the pilot's AI by object identity
+  the moment input resumes.
+- **Shift raises the shield.** Vanilla binds the shield to the right mouse button, which the capture
+  already sent; a pilot's hands expect Shift, so holding either now raises it. When the shield state
+  and the stream disagree the host logs one line a second, so a shield that never answers is
+  distinguishable from an input that never arrived.
+- **The reinforcement prompt says whose battle it is.** It names the fight, the side you would join and
+  you yourself - `Ты, Артур, вступаешь на стороне Host как союзник.` - with your own name and the side
+  highlighted, instead of one sentence about somebody else's battle.
+- Tests: 8 new, 4 974 total.
+
 ## 0.2.44 (the partner's ships keep their fit)
 
 - **Weapons and vents travel with the roster.** `CoopFleetSnapshot.Member` now carries the fitted

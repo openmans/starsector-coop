@@ -368,7 +368,13 @@ public final class CoopLiveCombatClient {
      * the keyboard.
      */
     private void noteNoSeatOnce(long nowMillis) {
-        if (noSeatLogged || !arenaInitialized || session.pilotedShipNetId() > 0) {
+        if (noSeatLogged || !arenaInitialized) {
+            return;
+        }
+        // "No seat" means "no ship of ours in this arena", not "the seat id is zero": a seat that
+        // names a hull the stream never spawns is just as unflyable, and the log has to say so.
+        int seat = session.pilotedShipNetId();
+        if (seat > 0 && shipsByNetId.containsKey(seat)) {
             return;
         }
         long age = arenaStartedAtMillis <= 0L || nowMillis < arenaStartedAtMillis

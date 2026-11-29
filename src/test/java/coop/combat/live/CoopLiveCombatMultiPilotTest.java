@@ -320,6 +320,19 @@ class CoopLiveCombatMultiPilotTest {
 
         assertTrue(aiA.isFallbackTriggered(),
                 "A's silence must time out A's ship after " + CoopRemotePilotShipAI.INPUT_TIMEOUT_MILLIS + " ms");
+        assertEquals(0, hullA.resetAiCalls,
+                "a short silence only makes the hull coast; the AI hand-off is not immediate");
+        // Long silence: now the hull really goes to vanilla AI, once.
+        for (long now = timeoutAt + 100L;
+             now <= 10_100L + CoopRemotePilotShipAI.VANILLA_AI_HANDOFF_MILLIS + 300L; now += 100L) {
+            clock[0] = now;
+            if ((now - 10_100L) % 200L == 0L) {
+                session.acceptPilotInput(PILOT_B,
+                        input(BATTLE, ++bSeq, 2, CoopCombatNetCodec.CMD_ACCEL), now);
+            }
+            aiA.advance(1f / 60f);
+            aiB.advance(1f / 60f);
+        }
         assertEquals(1, hullA.resetAiCalls, "A's hull goes back to the vanilla AI exactly once");
         assertFalse(aiB.isFallbackTriggered(), "B never stopped sending and must not time out");
         assertTrue(hullB.commands.contains("ACCELERATE"),

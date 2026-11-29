@@ -5937,6 +5937,8 @@ public class CoopNetPump implements EveryFrameScript {
     private static final long LIVE_COMBAT_STATS_INTERVAL_MILLIS = 10_000L;
     /** How long a client arena launch may go without a combat frame before the session is released. */
     private static final long LIVE_COMBAT_ARENA_LAUNCH_TIMEOUT_MILLIS = 20_000L;
+    /** How long a seat-less COMBAT_INIT may hold the guest in the campaign before giving up. */
+    private static final long LIVE_COMBAT_SEAT_WAIT_MILLIS = 10_000L;
     private long lastLiveCombatStatsAtMillis;
     private long liveCombatArenaLaunchedAtMillis;
 
@@ -11374,7 +11376,8 @@ public class CoopNetPump implements EveryFrameScript {
                 return;
             }
             coop.ui.CoopAllyJoinDialogPlugin plugin = new coop.ui.CoopAllyJoinDialogPlugin(
-                    offer, choice -> onLocalAllyJoinDecision(offer, choice));
+                    offer, choice -> onLocalAllyJoinDecision(offer, choice),
+                    localPlayerName(service.role()));
             allyJoinDialogs.request(plugin);
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopNetPump.class, "Failed to handle ALLY_JOIN_OFFER", ex);
@@ -13192,11 +13195,22 @@ public class CoopNetPump implements EveryFrameScript {
                             liveCombatClient.resetState();
                         }
                         liveCombatSession.acceptClientInit(init, message.senderId());
-                        coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
-                                        "Entering live real-time co-op battle with " + init.authorityName() + "!",
-                                        "Входим в живой кооп-бой с " + init.authorityName() + "!"),
-                                com.fs.starfarer.api.util.Misc.getPositiveHighlightColor(),
-                                coop.ui.CoopFeed.Severity.IMPORTANT);
+                        if (init.initialPilotNetId() > 0) {
+                            coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                                            "Entering live real-time co-op battle with " + init.authorityName() + "!",
+                                            "Входим в живой кооп-бой с " + init.authorityName() + "!"),
+                                    com.fs.starfarer.api.util.Misc.getPositiveHighlightColor(),
+                                    coop.ui.CoopFeed.Severity.IMPORTANT);
+                        } else {
+                            // Never open a battle we cannot steer: a seat of zero would hand the player
+                            // a dummy flagship that vanilla calls "not ready for battle".
+                            coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                                            "Co-op: " + init.authorityName()
+                                                    + " is finding a ship for you - holding the battle.",
+                                            "Кооп: " + init.authorityName()
+                                                    + " ищет для тебя корабль - бой пока не открываем."),
+                                    null, coop.ui.CoopFeed.Severity.IMPORTANT);
+                        }
                     }
                 }
                 case COMBAT_SPAWN -> liveCombatSession.enqueueSpawn(
@@ -13284,6 +13298,25 @@ public class CoopNetPump implements EveryFrameScript {
                 liveCombatClient.resetState();
             }
             liveCombatSession.reset();
+        }
+        // A seat-less INIT opened nobody's arena; give the authority a bounded window to seat us.
+        if (liveCombatSession.role() == coop.combat.live.CoopLiveCombatSession.Role.CLIENT
+                && liveCombatSession.isWaitingForSeat()
+                && liveCombatSession.seatWaitExpired(clockMillis.getAsLong(),
+                        LIVE_COMBAT_SEAT_WAIT_MILLIS)) {
+            liveCombatSession.clearSeatWait();
+            CoopLog.warn(CoopNetPump.class, "Coop live combat: no pilot seat after "
+                    + LIVE_COMBAT_SEAT_WAIT_MILLIS + " ms; staying in the campaign");
+            coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                            "Co-op: the host could not put you in a ship for this battle - staying in the campaign.",
+                            "Кооп: хост не смог посадить тебя в корабль - остаёмся в кампании."),
+                    com.fs.starfarer.api.util.Misc.getNegativeHighlightColor(),
+                    coop.ui.CoopFeed.Severity.IMPORTANT);
+            if (liveCombatClient != null) {
+                liveCombatClient.resetState();
+            }
+            liveCombatSession.reset();
+            return;
         }
         // Pending client arena launch triggered by COMBAT_INIT
         coop.combat.live.CoopCombatNetCodec.CombatInit init = liveCombatSession.consumePendingClientLaunch();

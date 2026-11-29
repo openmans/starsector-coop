@@ -29,8 +29,10 @@ import java.util.function.LongSupplier;
  */
 public final class CoopRemotePilotShipAI implements ShipAIPlugin {
 
-    /** If input stops arriving for 3.5 s, fall back to vanilla AI until input resumes. */
+    /** If input stops arriving for 3.5 s, the hull coasts and our AI stops issuing commands. */
     public static final long INPUT_TIMEOUT_MILLIS = 3_500L;
+    /** After this long with no input at all the hull is handed to vanilla AI (a gone client). */
+    public static final long VANILLA_AI_HANDOFF_MILLIS = 12_000L;
 
     private final ShipAPI ship;
     private final int shipNetId;
@@ -45,10 +47,14 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
     private final ShipAIConfig aiConfig = new ShipAIConfig();
 
     private int lastToggleShieldBit;
+    /** Throttle for the shield-state line; 0 means "nothing logged yet". */
+    private long lastShieldLogAtMillis;
     private int lastSelectedGroup = -1;
     private int lastAppliedAutofireMask = -1;
     private long attachedAtMillis;
     private boolean fallbackTriggered;
+    /** One-shot: the hull has been handed to vanilla AI after a long silence. */
+    private boolean handedOff;
 
     public CoopRemotePilotShipAI(ShipAPI ship, int shipNetId,
                                  CoopLiveCombatSession session, LongSupplier clockMillis) {
@@ -111,14 +117,26 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
         long graceAnchor = Math.max(lastInputAt > 0L ? lastInputAt : attachedAtMillis, resumeAnchorMillis);
         long timeout = lastInputAt > 0L ? INPUT_TIMEOUT_MILLIS : 8_000L;
         if (now - graceAnchor > timeout) {
+            // Coast first, hand off later. Dropping the hull to vanilla AI the moment a packet is a
+            // few seconds late is what made a pilot lose the ship for good: the AI object is removed
+            // by resetDefaultAI() and cannot put itself back, so the hull kept flying itself - and
+            // raising its own shields - while the pilot was still sending input.
             if (!fallbackTriggered) {
                 fallbackTriggered = true;
                 CoopLog.info(CoopRemotePilotShipAI.class,
                         "Coop remote pilot input timed out for ship netId=" + shipNetId
-                                + "; returning ship to AI control");
-                try {
-                    ship.resetDefaultAI();
-                } catch (RuntimeException | LinkageError ignored) {
+                                + "; the hull coasts until input resumes");
+            }
+            if (now - graceAnchor > VANILLA_AI_HANDOFF_MILLIS) {
+                if (!handedOff) {
+                    handedOff = true;
+                    CoopLog.info(CoopRemotePilotShipAI.class,
+                            "Coop remote pilot gone for " + VANILLA_AI_HANDOFF_MILLIS
+                                    + " ms; handing ship netId=" + shipNetId + " to vanilla AI");
+                    try {
+                        ship.resetDefaultAI();
+                    } catch (RuntimeException | LinkageError ignored) {
+                    }
                 }
             }
             return;
@@ -180,6 +198,17 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
             boolean currentlyOn = isShieldOrPhaseActive(ship);
             if (wantOn != currentlyOn) {
                 ship.giveCommand(ShipCommand.TOGGLE_SHIELD_OR_PHASE_CLOAK, null, 0);
+                // A shield that never answers is indistinguishable from an input that never arrived.
+                // One line a second, per ship, says which of the two it was.
+                long nowMillis = System.currentTimeMillis();
+                if (nowMillis - lastShieldLogAtMillis > 1000L) {
+                    lastShieldLogAtMillis = nowMillis;
+                    String hull = ship.getHullSpec() == null ? "?"
+                            : ship.getHullSpec().getHullId();
+                    CoopLog.info(CoopRemotePilotShipAI.class, "Coop remote pilot shield "
+                            + (wantOn ? "up" : "down") + " for " + hull
+                            + " (was " + (currentlyOn ? "up" : "down") + ")");
+                }
             }
         } else {
             int toggleBit = mask & CoopCombatNetCodec.CMD_SHIELD_TOGGLE;
