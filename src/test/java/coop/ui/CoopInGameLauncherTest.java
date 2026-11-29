@@ -124,8 +124,20 @@ class CoopInGameLauncherTest {
     void sessionArmsHostGuestAndDisablesCleanlyThroughOptionsStore() {
         InMemoryJsonSource jsonSource = new InMemoryJsonSource();
         Properties props = new Properties();
-        CoopOptionsStore store = new CoopOptionsStore(jsonSource, props::getProperty);
+        // R2c: the password is not a setting, so the store cannot carry it; the session hands it to
+        // the process as a system property instead. This store reads the real property layer, which
+        // is what CoopOptionsStore.system() does in the game.
+        CoopOptionsStore store = new CoopOptionsStore(jsonSource, System::getProperty);
+        System.clearProperty(CoopOptionsRegistry.PASSWORD);
+        try {
+            sessionArmsHostGuestAndDisablesCleanly(store, jsonSource);
+        } finally {
+            System.clearProperty(CoopOptionsRegistry.PASSWORD);
+        }
+    }
 
+    private void sessionArmsHostGuestAndDisablesCleanly(CoopOptionsStore store,
+                                                       InMemoryJsonSource jsonSource) {
         CoopInGameLauncherSession session = new CoopInGameLauncherSession();
         session.setRussian(false);
         session.setHostAddress("192.168.1.50");
@@ -145,6 +157,10 @@ class CoopInGameLauncherTest {
         assertEquals(CoopConnectionRole.HOST, hostCfg.role());
         assertEquals(7788, hostCfg.port());
         assertEquals("secret99", hostCfg.password());
+        // R2c: the session carries it in memory; the settings file must not.
+        assertEquals("secret99", System.getProperty(CoopOptionsRegistry.PASSWORD));
+        assertFalse(jsonSource.common.has(CoopOptionsRegistry.PASSWORD),
+                "the password must never be written to coop_options.json.data: " + jsonSource.common);
         assertEquals(seed, store.rawOneShot(CoopOptionsRegistry.NEW_GAME_SEED));
         assertEquals("small", store.rawOneShot(CoopOptionsRegistry.SECTOR_SIZE));
 
@@ -173,6 +189,8 @@ class CoopInGameLauncherTest {
         assertEquals("CO-OP", guest.titleButtonLabel());
         assertFalse(CoopNetStartupConfig.from(store).isPresent());
         assertNull(System.getProperty(CoopOptionsRegistry.NEW_GAME_SEED));
+        assertNull(System.getProperty(CoopOptionsRegistry.PASSWORD),
+                "disabling co-op forgets the session password");
     }
 
     @Test

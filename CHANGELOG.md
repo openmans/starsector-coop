@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.38 (R2c: settings that take effect, a load-follow that nudges, a password that stays in memory)
+
+- **`coop.maxGuests` applies at the next session start**, not the next game launch: the peer table is
+  rebuilt from freshly reloaded settings on every `startHost`/`connect`, and the lobby's admission
+  number follows it (`Coop maxGuests=N (from settings)` in the log). A guest's table stays one slot.
+  Note: there is still no stepper for this key in Coop Options (it is a launch-read policy key) - the
+  label now says the value is read at the next session.
+- **`SESSION_LOAD` nags once if the guest does not load.** The load-follow resolves the guest's own
+  save by campaign id, opens the picker, and if the campaign is still running 20 s later the feed
+  repeats the instruction at most three times, no faster than every 30 s. No new message types; a
+  missing save still gets one line and no picker.
+- **The lobby password no longer lands in `saves\common\coop_options.json.data`.** The launcher
+  hands it to the game through the child process environment (`COOP_LAUNCH_PASSWORD`) - `starsector.exe`
+  ignores `-D`, and writing it to `vmparams` would put the secret on disk - and the file is actively
+  scrubbed of any legacy key. The in-game title screen keeps the typed password in a system property
+  for the session only; an explicitly empty field outranks the launcher handoff.
+- Tests: 25 new (4 812 total, 0 failures).
+
 ## 0.2.37 (R3b: the guest's slipsurge, the host's live trades, colony conflicts that speak)
 
 - **A guest's slipsurge now happens on the host too.** `generate_slipsurge` from a guest was answered

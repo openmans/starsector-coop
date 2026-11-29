@@ -158,6 +158,8 @@ public class CoopNetPump implements EveryFrameScript {
     private static final String FEED_DESYNC = "desync";
     /** R2b: consecutive frames from the partner that would not decrypt. Once per session. */
     private static final String FEED_ENCRYPTION_MISMATCH = "encryptionMismatch";
+    /** R2c: the guest was told which campaign the host loaded and has not loaded its own save. */
+    private static final String FEED_SESSION_LOAD = "sessionLoad";
     private static final String FEED_OPTIONS = "options";
     private static final java.awt.Color FEED_WARN_COLOR = new java.awt.Color(255, 220, 120);
     private static final java.awt.Color FEED_BAD_COLOR = new java.awt.Color(255, 170, 90);
@@ -462,6 +464,12 @@ public class CoopNetPump implements EveryFrameScript {
     private boolean guestDoctorLogged;
     /** Per-kind next-allowed stamp for the campaign feed notices (see {@link #postFeed}). */
     private final java.util.Map<String, Long> feedNextAtMillis = new java.util.HashMap<>();
+    /**
+     * R2c: the guest's fallback nudge for a {@code SESSION_LOAD} it did not act on. Armed at the
+     * message, posted from {@link #advanceFrame} once the player has had time to load.
+     */
+    private final coop.save.CoopSessionLoadReminder sessionLoadReminder =
+            new coop.save.CoopSessionLoadReminder();
 
     // ---- Phase 20.2 reconnect grace / 20.3 port mapper ------------------------------------------
     private final CoopReconnectCoordinator reconnect;
@@ -3825,6 +3833,9 @@ public class CoopNetPump implements EveryFrameScript {
         // pause intents before syncSharedPause computes the effective pause.
         drainDelayedGuestMessages();
         if (lightMessageHold.isArmed()) lightMessageHold.check(lightMessageHoldContext(), clockMillis.getAsLong());
+        // R2c: after the drain, so a SESSION_LOAD that arrived on this frame is armed before the
+        // first chance to nudge, and before anything below can end the campaign this is watching.
+        tickSessionLoadReminder(clockMillis.getAsLong());
         t = profiler.split(SECTION_DRAIN_INBOUND, t);
         assertMirrorEngagementShields();
         t = profiler.split(SECTION_MIRROR_SHIELDS, t);
@@ -4246,6 +4257,10 @@ public class CoopNetPump implements EveryFrameScript {
         } else {
             sessionState.startGuest(localPlayerName(CoopConnectionRole.GUEST));
         }
+        // R2c: the transport has just re-read coop.maxGuests and sized its table for this session;
+        // the lobby's own admission check reads the same number, so it must not keep whatever the
+        // pump was constructed with (a value from the previous session, or 1 before any start).
+        sessionState.setMaxGuests(service.peerCapacity());
         adoptStableLocalPlayerId();
         service.setLocalSenderId(sessionState.localPlayerId());
         lobbyHelloSent = false;
@@ -8753,7 +8768,15 @@ public class CoopNetPump implements EveryFrameScript {
         }
     }
 
-    /** Guest side: the host loaded another campaign - bring up our own save of it. */
+    /**
+     * Guest side: the host loaded another campaign - bring up our own save of it.
+     *
+     * <p>R2c: this also arms {@link #sessionLoadReminder}. The picker is opened with the reason on
+     * screen, but the player can close it, or it can fail to open at all, and then the one line that
+     * said which save to load has already scrolled away while the session is dead. The nudge repeats
+     * the two facts that matter - campaign and save - if the guest is still in its old campaign a
+     * little later (see {@link #tickSessionLoadReminder}).
+     */
     private void handleSessionLoad(CoopMessages.Message message) {
         if (droppedBeforeTheSession(message.type()) || service.role() != CoopConnectionRole.GUEST) {
             return;
@@ -8764,12 +8787,48 @@ public class CoopNetPump implements EveryFrameScript {
             if (local != null && local.trim().equals(load.campaignId())) {
                 CoopLog.info(CoopNetPump.class, "Coop load follow: already on campaign "
                         + load.campaignId() + "; nothing to do");
+                sessionLoadReminder.clear();
                 return;
             }
-            coop.save.CoopSaveLoadSync.openLoadFor(load.campaignId(), load.characterName());
+            // Resolved once, then used for both the notice and the nudge: the index read is the same
+            // file either way, and the nudge has to name the same save the notice did.
+            coop.save.CoopSaveIndexSchema.Row row =
+                    coop.save.CoopSaveLoadSync.findLocalSave(load.campaignId());
+            coop.save.CoopSaveLoadSync.openLoadFor(row, load.campaignId(), load.characterName());
+            if (row == null) {
+                // Nothing to load, so nothing to nudge about: the once-only "ask for the save" line
+                // above is the whole of what can be said.
+                sessionLoadReminder.clear();
+            } else {
+                sessionLoadReminder.arm(load.campaignId(),
+                        coop.save.CoopSaveLoadSync.saveLabel(row), clockMillis.getAsLong());
+            }
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopNetPump.class, "Failed to handle SESSION_LOAD", ex);
         }
+    }
+
+    /**
+     * R2c fallback: posts the "load your save" nudge when the guest is still sitting in its old
+     * campaign a while after {@code SESSION_LOAD}.
+     *
+     * <p>"Still ticking" is the test for "did not load": loading any campaign - the right one or a
+     * wrong one - runs {@code CoopModPlugin.onGameLoad}, which tears this pump down. So the only way
+     * this frame keeps running is that the player has not loaded yet.
+     *
+     * <p>The timing is {@link coop.save.CoopSessionLoadReminder}'s, and {@link #postFeed} holds the
+     * same 30 s floor per kind, so a frame-by-frame call cannot spam the feed.
+     */
+    private void tickSessionLoadReminder(long now) {
+        String line = sessionLoadReminder.dueText(now);
+        if (line != null) {
+            postFeed(FEED_SESSION_LOAD, now, line, FEED_WARN_COLOR);
+        }
+    }
+
+    /** Test seam: the SESSION_LOAD nudge, so a test can see whether a message armed it. */
+    coop.save.CoopSessionLoadReminder sessionLoadReminderForTests() {
+        return sessionLoadReminder;
     }
 
     private void handleSessionLeave(CoopMessages.Message message) {

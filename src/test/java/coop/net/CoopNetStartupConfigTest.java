@@ -700,4 +700,115 @@ class CoopNetStartupConfigTest {
 
         assertThrows(IllegalArgumentException.class, () -> CoopNetStartupConfig.from(properties));
     }
+
+    // ---- R2c: the password is a session secret, not a setting -------------------------------------
+
+    /** No shipped and no user layer: the tests below inject exactly the layer they care about. */
+    private static final CoopOptionsStore.JsonSource NO_FILES = new CoopOptionsStore.JsonSource() {
+        @Override
+        public JSONObject shipped() {
+            return null;
+        }
+
+        @Override
+        public JSONObject common() {
+            return null;
+        }
+
+        @Override
+        public boolean writeCommon(JSONObject json) {
+            return false;
+        }
+    };
+
+    /** A one-key user layer; {@code JSONObject.put} declares a checked exception in this org.json. */
+    private static JSONObject jsonWithPassword(String password) {
+        try {
+            return new JSONObject().put("coop.password", password);
+        } catch (JSONException ex) {
+            throw new IllegalStateException(ex);
+        }
+    }
+
+    @Test
+    void theLauncherPasswordReachesTheSessionWithoutAnySetting() {
+        CoopOptionsStore store = new CoopOptionsStore(NO_FILES, new Properties()::getProperty);
+
+        assertEquals("from-env", CoopNetStartupConfig.resolvePassword(store, "from-env"),
+                "the launcher's environment handoff is the password when nothing else sets one");
+        assertEquals("", CoopNetStartupConfig.resolvePassword(store, ""),
+                "no handoff and no setting is an open session, not a remembered password");
+    }
+
+    @Test
+    void anExplicitCommandLinePasswordOutranksTheLauncherHandoff() {
+        Properties properties = new Properties();
+        properties.setProperty("coop.password", "typed-on-the-command-line");
+        CoopOptionsStore store = new CoopOptionsStore(NO_FILES, properties::getProperty);
+
+        assertEquals("typed-on-the-command-line",
+                CoopNetStartupConfig.resolvePassword(store, "from-env"));
+    }
+
+    /** {@code -Dcoop.password=} is how a player turns a launch's password off, so it must win too. */
+    @Test
+    void anExplicitlyEmptyCommandLinePasswordMeansNoPassword() {
+        Properties properties = new Properties();
+        properties.setProperty("coop.password", "");
+        CoopOptionsStore store = new CoopOptionsStore(NO_FILES, properties::getProperty);
+
+        assertEquals("", CoopNetStartupConfig.resolvePassword(store, "from-env"));
+    }
+
+    /**
+     * A password an older build left in {@code coop_options.json.data} still works - the change is
+     * that this build never writes one - but the launcher's fresh handoff outranks that stale value.
+     */
+    @Test
+    void aLegacyFilePasswordIsHonouredUnlessTheLauncherSuppliesOne() {
+        JSONObject common = jsonWithPassword("from-an-old-install");
+        CoopOptionsStore.JsonSource withPassword = new CoopOptionsStore.JsonSource() {
+            @Override
+            public JSONObject shipped() {
+                return null;
+            }
+
+            @Override
+            public JSONObject common() {
+                return common;
+            }
+
+            @Override
+            public boolean writeCommon(JSONObject json) {
+                return false;
+            }
+        };
+        CoopOptionsStore store = new CoopOptionsStore(withPassword, new Properties()::getProperty);
+
+        assertEquals("from-an-old-install", CoopNetStartupConfig.resolvePassword(store, ""));
+        assertEquals("from-env", CoopNetStartupConfig.resolvePassword(store, "from-env"));
+    }
+
+    @Test
+    void theEnvironmentReaderOnlyTrustsItsOwnVariableAndNeverThrows() {
+        assertEquals("pw",
+                CoopNetStartupConfig.launchPasswordFromEnvironment(
+                        key -> CoopNetStartupConfig.LAUNCH_PASSWORD_ENV.equals(key) ? "  pw " : "other"));
+        assertEquals("", CoopNetStartupConfig.launchPasswordFromEnvironment(key -> null));
+        assertEquals("", CoopNetStartupConfig.launchPasswordFromEnvironment(null));
+        assertEquals("", CoopNetStartupConfig.launchPasswordFromEnvironment(key -> {
+            throw new SecurityException("getenv is not allowed here");
+        }), "a sandbox that refuses the environment degrades to no handoff, never to a crash");
+    }
+
+    /** The injected-store path must not pick up the real process environment. */
+    @Test
+    void anExplicitPropertySetIsNotPollutedByTheProcessEnvironment() {
+        Properties properties = new Properties();
+        properties.setProperty("coop.hostPort", "7777");
+
+        CoopNetStartupConfig config = CoopNetStartupConfig.from(properties);
+
+        assertEquals("", config.password());
+    }
 }

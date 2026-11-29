@@ -388,7 +388,7 @@ public final class CoopInGameLauncherSession {
         values.put(CoopOptionsRegistry.HOST_PORT, String.valueOf(port));
         values.put(CoopOptionsRegistry.CONNECT_HOST, null);
         values.put(CoopOptionsRegistry.CONNECT_PORT, null);
-        values.put(CoopOptionsRegistry.PASSWORD, hostPassword.isEmpty() ? null : hostPassword);
+        values.put(CoopOptionsRegistry.PASSWORD, null);
         values.put(CoopOptionsRegistry.PORT_MAPPING, portMappingAuto ? "auto" : "off");
         values.put(CoopOptionsRegistry.NEW_GAME_SEED, seed.isEmpty() ? null : seed);
         values.put(CoopOptionsRegistry.SECTOR_SIZE, sectorSize);
@@ -400,6 +400,11 @@ public final class CoopInGameLauncherSession {
             store.writeSessionLaunchSettings(values);
             store.reload();
         }
+        // R2c: the password is memory-only. The settings file keeps every other launch key, but a
+        // password in it outlives the session and pre-fills this screen on the next launch; the
+        // null above only drops a key an older build wrote. This property carries the typed value
+        // to the pump that starts on Load/New Game, in this same process.
+        applySessionPassword(hostPassword);
         applyRuntimeSeedSafe(seed);
         CoopStormBridge.configureGuest(false);
         armedRole = CoopConnectionRole.HOST;
@@ -445,7 +450,7 @@ public final class CoopInGameLauncherSession {
         values.put(CoopOptionsRegistry.HOST_PORT, null);
         values.put(CoopOptionsRegistry.CONNECT_HOST, host);
         values.put(CoopOptionsRegistry.CONNECT_PORT, String.valueOf(port));
-        values.put(CoopOptionsRegistry.PASSWORD, guestPassword.isEmpty() ? null : guestPassword);
+        values.put(CoopOptionsRegistry.PASSWORD, null);
         values.put(CoopOptionsRegistry.NEW_GAME_SEED, seed.isEmpty() ? null : seed);
         values.put(CoopOptionsRegistry.SECTOR_SIZE, guestSectorSize.isEmpty() ? null : guestSectorSize);
         values.put(CoopOptionsRegistry.SECTOR_AGE, guestSectorAge.isEmpty() ? null : guestSectorAge);
@@ -457,6 +462,9 @@ public final class CoopInGameLauncherSession {
             store.writeSessionLaunchSettings(values);
             store.reload();
         }
+        // R2c: memory only, same as the host side - see applyHostConfig. The invite carried the
+        // password into this process; the settings file must not remember it.
+        applySessionPassword(guestPassword);
         applyRuntimeSeedSafe(seed);
         CoopStormBridge.configureGuest(true);
         if (store == CoopOptionsStore.system() && isLiveGameRuntime()) {
@@ -803,6 +811,8 @@ public final class CoopInGameLauncherSession {
         values.put(CoopOptionsRegistry.HOST_PORT, null);
         values.put(CoopOptionsRegistry.CONNECT_HOST, null);
         values.put(CoopOptionsRegistry.CONNECT_PORT, null);
+        // R2c: turning co-op off also drops a password an older build left in the file.
+        values.put(CoopOptionsRegistry.PASSWORD, null);
         values.put(CoopOptionsRegistry.NEW_GAME_SEED, null);
         values.put(CoopOptionsRegistry.EXPECTED_CAMPAIGN_ID, null);
 
@@ -852,6 +862,27 @@ public final class CoopInGameLauncherSession {
             case "old" -> tr("Old", "Старые");
             default -> tr("Mixed", "Смешанные");
         };
+    }
+
+    /**
+     * R2c: keeps the typed password in this process only, as a system property the pump's
+     * {@code CoopNetStartupConfig} reads when the session starts on Load/New Game.
+     *
+     * <p>Not in {@code saves/common/coop_options.json.data}: that file outlives the game, so a
+     * password written there came back on the next launch as a setting the player never chose - the
+     * one thing "no password by default" cannot survive. A property dies with the process, and an
+     * empty field clears it so arming an open session cannot inherit the previous one's secret.
+     */
+    private static void applySessionPassword(String password) {
+        String value = password == null ? "" : password;
+        try {
+            // Always set, never clear: an explicitly empty value is the player choosing an open
+            // session, and it has to outrank the launcher's environment handoff for this process.
+            // See CoopOptionsStore.rawOrNull - present-but-empty is a decision, not an absence.
+            System.setProperty(CoopOptionsRegistry.PASSWORD, value);
+        } catch (SecurityException ignored) {
+            // A locked-down JVM: the session runs with whatever the environment supplied instead.
+        }
     }
 
     private static void clearConflictingSystemProperties() {

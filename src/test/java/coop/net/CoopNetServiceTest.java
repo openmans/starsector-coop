@@ -1433,6 +1433,64 @@ class CoopNetServiceTest {
         }
     }
 
+    /**
+     * R2c: {@code coop.maxGuests} is read at every session start, so a player who edits it between
+     * two sessions gets the new limit without relaunching the game. Same service object throughout -
+     * that is the whole point of the test.
+     */
+    @Test
+    void maxGuestsIsReReadAtEverySessionStartWithoutANewService() {
+        String property = CoopNetStartupConfig.MAX_GUESTS_PROPERTY;
+        String previous = System.getProperty(property);
+        LogCapture log = LogCapture.attach(CoopNetService.class);
+        CoopNetService host = new CoopNetService();
+        try {
+            System.setProperty(property, "2");
+            host.startHost(0);
+            assertEquals(2, host.peerCapacity(), "the first session should honour maxGuests=2");
+            assertTrue(log.messages().stream()
+                            .anyMatch(line -> line.contains("Coop maxGuests=2 (from settings)")),
+                    "the session start should name the limit it read: " + log.messages());
+
+            System.setProperty(property, "3");
+            host.startHost(0);
+            assertEquals(3, host.peerCapacity(), "a second start must pick up maxGuests=3");
+
+            System.setProperty(property, "1");
+            host.startHost(0);
+            assertEquals(1, host.peerCapacity(), "and shrinking back to 1 must work too");
+        } finally {
+            log.detach();
+            if (previous == null) {
+                System.clearProperty(property);
+            } else {
+                System.setProperty(property, previous);
+            }
+            host.shutdown();
+        }
+    }
+
+    /**
+     * The guest side of the same read: a guest holds exactly one peer - the host it dials - and
+     * never grows a table out of a setting that describes how many guests the <em>host</em> accepts.
+     */
+    @Test
+    void aGuestTableStaysOneSlotWhateverMaxGuestsSays() {
+        CoopNetService service = new CoopNetService();
+        try {
+            assertEquals(1, service.applyMaxGuestsLocked(CoopConnectionRole.GUEST, 3));
+            assertEquals(1, service.peerCapacity());
+            assertEquals(3, service.applyMaxGuestsLocked(CoopConnectionRole.HOST, 3));
+            assertEquals(3, service.peerCapacity());
+            // Out-of-range values are clamped, not refused: the transport is the wrong place to
+            // fail the launch over a hand-edited number.
+            assertEquals(3, service.applyMaxGuestsLocked(CoopConnectionRole.HOST, 9));
+            assertEquals(1, service.applyMaxGuestsLocked(CoopConnectionRole.HOST, 0));
+        } finally {
+            service.shutdown();
+        }
+    }
+
     @Test
     void unicastReachesTheNamedPeerAndAnUnknownNameFallsBackToBroadcast() throws Exception {
         int port = reserveLocalPort();

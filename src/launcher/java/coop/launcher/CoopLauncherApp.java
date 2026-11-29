@@ -271,13 +271,6 @@ public final class CoopLauncherApp {
     private final AtomicBoolean updateCheckRunning = new AtomicBoolean(false);
     private final AtomicBoolean modInstallRunning = new AtomicBoolean(false);
     private JButton installUpdateButton;
-    /**
-     * Set once the player empties the host password field themselves. From then on nothing refills
-     * it: a host who deliberately wants an open session should not have to fight the launcher about
-     * it every time they touch the role switch.
-     */
-    /** True while the code, not the player, is writing the host password field. */
-    private boolean writingHostPassword;
     /** True while the code, not the player, is writing the guest invite field. */
     private boolean writingGuestInvite;
     /** True while the code, not the player, is repopulating the campaign picker. */
@@ -732,7 +725,8 @@ public final class CoopLauncherApp {
         hostPortField = CoopTheme.textField(String.valueOf(DEFAULT_PORT));
         hostPortField.setText(String.valueOf(DEFAULT_PORT));
         hostPasswordField = CoopTheme.passwordField("No password");
-        hostPasswordField.setToolTipText("Generated for you and included in the invite. Clear for an open session.");
+        hostPasswordField.setToolTipText("Sent to the game for this launch only; never saved."
+                + " Leave empty for an open session.");
         publicAddressField = CoopTheme.textField("Public, LAN or VPN address");
         publicLookupButton = CoopTheme.secondary("Look up");
         CoopLauncherUi.stableWidth(publicLookupButton, "Looking up…", "Определить", "Поиск…");
@@ -1219,16 +1213,12 @@ public final class CoopLauncherApp {
         guestHostField.setText(connectHost);
         guestPortField.setText(connectPort.isEmpty() ? String.valueOf(DEFAULT_PORT) : connectPort);
 
-        String password = config.value(CoopLauncherConfig.PASSWORD);
-        // Prefilling is not the player clearing the field, so the watcher has to stay quiet here or
-        // an install with no saved password would never get a generated one.
-        writingHostPassword = true;
-        try {
-            hostPasswordField.setText(password);
-        } finally {
-            writingHostPassword = false;
-        }
-        guestPasswordField.setText(password);
+        // R2c: the password is deliberately not restored. It is a per-session secret handed to the
+        // game through the environment (see CoopGameProcess.launch), never a setting: a field that
+        // came back filled with last month's password was a password the player never chose for this
+        // session, and one more copy of it on disk. The field starts empty every time.
+        hostPasswordField.setText("");
+        guestPasswordField.setText("");
 
         String seed = config.value(CoopLauncherConfig.NEW_GAME_SEED);
         draftSeed = seed.trim();
@@ -3017,13 +3007,16 @@ public final class CoopLauncherApp {
 
         boolean host = hostSegment.isSelected();
         Map<String, String> owned = new LinkedHashMap<>();
+        // R2c: the typed password is for this launch only; it rides the child's environment (see
+        // CoopGameProcess.launch) and is never one of the keys written below. `owned` carries a null
+        // for it so a password an older launcher left in the file is dropped on this write.
+        String launchPassword = password(host ? hostPasswordField : guestPasswordField);
         if (host) {
             Integer port = parsePort(hostPortField.getText(), "port");
             if (port == null) {
                 return;
             }
             owned.put(CoopLauncherConfig.HOST_PORT, String.valueOf(port));
-            owned.put(CoopLauncherConfig.PASSWORD, password(hostPasswordField));
             String seed = hostSeedField.getText().trim();
             String seedProblem = CoopSeeds.validate(seed);
             if (seedProblem != null) {
@@ -3043,7 +3036,6 @@ public final class CoopLauncherApp {
             }
             owned.put(CoopLauncherConfig.CONNECT_HOST, address);
             owned.put(CoopLauncherConfig.CONNECT_PORT, String.valueOf(port));
-            owned.put(CoopLauncherConfig.PASSWORD, password(guestPasswordField));
             String seed = guestSeedField.getText().trim();
             String seedProblem = CoopSeeds.validate(seed);
             if (seedProblem != null) {
@@ -3052,6 +3044,10 @@ public final class CoopLauncherApp {
             }
             owned.put(CoopLauncherConfig.NEW_GAME_SEED, seed);
         }
+        // R2c: a password an older build wrote into this file is removed here, on the same write that
+        // saves the other settings. Null means "drop the key"; the secret itself goes to the game in
+        // the environment instead (CoopGameProcess.launch).
+        owned.put(CoopLauncherConfig.PASSWORD, null);
         // Which campaign this launch is for, so the mod can say so in-game when the save the player
         // loads belongs to a different one. Blank for a new campaign, and blank for a guest whose
         // host is on a release that did not put a campaign id in the invite; a blank value takes
@@ -3147,7 +3143,7 @@ public final class CoopLauncherApp {
                 + " with keys " + owned.keySet());
         append("Settings saved to " + layout.coopOptions() + ".");
 
-        handoffToGame(layout, CoopGameProcess::launch);
+        handoffToGame(layout, launched -> CoopGameProcess.launch(launched, launchPassword));
     }
 
     /**

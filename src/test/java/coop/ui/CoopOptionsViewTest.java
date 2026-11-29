@@ -214,7 +214,9 @@ class CoopOptionsViewTest {
         CoopOptionsView view = CoopOptionsView.of(CoopConnectionRole.HOST, false, new FakeReader());
 
         for (String key : CoopOptionsView.LAUNCH_READ_POLICY_KEYS) {
-            assertTrue(row(view, key).note().contains("at launch"), key);
+            String note = row(view, key).note();
+            assertTrue(note.contains("at launch") || note.contains("when a session starts"),
+                    key + ": " + note);
         }
     }
 
@@ -309,7 +311,9 @@ class CoopOptionsViewTest {
             assertFalse(row.editable(), key);
             assertFalse(CoopOptionsView.CONFIRM_REQUIRED.contains(key),
                     key + " has no control left to confirm");
-            assertTrue(row.note().contains("at launch"), key + ": " + row.note());
+            String note = row.note();
+            assertTrue(note.contains("at launch") || note.contains("when a session starts"),
+                    key + ": " + note);
         }
     }
 

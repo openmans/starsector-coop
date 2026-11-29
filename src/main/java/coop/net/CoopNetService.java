@@ -1,6 +1,7 @@
 package coop.net;
 
 import coop.config.CoopOptionsRegistry;
+import coop.config.CoopOptionsStore;
 import coop.util.CoopLog;
 
 import java.net.InetAddress;
@@ -31,9 +32,10 @@ import java.util.function.LongSupplier;
  *
  * <p><b>Peer table (Phase 20.5).</b> Per-peer state lives in {@link CoopPeerLink}; this class owns
  * the listening socket, the shared UDP channel, the session token, the local sender id, and the
- * counters. The table is sized by {@code coop.maxGuests}, which v1 clamps to 1 — the point of the
- * split is that {@link #send} is a <em>broadcast over a table</em> and {@link #sendTo} a unicast,
- * rather than both being "the peer". A guest's table is one slot holding the host.
+ * counters. The table is sized by {@code coop.maxGuests} (1..3 guests), re-read at every session
+ * start rather than once per launch — the point of the split is that {@link #send} is a
+ * <em>broadcast over a table</em> and {@link #sendTo} a unicast, rather than both being "the peer".
+ * A guest's table is one slot holding the host.
  *
  * <p><b>UDP inbound filter (Phase 20.1), in order.</b> Every stage exists because the stage before it
  * is insufficient on a real network:
@@ -327,8 +329,13 @@ public class CoopNetService {
      * The peer table. Fixed length: slots are pre-created and reused rather than added and removed,
      * so a queue written while nothing is attached still has somewhere to live — which is exactly
      * what the pre-connection and post-drop windows rely on.
+     *
+     * <p>Replaced as a whole — never mutated — when {@code coop.maxGuests} changed since the last
+     * session ({@link #applyMaxGuestsLocked}). Each table is an immutable copy, so a caller that is
+     * not holding {@link #lifecycleLock} iterates the table that was current when it took the
+     * reference rather than one being rebuilt under it.
      */
-    private final List<CoopPeerLink> peers;
+    private volatile List<CoopPeerLink> peers;
     /**
      * Per-source connection-attempt bookkeeping; see {@link AttemptRecord}. Keyed by
      * {@link #throttleKey(InetAddress)} rather than by the address, because an IPv6 host is normally
@@ -538,15 +545,56 @@ public class CoopNetService {
     /** Test seam: an explicit peer capacity, for the routing tests Phase 27 will grow into. */
     CoopNetService(LongSupplier clockMillis, int peerCapacity) {
         this.clockMillis = clockMillis == null ? System::currentTimeMillis : clockMillis;
-        int capacity = Math.max(1, peerCapacity);
+        this.peers = newPeerTable(Math.max(1, peerCapacity));
+    }
+
+    /** One immutable table of pre-created slots; see {@link #peers}. */
+    private static List<CoopPeerLink> newPeerTable(int capacity) {
         List<CoopPeerLink> table = new ArrayList<>(capacity);
         for (int slot = 0; slot < capacity; slot++) {
             table.add(new CoopPeerLink(slot, MAX_FRAME_BYTES));
         }
-        this.peers = List.copyOf(table);
+        return List.copyOf(table);
     }
 
-    /** How many peers this transport will hold at once; 1 in v1 (see {@code coop.maxGuests}). */
+    /**
+     * Re-reads {@code coop.maxGuests} and sizes the peer table for the session that is about to
+     * start, so a value edited between two sessions takes effect on the next one instead of on the
+     * next game launch. Called from {@link #startHost(int)} and {@link #connect(String, int)} right
+     * after {@link #shutdownLocked()}, which is the one moment at which every slot is known to be
+     * free: the old table is discarded whole, never resized around a live channel.
+     *
+     * <p>A guest's table always holds exactly one peer — the host it dials — whatever the setting
+     * says; the number governs how many guests the host accepts, and a guest has no guests.
+     *
+     * @param startingRole the role this session is starting as
+     * @return how many peer slots this session's table has
+     */
+    int applyMaxGuestsFromSettingsLocked(CoopConnectionRole startingRole) {
+        // The two file layers are cached for the process ("read once and cached" in
+        // CoopOptionsStore), so without this drop a player who edits coop_options.json.data between
+        // two sessions would still be asking the cache. Once per session start is exactly the right
+        // frequency: two small file reads, never on a frame.
+        CoopOptionsStore.system().reload();
+        return applyMaxGuestsLocked(startingRole, CoopNetStartupConfig.maxGuestsFromSystemProperties());
+    }
+
+    /** Test seam for {@link #applyMaxGuestsFromSettingsLocked}: an explicit configured value. */
+    int applyMaxGuestsLocked(CoopConnectionRole startingRole, int configuredMaxGuests) {
+        int configured = Math.max(1, Math.min(CoopNetStartupConfig.MAX_GUESTS_CAP, configuredMaxGuests));
+        int capacity = startingRole == CoopConnectionRole.GUEST ? 1 : configured;
+        if (peers.size() != capacity) {
+            peers = newPeerTable(capacity);
+        }
+        CoopLog.info(CoopNetService.class, "Coop maxGuests=" + configured + " (from settings)");
+        if (startingRole == CoopConnectionRole.GUEST && configured != capacity) {
+            CoopLog.info(CoopNetService.class, "Coop guest table keeps its one peer slot for the host;"
+                    + " " + CoopNetStartupConfig.MAX_GUESTS_PROPERTY + " governs the host's side");
+        }
+        return capacity;
+    }
+
+    /** How many peers this transport will hold at once; see {@code coop.maxGuests}. */
     public int peerCapacity() {
         return peers.size();
     }
@@ -829,6 +877,10 @@ public class CoopNetService {
         synchronized (lifecycleLock) {
             String senderId = localSenderId;
             shutdownLocked();
+            // R2c: coop.maxGuests is read here, not in the constructor, so the value in the settings
+            // file applies to the next session rather than to the next game launch - which is what
+            // the option's own "next connection attempt" boundary promises.
+            applyMaxGuestsFromSettingsLocked(CoopConnectionRole.HOST);
             applyConfiguredTransportCodecLocked();
             // Restored across the teardown: shutdownLocked() clears the id because a finished session
             // has no local player, but starting a session is not finishing one, and the pump is free
@@ -890,6 +942,9 @@ public class CoopNetService {
             // to the broadcast fallback. Invisible at capacity 1, wrong for the N-ready routing.
             String senderId = localSenderId;
             shutdownLocked();
+            // Same read as startHost(): the guest's table is always one slot, but the setting is
+            // logged from here too so a support log names the value both sides were configured with.
+            applyMaxGuestsFromSettingsLocked(CoopConnectionRole.GUEST);
             applyLocalSenderIdLocked(senderId);
             role = CoopConnectionRole.GUEST;
             applyConfiguredTransportCodecLocked();

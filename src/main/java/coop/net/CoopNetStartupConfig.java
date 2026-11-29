@@ -56,8 +56,28 @@ public final class CoopNetStartupConfig {
      * <p>Explicitly a gatekeeper, not encryption: the protocol is plaintext, the proof is
      * {@code SHA-256(password + nonce)} over a fresh host nonce, and what it buys is that a port
      * scanner who finds the open port cannot join. Confidentiality is the VPN tier's job.
+     *
+     * <p><b>R2c: this is never a stored setting.</b> The value lives for one session: a {@code -D} on
+     * the command line, the {@link #LAUNCH_PASSWORD_ENV} handoff from the desktop launcher, or a
+     * property the in-game title screen sets for its own process. Nothing writes it to
+     * {@code saves/common/coop_options.json.data} any more (the launcher and the in-game screen both
+     * purge a legacy key), because a password in that file survives every later launch and turns "no
+     * password unless the player types one" into "whatever was typed months ago".
      */
     public static final String PASSWORD_PROPERTY = CoopOptionsRegistry.PASSWORD;
+
+    /**
+     * Environment variable the desktop launcher hands one launch's password through.
+     *
+     * <p><b>Why not {@code -D}.</b> The launcher starts {@code starsector.exe}, which reads its own
+     * {@code vmparams} line and ignores its command line entirely (its string table holds
+     * {@code vmparams}, {@code ..\jre\bin\java.exe} and nothing that forwards arguments), so there is
+     * no JVM flag it could pass. Writing {@code -Dcoop.password} into {@code vmparams} would put the
+     * secret on disk in a file the install check already flags for leftover {@code -Dcoop.*} tokens -
+     * worse than the settings file it replaces. An environment variable is inherited by the game
+     * process, lives only in memory, and dies with the launcher's child.
+     */
+    public static final String LAUNCH_PASSWORD_ENV = "COOP_LAUNCH_PASSWORD";
     /**
      * Item 5: {@code off} (default) or {@code aes-gcm}. With {@code aes-gcm} both the TCP frame
      * stream and the UDP state datagrams are sealed with AES-256-GCM derived from
@@ -66,10 +86,12 @@ public final class CoopNetStartupConfig {
      */
     public static final String ENCRYPTION_PROPERTY = CoopOptionsRegistry.ENCRYPTION;
     /**
-     * Phase 20.5 peer-table capacity. Any value other than {@link #MAX_GUESTS_V1} is clamped with a
-     * warning: the transport is N-ready, the <em>gameplay</em> arbitration is not (Phase 27), and
-     * silently honouring {@code coop.maxGuests=3} would produce a session that connects and then
-     * misbehaves in ways no test covers.
+     * Phase 20.5 / 27 peer-table capacity, {@code 1..3}. Read through the full settings stack, and
+     * re-read at every session start ({@link CoopNetService#startHost(int)} /
+     * {@link CoopNetService#connect(String, int)}), which is what makes an edit in
+     * {@code saves/common/coop_options.json.data} apply to the next session instead of the next
+     * game launch. A value outside {@code 1..}{@link #MAX_GUESTS_CAP} is clamped with one warning
+     * rather than failing the launch.
      */
     public static final String MAX_GUESTS_PROPERTY = CoopOptionsRegistry.MAX_GUESTS;
     /**
@@ -161,12 +183,59 @@ public final class CoopNetStartupConfig {
      * startup properties. Both the pump's lobby gate and the connection doctor need it in situations
      * where the role properties may be absent or malformed, and a bad {@code coop.connectPort} must
      * not be able to turn a password-protected host into an open one.
+     *
+     * <p>R2c: resolved from the settings stack plus the launcher's in-memory handoff; see
+     * {@link #resolvePassword}. Never from a password stored in a file.
      */
     public static String passwordFromSystemProperties() {
-        return trimToEmpty(CoopOptionsStore.system().raw(PASSWORD_PROPERTY));
+        return resolvePassword(CoopOptionsStore.system(), launchPasswordFromEnvironment());
     }
 
-    /** The clamped peer capacity on its own; see {@link #MAX_GUESTS_PROPERTY}. */
+    /**
+     * R2c: the one-launch password the desktop launcher put in this process's environment, or
+     * {@code ""}. Unreadable environment (a sandbox that refuses {@code getenv}) degrades to "no
+     * handoff" rather than failing the session; the encryption-without-password warning still fires.
+     */
+    public static String launchPasswordFromEnvironment() {
+        return launchPasswordFromEnvironment(System::getenv);
+    }
+
+    /** Test seam for {@link #launchPasswordFromEnvironment()}: an explicit environment lookup. */
+    static String launchPasswordFromEnvironment(java.util.function.Function<String, String> env) {
+        if (env == null) {
+            return "";
+        }
+        try {
+            return trimToEmpty(env.apply(LAUNCH_PASSWORD_ENV));
+        } catch (RuntimeException | LinkageError ex) {
+            return "";
+        }
+    }
+
+    /**
+     * Precedence for the lobby password, in order: an explicit {@code -Dcoop.password} (including an
+     * explicitly empty one, which is how a player turns off a password the environment or a file was
+     * about to supply), then the launcher's {@link #LAUNCH_PASSWORD_ENV} handoff, then whatever the
+     * settings stack resolves - which after R2c should be nothing, because nothing writes a password
+     * to a file any more.
+     *
+     * <p>Package-private and value-injected so the precedence is testable without a real environment.
+     */
+    static String resolvePassword(CoopOptionsStore store, String launchPassword) {
+        String fromStack = trimToEmpty(store.raw(PASSWORD_PROPERTY));
+        String launch = trimToEmpty(launchPassword);
+        if (launch.isEmpty() || store.sourceOf(PASSWORD_PROPERTY) == CoopOptionsStore.Source.PROPERTY) {
+            return fromStack;
+        }
+        return launch;
+    }
+
+    /**
+     * The clamped peer capacity on its own. The name is historical (pre-Phase-28 readers only saw
+     * {@code -D}): {@link CoopOptionsStore#raw(String)} resolves the whole stack, so a value in
+     * {@code saves/common/coop_options.json.data} is what this returns unless a {@code -D} beats it.
+     * See {@link #MAX_GUESTS_PROPERTY}.
+     */
     public static int maxGuestsFromSystemProperties() {
         return parseMaxGuests(CoopOptionsStore.system().raw(MAX_GUESTS_PROPERTY));
     }
@@ -220,7 +289,9 @@ public final class CoopNetStartupConfig {
         int reconnectGrace = fromCommandLine(store, RECONNECT_GRACE_PROPERTY)
                 ? parseReconnectGrace(store.raw(RECONNECT_GRACE_PROPERTY))
                 : store.integer(RECONNECT_GRACE_PROPERTY);
-        String password = trimToEmpty(store.raw(PASSWORD_PROPERTY));
+        String password = store == CoopOptionsStore.system()
+                ? resolvePassword(store, launchPasswordFromEnvironment())
+                : trimToEmpty(store.raw(PASSWORD_PROPERTY));
         int maxGuests = parseMaxGuests(store.raw(MAX_GUESTS_PROPERTY));
         // store.string() canonicalises the enum: anything unrecognised becomes "off" with one WARN
         // naming the key, which is the forgiving half of the rule this class documents.

@@ -80,6 +80,24 @@ class CoopLauncherConfigTest {
     }
 
     @Test
+    void aPasswordALegacyLauncherLeftInTheFileIsDroppedOnTheNextWrite() {
+        // R2c: the launcher stopped writing coop.password; the secret goes to the game in its
+        // environment. An install upgraded from an older build still carries the key, so the write
+        // that saves the other settings drops it.
+        CoopLauncherConfig config = CoopLauncherConfig.parse(
+                "{\"coop.password\":\"old-secret\",\"coop.partnerColor\":\"teal\"}");
+
+        JSONObject written = reparse(config.compose(true, owned(
+                CoopLauncherConfig.HOST_PORT, "7777",
+                CoopLauncherConfig.PASSWORD, null)));
+
+        assertFalse(written.has(CoopLauncherConfig.PASSWORD),
+                "the password must not survive in coop_options.json.data");
+        assertEquals("teal", written.optString("coop.partnerColor"),
+                "and every key the launcher does not own is carried through");
+    }
+
+    @Test
     void anUnparsableFileIsRefusedRatherThanTreatedAsEmpty() {
         CoopLauncherConfig config = CoopLauncherConfig.parse("{ \"coop.hudCorner\": ");
 

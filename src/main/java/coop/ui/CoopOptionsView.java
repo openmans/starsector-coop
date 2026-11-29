@@ -319,6 +319,11 @@ public record CoopOptionsView(List<Section> sections) {
             return "no effect in this build (key not wired; owner " + option.owner() + ")";
         }
         if (LAUNCH_READ_POLICY_KEYS.contains(option.key())) {
+            if (CoopOptionsRegistry.MAX_GUESTS.equals(option.key())) {
+                // Re-read on every session start since 0.2.38, not only when the game launches.
+                return "each install reads its own value when a session starts; shown here so both players"
+                        + " can see it";
+            }
             return "each install reads its own value at launch; shown here so both players can see it";
         }
         if (option.tier() == CoopOptionsRegistry.Tier.LAUNCH && sessionActive) {

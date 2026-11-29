@@ -5578,6 +5578,62 @@ class CoopNetPumpTest {
         }
     }
 
+    /**
+     * R2c: a {@code SESSION_LOAD} for a campaign this install has a save of must (a) tell the guest
+     * which save to load and (b) arm the fallback nudge with the same campaign and save. The lookup
+     * is driven through {@link coop.save.CoopSaveLoadSync#setRowSourceForTests} so the index file is
+     * not involved.
+     */
+    @Test
+    void aSessionLoadArmsTheFallbackNudgeForTheSaveThisInstallHas() {
+        coop.save.CoopSaveLoadSync.setRowSourceForTests(() -> List.of(
+                new coop.save.CoopSaveIndexSchema.Row("camp-abc-123", "save_Kaz_1", "Kaz Alba", 7,
+                        1_000L, "Cycle 206, Kerenth 12", 100L, null, "HOST", "MN-42", "small", "young")));
+        try {
+            RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
+            AtomicLong now = new AtomicLong(400_000L);
+            CoopNetPump pump = activeGuestPump(service, now::get);
+            pump.advance(0f);
+
+            service.inbound.add(CoopMessages.sessionLoad("session-a", 1L, now.get(),
+                    "camp-abc-123", "Kaz Alba", "save_Host_9"));
+
+            pump.advance(0f);
+
+            assertTrue(pump.sessionLoadReminderForTests().armed(),
+                    "the guest did not load, so the nudge has to be waiting");
+            assertEquals("camp-abc-123", pump.sessionLoadReminderForTests().campaignId());
+            assertEquals("Kaz Alba", pump.sessionLoadReminderForTests().saveLabel(),
+                    "the nudge names the guest's own save, not the host's folder");
+        } finally {
+            coop.save.CoopSaveLoadSync.setRowSourceForTests(null);
+        }
+    }
+
+    /**
+     * R2c: with no save of the campaign there is nothing to load, so there is nothing to repeat -
+     * repeating "load your save" at somebody who has none would be a lie.
+     */
+    @Test
+    void aSessionLoadForACampaignThisInstallHasNoSaveDoesNotArmANudge() {
+        coop.save.CoopSaveLoadSync.setRowSourceForTests(List::of);
+        try {
+            RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
+            AtomicLong now = new AtomicLong(400_000L);
+            CoopNetPump pump = activeGuestPump(service, now::get);
+            pump.advance(0f);
+
+            service.inbound.add(CoopMessages.sessionLoad("session-a", 1L, now.get(),
+                    "camp-abc-123", "Kaz Alba", "save_Host_9"));
+
+            pump.advance(0f);
+
+            assertFalse(pump.sessionLoadReminderForTests().armed());
+        } finally {
+            coop.save.CoopSaveLoadSync.setRowSourceForTests(null);
+        }
+    }
+
     private static CoopNetPump activeHostPump(RecordingNetService service, java.util.function.LongSupplier clock) {
         CoopSessionState session = new CoopSessionState(
                 new SequencedIds("lobby-a", "host-player", "session-a", "session-b"));
