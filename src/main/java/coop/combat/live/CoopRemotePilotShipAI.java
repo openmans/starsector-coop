@@ -54,6 +54,12 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
         this.attachedAtMillis = this.clockMillis.getAsLong();
     }
 
+    /** Wall-clock gap between two advance() calls above which the game was paused, not lagging. */
+    private static final long RESUME_GAP_MILLIS = 500L;
+    private long lastAdvanceAtMillis;
+    /** Wall clock of the last resume from a pause; the timeout counts from here, not from the pause. */
+    private long resumeAnchorMillis;
+
     public int shipNetId() {
         return shipNetId;
     }
@@ -68,11 +74,21 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
             return;
         }
         long now = clockMillis.getAsLong();
+        // A pause menu stops calling advance() altogether while the wall clock keeps running, so the
+        // first frame after unpausing looked like a multi-second input timeout and dropped the
+        // partner's ship to the vanilla AI mid-fight. A long gap between our own frames is a pause,
+        // not a dead link: re-anchor the grace clock and give the pilot a moment to resume steering.
+        if (lastAdvanceAtMillis > 0L && now - lastAdvanceAtMillis > RESUME_GAP_MILLIS) {
+            resumeAnchorMillis = now;
+            CoopLog.info(CoopRemotePilotShipAI.class,
+                    "Coop remote pilot resumed after a pause (ship netId=" + shipNetId + ")");
+        }
+        lastAdvanceAtMillis = now;
         PilotInput input = session.latestPilotInput();
         long lastInputAt = session.latestPilotInputAtMillis();
 
         // Give the client up to 8 seconds on initial spawn to load the combat arena before timing out
-        long graceAnchor = lastInputAt > 0L ? lastInputAt : attachedAtMillis;
+        long graceAnchor = Math.max(lastInputAt > 0L ? lastInputAt : attachedAtMillis, resumeAnchorMillis);
         long timeout = lastInputAt > 0L ? INPUT_TIMEOUT_MILLIS : 8_000L;
         if (now - graceAnchor > timeout) {
             if (!fallbackTriggered) {

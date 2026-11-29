@@ -1,27 +1,28 @@
-# Starsector Coop V1 (0.2.30)
+# Starsector Coop V1 (0.2.31)
 
-Two people, two copies of Starsector 0.98.5a-RC9, one campaign. The sector is generated once from a
-shared seed and both of you fly around in it at the same time, on one calendar. The host's game is
-the authority: it runs the NPC fleets, the markets, the economy and the colonies, and the guest's
-game mirrors them. One of you pilots each battle; the other can send their fleet in as an AI ally.
-Author: AyoKeito.
+Two to four people, two to four copies of Starsector 0.98.5a-RC9, one campaign. The sector is generated once
+from a shared seed and everyone flies around in it at the same time, on one calendar. The host's game
+is the authority: it runs the NPC fleets, the markets, the economy and the colonies, and every
+guest's game mirrors them. Joint battles are native: partners can fly their own ships in the same
+real-time fight, command their fleet on the Tactical Map, or send it in as an AI ally. Author:
+AyoKeito.
 
-Both players need the same `coop-0.2.30.zip` from the [latest release](https://github.com/openmans/starsector-coop/releases/latest).
-Keep copies of both saves before updating.
+Everyone needs the same `coop-0.2.31.zip` from the [latest release](https://github.com/openmans/starsector-coop/releases/latest).
+Keep copies of every save before updating.
 
 ## Requirements
 
-- Starsector `0.98.5a-RC9` on both PCs, in Normal campaign mode with Ironman off. Both players need
+- Starsector `0.98.5a-RC9` on every PC, in Normal campaign mode with Ironman off. All players need
   the same co-op build and the same versions of every other enabled mod.
-- The host's machine reachable from the guest, by one of: a VPN pseudo-LAN, IPv6, a port forward you
+- The host's machine reachable from each guest, by one of: a VPN pseudo-LAN, IPv6, a port forward you
   add yourself, or UPnP/NAT-PMP. `docs/player/CONNECT.md` walks through all four and explains what
-  the connection doctor writes to the log. Only the host needs this; nothing dials the guest.
-- Windows for the launcher. On any other OS the settings file and the `-D` properties still work by
-  hand.
+  the connection doctor writes to the log. Only the host needs this; nothing dials a guest.
+- Windows for the desktop launcher. On any other OS the settings file and the `-D` properties still
+  work by hand.
 
 ## Installing
 
-`docs/player/INSTALL.md` is the guide, and both players follow all of it. Three steps: unzip so
+`docs/player/INSTALL.md` is the guide, and every player follows all of it. Three steps: unzip so
 `mod_info.json` sits in `<Starsector>\mods\coop`, put `..\mods\coop\jars\coop-forks.jar;` at the
 front of the `-classpath` in `<Starsector>\vmparams`, tick the mod in Starsector's launcher. The
 co-op launcher's install check does the last two with a **Fix** button; the guide keeps the hand edit
@@ -29,23 +30,33 @@ for installs where that write is refused.
 
 The rest is `Coop Launcher.cmd`, in the mod folder. It runs on the JRE that ships with the game, so
 there is nothing to install. It checks the install and names what is wrong with it, writes your
-settings into `saves\common\coop_options.json.data`, and starts the game. The host is given a seed
-and a password and presses Copy invite; the guest presses Paste invite and has the address, port,
-password, seed, sector size and star age in one go.
+settings into `saves\common\coop_options.json.data`, and starts the game. There is no automatically
+generated password: type one to gate the session, or leave it empty for an open session. The host presses
+Copy invite; the guest presses Paste invite and has the address, port, password (if set), seed,
+sector size and star age in one go.
+
+The same Host / Join lobby is on Starsector's title screen behind the green **CO-OP** button, with
+automatic UPnP/NAT-PMP port mapping when the host opens it. In a running campaign, **F7** opens the
+same native Host / Join dialog.
 
 ## What it is
 
-- Two players. One host, one guest. Not a server, and not a lobby browser: the guest is given the
-  host's address and connects to it.
-- The host's engine decides the world. Where the two games disagree, the host is right and the guest
-  is corrected.
+- Host plus up to three guests (`coop.maxGuests=1..3`, default `1`). Not a server browser: each
+  guest is given the host's address and connects to it. A relayed session is host + one guest,
+  because the relay bridges one socket pair.
+- The host's engine decides the world. Where the games disagree, the host is right and guests are
+  corrected.
 - Your fleet, cargo, credits, officers and skills are yours. The world is shared.
 
 ## What works
 
-**Time.** One campaign clock. It moves for both of you or for neither: a menu, an interaction dialog
-or a battle on either side pauses the other, and the status line names who is holding it. Fast
-forward is shared and both clocks speed up together.
+**Time.** One campaign clock. It moves for everyone or for nobody. Interaction dialogs pause the
+campaign on both sides. Battles do not: with `coop.liveWorldInCombat=true` (the default) the world
+keeps running at 1x while someone fights, so a partner can keep playing, trade, or join the battle;
+set it to `false` to pause the campaign during combat instead. Vanilla guest screens pause while
+open when `coop.pauseOnGuestScreens=true` (the default); the campaign map, the Tactical Map and chat
+never pause. The status line names who is holding the clock. Fast-forward is shared and both clocks
+speed up together.
 
 **The world.** Your partner's fleet is on your map with its real ships, cargo, sensor profile and
 abilities. Patrols, traders, pirates and bounty fleets are simulated once by the host and mirrored,
@@ -57,59 +68,82 @@ standing. Cargo pods are shared too, and they are how you hand your partner fuel
 jettison it, they fly over and pick it up.
 
 **Ambient world preview.** Host-generated slipstreams and slipsurges, floating native hyperspace
-wrecks, supported abyssal systems, lights and storm phases are now replicated. Leviathan trails
-arrive as checkpoints, and the guest has a restricted set of local cosmetic sensor ghosts. Visual
-matching and the full range of native storm and light interactions still need in-game checking;
-this preview does not claim complete parity.
+wrecks, supported abyssal systems, lights and storm phases are replicated. Leviathan trails arrive as
+checkpoints, and the guest has a restricted set of local cosmetic sensor ghosts. Visual matching and
+the full range of native storm and light interactions still need in-game checking; this preview does
+not claim complete parity.
 
-**Handing things over.** Storage is one locker at every market that has one: whichever of you pays
+**Handing things over.** `Intel → Coop Session → Trade with Partner` opens a two-phase atomic trade
+window for credits, cargo and ships: both sides lock an offer, then both confirm, and the exchange is
+applied once on the host. Storage is one locker at every market that has one: whichever of you pays
 the 5000 credits opens it for both, and a ship parked by one of you comes out for the other with its
 refit, weapon groups, hull damage and modules intact. Each game bills its own monthly fee for the
-contents. Credits move from a Send credits row on the Coop Options page, once, with the amount put
-back in your account if it cannot be delivered.
+contents. Credits can also move from a Send credits row on the Coop Options page, or through Comm
+Link, with the amount put back if it cannot be delivered.
 
-**Colonies.** One player faction with two governors. Both of you can found colonies, build
-industries and run the construction queue on the same colonies, one of you at a time in the colony
-screen. Monthly income splits evenly. Raids and bombardments work in both
-directions, and an incoming expedition raises a warning with a countdown on both screens.
+**Chat.** **F8** (`coop.chatKey`) opens the in-game chat: four canned messages plus a free-text
+field. It stays above the campaign and yields to reconnects, desync dialogs and the lobby.
 
-**Combat.** Whoever gets engaged fights on their own PC and pilots it as normal. The other player is
-held paused and gets a banner when the fight starts and another when it ends. A toggle ability, off
-by default, lets your fleet join your partner's fight as an AI ally against a side it is already
-hostile to, within vanilla's usual join range. Losses are real and the pilot keeps the spoils. The
-result is reconciled back into the shared world: ship losses, salvage, reputation, bounties.
+**Colonies.** One player faction with multiple governors. Every player can found colonies, build
+industries and run the construction queue on the same colonies, one at a time in the colony screen.
+Monthly income splits according to `coop.incomeSplit` (default `equal`; `host-banks` pays the host).
+Raids and bombardments work in both directions, and an incoming expedition raises a warning with a
+countdown on every screen.
 
-**Connecting.** Only the host has to be reachable. At startup the host's game asks the router to open
-its port over UPnP, then NAT-PMP, and writes what happened to the log. Before the first session the
-host can press Check connection in the launcher, which runs that same mapping and puts the result
-on screen instead of in a log file, and the guest then presses the same button to find out whether
-TCP and UDP reach the host at all. There is an optional lobby password, and the launcher generates
-one for the host and puts it in the invite. A dropped link is held for 60 seconds with a countdown on
-both screens, either player can add five minutes at a time up to half an hour, and the session
-resumes where it stopped if the connection comes back. When a session is refused or ends with a
-reason, you get a dialog naming the cause and the remedy.
+**Bounties and reputation.** Host person and system bounties replicate to guests (`BOUNTY_SET`); when
+a guest kills a bounty target, the host settles it and pays the guest (`CREDITS_GRANT`). Faction
+reputation and whitelisted storyline flags are shared. Contacts and contact-offered missions remain
+local to each player.
 
-**Saving.** Coordinated saves on both machines. The guest rejoins by loading its co-op save, and the
-launcher names which save that is: character, level, save time and folder. Load the wrong one and the
-mod says so in game and points at the right one.
+**Combat.** Joint battles are native. Whoever gets engaged starts the fight on their own PC and keeps
+command. A partner whose fleet is within `coop.allyJoinRange` (default `3000 su`, range
+`700..10000`) gets a live join prompt and can:
+
+- fly their own ship inside the same real-time battle;
+- command their contributed ships on the **Tactical Map**
+  (`ENGAGE / ESCORT / DEFEND / CAPTURE / WAYPOINT / RETREAT / CANCEL`);
+- send their fleet as an **AI ally** against a side it is already hostile to.
+
+Losses are real: a ship destroyed in a shared battle is gone from its owner's fleet, and surviving
+hull and CR are written back to the real ships. Post-battle, the owner can recover their destroyed
+allied hulls through **Allied Wrecks**: each recovery costs supplies and returns the ship at 25%
+hull, 15% CR and two fresh D-mods, exactly as vanilla recovery does. `coop.lootSplit=equal` pays the
+partner half of each recovered hull's base value; `pilot-keeps` pays nothing.
+
+**Connecting.** Only the host has to be reachable. The title-screen lobby and the launcher ask the
+router to open the port over UPnP, then NAT-PMP, and write what happened to the log. Before the first
+session the host can press Check connection in the launcher, which runs that same mapping and puts
+the result on screen instead of in a log file, and the guest then presses the same button to find out
+whether TCP and UDP reach the host at all. There is an optional lobby password; the launcher does not
+generate one, so type your own or leave it empty for an open session. A dropped link is held for 60
+seconds with a countdown on every screen, either player can add five minutes at a time up to half an
+hour, and the session resumes where it stopped if the connection comes back. When a session is
+refused or ends with a reason, you get a dialog naming the cause and the remedy.
+
+**Saving.** Coordinated saves on every machine. The host's save is the campaign; a guest rejoins by
+loading its co-op save, and the launcher names which save that is: character, level, save time and
+folder. Load the wrong one and the mod says so in game and points at the right one. The host also
+keeps a per-player save vault (`saves\coop_vault` by lobby player name): each guest's personal save
+is streamed to the host on every save, and the host's lobby roster marks a player whose save is in
+the vault with `[Save ✓]`.
 
 **Reading the state.** A status line in a corner of the campaign screen shows role, session state,
 who is pausing, round trip, packet loss and which transport your fleet positions travel over. A
 "Coop Session" page in the intel screen adds link history, what your partner measures from their
 side, and a log of everything that has gone wrong this session. A "Coop Stats" page tallies the
-campaign.
+campaign, and "Coop Options" holds the session rules and your own preferences.
 
-**Settings.** A "Coop Options" page in the same intel screen: the host sets the session's rules and
-they sync to the guest, each player sets their own preferences, and the page writes them to your
-settings file for you.
+**Settings.** A "Coop Options" page in the intel screen: the host sets the session's rules and they
+sync to every player, each player sets their own preferences, and the page writes them to your
+settings file for you. Every shipped row is wired; there are no placeholder options.
 
 ## What does not work
 
 The full list is in `docs/player/LIMITATIONS.md`. The ones worth knowing before you download:
 
-- **Both players piloting in one battle is not in this release.** There is no in-game view of your partner's
-  fight either, ally battles included. People watch over Discord screen share. Once your fleet joins
-  as an ally the fleet AI flies it; you cannot give it orders or pull it back.
+- **Three or four players are the least-tested configuration.** `coop.maxGuests=1..3` is
+  implemented and unit-tested, but most live play so far has been two-player. A relay session is
+  host + one guest regardless of the setting.
 - **Ambient coverage has limits.** Star-corona and pulsar flares remain local. Each player's own
   game rolls storm strikes, boosts and damage, and flash brightness can differ. Guest-created
   slipsurges stay local; Leviathan trail growth can lag behind the host.
@@ -120,47 +154,46 @@ The full list is in `docs/player/LIMITATIONS.md`. The ones worth knowing before 
 - **The Galatia Academy chain is the host's.** The host receives its rewards and the guest's entry
   points are removed. The Sindrian Diktat storyline and support fleet interactions remain unverified
   in co-op.
-- **Contacts, their missions, person bounties and system bounties are local to each player,** and
-  the guest gets no person bounties at all.
-- **No trade screen between the two of you.** Cargo goes by jettisoned pod, ships through the shared
-  storage locker at any market, and credits through a Send credits row on the Coop Options page.
-  There is no screen where you hand your partner a stack of supplies directly.
-- **No text chat.** The mod assumes you are on voice.
+- **Contacts, their missions and person bounties are local to each player,** and a guest gets no
+  person bounties of its own. System bounties come from the host.
 - **Solo play is not supported with the mod enabled.** Difficulty is forced to Normal, the tutorial
   is skipped, and the career list gains a test start. Turn the mod off for solo campaigns.
-- **The guest's save is co-op material,** not a solo campaign you can load later. Both saves need the
-  mod from then on.
+- **The guest's save is co-op material,** not a solo campaign you can load later. Every save needs
+  the mod from then on.
 - **Fast forward becomes a toggle** rather than a hold for the duration of a session, at the engine's
   own 2x. Your setting is restored when the session ends.
-- **One guest.** The wire format can carry more, and the setting exists, but any value other than 1
-  is clamped back to 1: the gameplay side of a third player is not built.
-- **Traffic is plaintext.** The lobby password stops strangers from joining an open port; it does not
-  encrypt anything. A VPN is the only thing that does.
+- **Encryption is opt-in.** Plaintext TCP/UDP is the default. Set `coop.encryption=aes-gcm` with the
+  same `coop.password` on every PC for AES-256-GCM frame encryption; the password alone is only a
+  join gate, not encryption. A VPN is still the simplest way to protect a session end to end.
+- **The Wingman Project is not supported.** It is not needed for joint battles, its port is never
+  mapped, and `coop.wingmanBattles` is a hidden retired option with no effect.
 
 ## Accepted divergences
 
-Places where the two games legitimately read differently. None of these is a bug report.
+Places where the games legitimately read differently. None of these is a bug report.
 
 - Bar offers are the same jobs from the same people at different tonnage and pay.
-- A system can be remote-surveyed once by each of you.
-- Colony construction bars and shortage markers can read differently on the two screens until they
-  converge, with the host's reading canonical.
-- A pirate or Luddic Path base is built by whichever game found it, so the two of you can see it
-  named differently and orbiting differently. Its shop is shared.
-- A commission is the host's: the guest can buy the commission-gated military items while the host
-  holds one, but the salary and the commission's bounties are the host's, and the guest cannot sign
+- A system can be remote-surveyed once by each player.
+- Colony construction bars and shortage markers can read differently on the different screens until
+  they converge, with the host's reading canonical.
+- A pirate or Luddic Path base is built by whichever game found it, so players can see it named
+  differently and orbiting differently. Its shop is shared.
+- A commission is the host's: guests can buy the commission-gated military items while the host
+  holds one, but the salary and the commission's bounties are the host's, and a guest cannot sign
   one of its own.
+- The two campaign clocks drift apart structurally and the guest corrects continuously; the status
+  line shows the gap once it reaches an hour of game time.
 
 ## Reporting a problem
 
-Both of you press **Logs**, then **Save a bug report**, in the launcher, and attach both zips. That
-packs the logs before the next launch overwrites them, together with your settings, your newest save
+Every player presses **Logs**, then **Save a bug report**, in the launcher, and attaches every zip.
+That packs the logs before the next launch overwrites them, together with settings, the newest save
 and a summary. Passwords are scrubbed from the packed settings and launch line; logs and saves are
 copied without general redaction. One side's zip tells half the story, because a refusal is one
 machine rejecting the other.
 
 If a refusal dialog appeared, paste the `[COOP-DOCTOR]` line from each side into the report. For a
-world mismatch, press F11 to mark it and include both views and what each player was doing.
+world mismatch, press F11 to mark it and include every view and what each player was doing.
 `docs/player/REPORTING.md` has the rest, including what to send when the launcher itself will not run.
 
 ## License

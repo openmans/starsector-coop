@@ -10,7 +10,7 @@
       "key": "built",
       "icon": "✓",
       "label": "Built",
-      "note": "0.2.3 targets Starsector 0.98.5a-RC9 with optional Wingman battle sync; 0.1.5 remains upstream stable."
+      "note": "0.2.31 targets Starsector 0.98.5a-RC9 with native joint battles; 0.1.5 remains upstream stable."
     },
     {
       "key": "partial",
@@ -37,8 +37,8 @@
       "note": "P22, P25, P27, and P34 are built and unit-tested; P26 visual checks remain open."
     }
   ],
-  "hereHead": "You are here: 0.2.3 hardened build with all options wired and extended co-op suite ready for live QA.",
-  "here": "<b>0.2.30 on 0.98.5a-RC9</b> ships Wingman battles (with forward-compatible auto-join API hooks), Phase 22 tactical orders, Phase 25 global pause/fast-forward control, Phase 26 system-call sync &amp; multi-guest forks, Phase 27 multi-guest (up to 4 players with per-peer grace windows), Phase 34 guest bounties &amp; commissions, colony admin sync &amp; conflict guards, guest save restore, ally wreck recovery, launcher mod JAR SHA-256 digests, all options wired (0 inert), direct Trade UI, in-game Chat, opt-in AES-256-GCM encryption, CGNAT TCP relay, title-screen lobby with automatic UPnP/NAT-PMP port mapping, headless dedicated server mode, per-player save vault, and optional Nexerelin adapter. 41 of 42 phases are built; Phase 26 is the only one open (M4 storm and M5 ghost/trail visual acceptance). All automated Java and MCP Node tests pass; paired manual QA is the remaining gate.",
+  "hereHead": "You are here: 0.2.31 with all options wired, native joint battles, and the extended co-op suite ready for live QA.",
+  "here": "<b>0.2.31 on 0.98.5a-RC9</b> ships native live joint battles (COMBAT_* stream, live piloting, Phase 22 tactical orders, AI ally reinforcement), Phase 25 global pause/fast-forward control, Phase 26 system-call sync &amp; multi-guest forks, Phase 27 multi-guest (up to 4 players, coop.maxGuests 1..3), Phase 34 guest bounties &amp; commissions, colony admin sync &amp; conflict guards, guest save restore, ally wreck recovery, launcher mod JAR SHA-256 digests, all options wired (0 inert), direct Trade UI, in-game Chat, opt-in AES-256-GCM encryption, CGNAT TCP relay, title-screen lobby with automatic UPnP/NAT-PMP port mapping, and per-player save vault. All 42 phases are marked built; paired manual QA, including the Phase 26 M4/M5 visual checks, is the remaining gate. All automated Java and MCP Node tests pass.",
   "attention": [
     {
       "sev": "scope",
@@ -918,7 +918,7 @@
         "claim-owner playerId release",
         "targeted ENGAGE_GUEST / customs",
         "coop.maxGuests 1..3 + coop.allowMidSessionJoin",
-        "N-way colony split & per-guest Wingman reservations"
+        "N-way colony split & per-guest save slots"
       ],
       "residue": [
         "live 3-4 player smoke test including mid-session join and single-guest leave"
@@ -1121,7 +1121,7 @@
   ],
   "nonGoals": [
     "No CMC dependency",
-    "No joint combat / joint piloting — DELIVERED post-V1: Wingman battles (Phase 22 track)",
+    "No joint combat / joint piloting — DELIVERED post-V1: native live battles (COMBAT_* stream, Phase 22 track)",
     "No rendered live combat spectating (verified infeasible)",
     "No NPC pursuit of guest — WITHDRAWN; pursuit is in scope",
     "No guest-initiated proactive parley — host-only in v1",

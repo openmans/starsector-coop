@@ -373,9 +373,11 @@ row with `(host setting)` after it, and gets `Co-op: the host set Pause while a 
 to off.` in its feed when it changes.
 
 Off, the world keeps running while the guest sits in the map, fleet, character, refit, cargo or intel
-tab: fleets move, fuel burns, the month ticks. Four things still stop time whatever this is set to:
+tab: fleets move, fuel burns, the month ticks. Three things still stop time whatever this is set to:
 an interaction dialog (a market is traded against the stock it had when it opened, so that pause is
-correctness rather than comfort), the in-game menu, combat, and the pause key.
+correctness rather than comfort), the in-game menu, and the pause key. Combat does not pause by
+default: `coop.liveWorldInCombat=true` keeps the world running at 1x during a battle; set it to
+`false` if you want battles to pause the campaign.
 
 Turning it off asks first:
 
@@ -386,6 +388,10 @@ Turning it off asks first:
 >
 > The change takes effect the next time a screen opens or closes, never underneath one that is
 > already open.
+
+The confirmation text shipped in this build still says "combat still pause"; that line predates
+`coop.liveWorldInCombat` and is stale. Interaction dialogs pause; battles pause only when
+`coop.liveWorldInCombat=false`.
 
 The last line is literal. Flip the setting while the guest has the map open and the row reads
 `pending - applies next screen open/close` until they close it; the pause they are already holding is

@@ -149,6 +149,10 @@ public final class CoopTacticalMapPanel implements CustomUIPanelPlugin {
     private final Viewport viewport = new Viewport();
     private final Set<String> selectedShipIds = new LinkedHashSet<>();
     private final Map<String, String> pendingOrderFeedback = new LinkedHashMap<>();
+    /** When each pending order was sent, so a lost ack cannot leave "KIND..." on screen forever. */
+    private final Map<String, Long> pendingOrderSentAt = new LinkedHashMap<>();
+    /** An ack that never comes turns into this notice after the timeout. */
+    private static final long ORDER_ACK_TIMEOUT_MILLIS = 5_000L;
     private PositionAPI position;
     private CoopBitmapFont font;
     private boolean fontLoadAttempted;
@@ -175,15 +179,33 @@ public final class CoopTacticalMapPanel implements CustomUIPanelPlugin {
         return Set.copyOf(selectedShipIds);
     }
 
+    /** A lost ack used to leave "KIND..." on screen for the rest of the battle. */
+    private void expireStaleOrders() {
+        if (pendingOrderSentAt.isEmpty()) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        for (java.util.Map.Entry<String, Long> e : pendingOrderSentAt.entrySet()) {
+            if (now - e.getValue() > ORDER_ACK_TIMEOUT_MILLIS) {
+                pendingOrderFeedback.remove(e.getKey());
+                lastNotice = "No answer from the fighting side (order dropped).";
+            }
+        }
+        pendingOrderSentAt.entrySet().removeIf(e -> now - e.getValue() > ORDER_ACK_TIMEOUT_MILLIS);
+    }
+
     public void onOrderAck(CoopBattleOrder.Ack ack) {
         if (ack == null) {
             return;
         }
         if (ack.accepted()) {
             pendingOrderFeedback.put(ack.shipId(), ack.activeAssignment());
+            pendingOrderSentAt.remove(ack.shipId());
             lastNotice = "Order confirmed: " + ack.activeAssignment();
         } else {
             pendingOrderFeedback.remove(ack.shipId());
+            pendingOrderSentAt.remove(ack.shipId());
+            lastNotice = "Order refused: " + ack.reason();
             lastNotice = "Order rejected: " + ack.reason();
         }
     }
@@ -222,6 +244,7 @@ public final class CoopTacticalMapPanel implements CustomUIPanelPlugin {
         if (position == null) {
             return;
         }
+        expireStaleOrders();
         CoopBattleStatus status = statusSupplier.get();
         if (status != null && !fittedOnce) {
             viewport.fitMap(status.bounds().width(), status.bounds().height());
@@ -420,6 +443,7 @@ public final class CoopTacticalMapPanel implements CustomUIPanelPlugin {
             orderSender.accept(new CoopBattleOrder.Order(
                     orderId, status.battleId(), shipId, kind, targetId, targetX, targetY, false));
             pendingOrderFeedback.put(shipId, kind.name() + "...");
+            pendingOrderSentAt.put(shipId, System.currentTimeMillis());
         }
         lastNotice = "Sent " + kind.name() + " to " + selectedShipIds.size() + " ship(s).";
     }

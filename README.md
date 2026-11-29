@@ -12,19 +12,19 @@ Your ships, cargo, credits, officers, and skills stay yours.
 </p>
 
 > [!IMPORTANT]
-> **0.2.30 ships a standalone one-click Windows launcher (`Starsector Coop Launcher.exe`),
-> transparent ally battle reinforcement up to 3,000 su (Tactical Map, optional Wingman, or AI),
-> and live Partner Comm Link / Trade** for **Starsector 0.98.5a-RC9**. Both players must run the
-> same release on 0.98.5a-RC9 and back up their saves before upgrading. Wingman is completely
-> optional — tactical co-op battles and the entire shared campaign work without it.
+> **0.2.31 ships a standalone one-click Windows launcher (`Starsector Coop Launcher.exe`),
+> native joint battles (live piloting, the Tactical Map, or an AI ally), and live Partner Comm
+> Link / Trade** for **Starsector 0.98.5a-RC9**. Every player must run the same release on
+> 0.98.5a-RC9 and back up their saves before upgrading. The Wingman Project is neither needed
+> nor supported; joint battles are built into the mod.
 
 ## What you share
 
 | Part of the campaign | How it works |
 | --- | --- |
 | Sector and exploration | See your partner's fleet and the same NPC fleets. Survey progress, explored ruins, and salvaged wrecks are shared. |
-| Campaign time | Any player can toggle global pause (when `coop.allowGuestPause` is on) and fast-forward together. Battles and interaction screens pause the campaign automatically. |
-| Battles | Transparent reinforcement within `coop.allyJoinRange` (default `3000 su`): partners get a live join prompt to command their fleet on the **Tactical Map** (no Wingman needed), send **AI officers**, or fly manually via optional **Wingman**. |
+| Campaign time | Any player can toggle global pause (when `coop.allowGuestPause` is on) and fast-forward together. Interaction dialogs pause the campaign; battles do not - `coop.liveWorldInCombat` (default `true`) keeps the world running at 1x so a partner can keep playing or join the fight. `coop.pauseOnGuestScreens` (default `true`) pauses for vanilla guest screens; the campaign map, the Tactical Map, and chat never pause. |
+| Battles | Transparent reinforcement within `coop.allyJoinRange` (default `3000 su`): partners get a live join prompt to fly their own ship in the same battle, command their fleet on the **Tactical Map**, or send their fleet as **AI officers**. |
 | Markets and storage | Buy from shared open, black, and military markets. Use the same storage locker (with automatic chunking for large ship lockers). Take turns docking at a market. |
 | Colonies, bounties, and reputation | Govern the same colonies under one faction (with synced administrators and configurable `coop.incomeSplit`). Host person/system bounties, commission payouts and whitelisted storyline flags replicate to guests. |
 | Player transfers & comms | Click a partner's fleet for live **Comm Link**, trade credits/cargo/ships atomically via the direct Trade UI (`Intel → Coop Session → Trade with Partner` or Comm Link), chat in-game (`F8` / `coop.chatKey`), or use shared storage and jettisoned pods. |
@@ -41,18 +41,18 @@ so no extra mod is needed on either PC.
 - When one side fights, the other gets a **live join prompt** if their fleet is within
   `coop.allyJoinRange` (default `3000 su`). They can command their own ships on the **Tactical Map**
   (`ENGAGE / ESCORT / DEFEND / CAPTURE / WAYPOINT / RETREAT / CANCEL`), send their fleet in as
-  **AI officers**, or fly manually.
+  **AI officers**, or fly their own ship live in the shared battle.
 - Damage is real: a ship lost in a shared battle is lost in the campaign for its owner, and the
   result is reconciled into the shared campaign by the same path as a solo battle.
-- The old [Wingman Project](https://github.com/NEOysod/TheWingmanProject) path is still in the build
-  but **off by default** (`coop.wingmanBattles=false`). Enabling it on both PCs keeps port `24816`
-  (TCP+UDP) alive for Wingman sessions; with the flag off nothing listens there.
+- Manual piloting needs no other mod: a partner who joins the live battle flies one of their own
+  ships while the fight owner keeps command. The old [Wingman Project](https://github.com/NEOysod/TheWingmanProject)
+  integration is retired - it is not required, not enabled, and not supported.
 
 ## Requirements
 
 - **Starsector `0.98.5a-RC9` on both PCs**, with Ironman off. Co-op uses Normal campaign mode.
 - **The same co-op build and other mods on both PCs**, including matching mod versions.
-- **Launcher on Windows (`Starsector Coop Launcher.exe` / `Coop Launcher.cmd`) and Linux/macOS (`Coop Launcher.sh`).** Three modes (**Install / Update**, **Host a game**, **Join a game**) using the Java runtime bundled with Starsector.
+- **Launcher on Windows (`Starsector Coop Launcher.exe` / `Coop Launcher.cmd`).** Three modes (**Install / Update**, **Host a game**, **Join a game**) using the Java runtime bundled with Starsector. The desktop launcher is Windows-only in this release; Linux/macOS players set the same values by hand in the settings file or with `-D` properties.
 - **A connection to the host's PC.** Use a LAN, VPN, IPv6, port forwarding, or a router with
   UPnP/NAT-PMP. The default port is `7777`; forward both TCP and UDP if configuring it manually.
   See the [connection guide](docs/player/CONNECT.md).
@@ -65,12 +65,11 @@ The games check versions and builds when connecting and reject mismatched instal
 
 **One-click on Windows (recommended):** download **`Starsector Coop Launcher.exe`** from the
 [latest release](https://github.com/openmans/starsector-coop/releases/latest), run it, pick
-`starsector.exe`, and click **Install & Launch** (optionally tick **The Wingman Project** if you
-want manual co-op piloting). It downloads `coop-0.2.30.zip`, unpacks to `<Starsector>\mods\coop`,
+`starsector.exe`, and click **Install & Launch**. It downloads `coop-0.2.31.zip`, unpacks to `<Starsector>\mods\coop`,
 backs up and patches `vmparams` (repairing broken tuning-pack classpaths too), and enables `"coop"`
 in `mods\enabled_mods.json`.
 
-**Manual install:** download `coop-0.2.30.zip` (not GitHub's source ZIP) and extract it into
+**Manual install:** download `coop-0.2.31.zip` (not GitHub's source ZIP) and extract it into
 `<Starsector>\mods\coop` so the files sit directly inside that folder:
 
 ```text
@@ -99,7 +98,9 @@ For manual setup or a failed install check, follow the [installation guide](docs
 | Choose **Host a game**. Leave **Campaign** on `New campaign`, or select a saved campaign to continue. | Choose **Join a game**. |
 | Press **Copy invite** and send the line to your partner. | Press **Paste invite** to fill in the address, port, password, and world settings. |
 
-The invite includes the session password. Share it privately with your partner.
+The invite includes the session password you set (in clear text). Share it privately with your partner.
+The same Host/Join lobby is also available from the green **CO-OP** button on Starsector's title
+screen, and in-game via **F7** during a campaign.
 
 ### 3. Check the connection and play
 
@@ -116,7 +117,9 @@ router setup, firewall rules, and the messages shown when a connection fails.
 
 **Keep your co-op saves and stay on the same build.** The host's save holds the campaign, and both
 players' saves require the mod. To rejoin, load your co-op save; starting a new game with the same
-seed does not restore your progress. Save compatibility across mod releases is not guaranteed.
+seed does not restore your progress. The host keeps a per-player save vault (`saves\coop_vault`):
+each guest's personal save is streamed to the host on every save and is sent back when the lobby
+starts. Save compatibility across mod releases is not guaranteed.
 
 A few other limits affect how you play:
 

@@ -5618,7 +5618,10 @@ public class CoopNetPump implements EveryFrameScript {
      */
     /** How often the live-combat receive counters are written to the log while an arena is armed. */
     private static final long LIVE_COMBAT_STATS_INTERVAL_MILLIS = 10_000L;
+    /** How long a client arena launch may go without a combat frame before the session is released. */
+    private static final long LIVE_COMBAT_ARENA_LAUNCH_TIMEOUT_MILLIS = 20_000L;
     private long lastLiveCombatStatsAtMillis;
+    private long liveCombatArenaLaunchedAtMillis;
 
     private void drainCombatInbound(com.fs.starfarer.api.combat.CombatEngineAPI engine) {
         // What actually arrived, once every ten seconds. The 28.11 live-battle log could not answer
@@ -10952,6 +10955,13 @@ public class CoopNetPump implements EveryFrameScript {
                     : reply.partnerPlayerId();
             String partnerName = sessionState.guestDisplayName(partnerId);
 
+            // Mark the mirror fleet BEFORE anything else: the live authority decides "is this ship
+            // the partner's?" from this set, and the mid-battle path used to skip it, so the joiner
+            // arrived with initialPilotNetId=0 and nothing to fly.
+            CampaignFleetAPI midBattleMirror = findPartnerMirrorFleet(partnerId);
+            if (midBattleMirror != null) {
+                coop.combat.CoopBattleBridge.notePartnerMirrorFleet(midBattleMirror);
+            }
             // Check whether partner's allied ships are already deployed in this battle
             boolean hasAlliedShip = false;
             java.util.List<com.fs.starfarer.api.combat.ShipAPI> existing = engine.getShips();
@@ -10987,15 +10997,14 @@ public class CoopNetPump implements EveryFrameScript {
         }
     }
 
-    private void hotDeployPartnerMirrorIntoCombat(com.fs.starfarer.api.combat.CombatEngineAPI engine,
-                                                  String partnerId) {
+    /** The partner's mirror fleet in the current location, or null. Shared by the live-join paths. */
+    private CampaignFleetAPI findPartnerMirrorFleet(String partnerId) {
         try {
             SectorAPI sector = Global.getSector();
             CampaignFleetAPI player = sector == null ? null : sector.getPlayerFleet();
             if (player == null || player.getContainingLocation() == null) {
-                return;
+                return null;
             }
-            CampaignFleetAPI partnerMirror = null;
             for (CampaignFleetAPI f : player.getContainingLocation().getFleets()) {
                 if (f == null || f == player || f.getMemoryWithoutUpdate() == null) {
                     continue;
@@ -11006,10 +11015,19 @@ public class CoopNetPump implements EveryFrameScript {
                 String ownerId = f.getMemoryWithoutUpdate().getString(
                         coop.fleet.CoopMirrorTags.PLAYER_MIRROR_OWNER_ID);
                 if (ownerId == null || ownerId.isBlank() || ownerId.equals(partnerId)) {
-                    partnerMirror = f;
-                    break;
+                    return f;
                 }
             }
+        } catch (RuntimeException | LinkageError ignored) {
+            return null;
+        }
+        return null;
+    }
+
+    private void hotDeployPartnerMirrorIntoCombat(com.fs.starfarer.api.combat.CombatEngineAPI engine,
+                                                  String partnerId) {
+        try {
+            CampaignFleetAPI partnerMirror = findPartnerMirrorFleet(partnerId);
             if (partnerMirror == null || partnerMirror.getFleetData() == null) {
                 return;
             }
@@ -12132,6 +12150,9 @@ public class CoopNetPump implements EveryFrameScript {
         if (liveCombatClient == null) {
             liveCombatClient = new coop.combat.live.CoopLiveCombatClient(
                     liveCombatSession, liveCombatTransport(), sessionState.localName());
+            // The arena needs to know whether the socket is up: a partner pausing looks like a stall,
+            // a dead link does not, and only the second one means the battle is gone for good.
+            liveCombatClient.setLinkAliveCheck(service::isConnected);
         }
         return liveCombatClient;
     }
@@ -12206,6 +12227,23 @@ public class CoopNetPump implements EveryFrameScript {
                     coop.combat.live.CoopCombatNetCodec.CombatInit init =
                             coop.combat.live.CoopCombatNetCodec.decodeInit(body);
                     if (init != null) {
+                        // A duplicate INIT used to reset the client and re-arm the launch while the
+                        // arena was already live: the next frame deleted every streamed ship as a
+                        // "marker" and re-entered startBattle. Ignore it while our arena runs.
+                        if (liveCombatSession.isClientArenaActive()
+                                && init.battleId().equals(liveCombatSession.battleId())) {
+                            CoopLog.info(CoopNetPump.class,
+                                    "Coop live combat: duplicate COMBAT_INIT ignored battle="
+                                            + init.battleId());
+                            return;
+                        }
+                        if (liveCombatSession.role()
+                                == coop.combat.live.CoopLiveCombatSession.Role.AUTHORITY) {
+                            CoopLog.warn(CoopNetPump.class,
+                                    "Coop live combat: COMBAT_INIT arrived while this side is the authority"
+                                            + " - ignored battle=" + init.battleId());
+                            return;
+                        }
                         liveCombatClientSawCombatFrame = false;
                         if (liveCombatClient != null) {
                             liveCombatClient.resetState();
@@ -12281,6 +12319,28 @@ public class CoopNetPump implements EveryFrameScript {
             liveCombatSession.endBattle();
             return;
         }
+        // An arena that never reached a combat frame leaves role=CLIENT with clientArenaActive=true
+        // forever, and every later real battle is then treated as a puppet arena (no BATTLE_BEGIN,
+        // deployment screen suppressed). Give the launch a deadline and put the session back.
+        if (liveCombatSession.role() == coop.combat.live.CoopLiveCombatSession.Role.CLIENT
+                && liveCombatSession.isClientArenaActive()
+                && !liveCombatClientSawCombatFrame
+                && liveCombatArenaLaunchedAtMillis > 0L
+                && clockMillis.getAsLong() - liveCombatArenaLaunchedAtMillis
+                        > LIVE_COMBAT_ARENA_LAUNCH_TIMEOUT_MILLIS) {
+            liveCombatArenaLaunchedAtMillis = 0L;
+            CoopLog.warn(CoopNetPump.class, "Coop live combat: arena launch timed out after "
+                    + LIVE_COMBAT_ARENA_LAUNCH_TIMEOUT_MILLIS + " ms; releasing the client session");
+            coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                            "Live co-op battle did not start here; staying in the campaign.",
+                            "Живой кооп-бой здесь не начался; остаёмся в кампании."),
+                    com.fs.starfarer.api.util.Misc.getNegativeHighlightColor(),
+                    coop.ui.CoopFeed.Severity.IMPORTANT);
+            if (liveCombatClient != null) {
+                liveCombatClient.resetState();
+            }
+            liveCombatSession.reset();
+        }
         // Pending client arena launch triggered by COMBAT_INIT
         coop.combat.live.CoopCombatNetCodec.CombatInit init = liveCombatSession.consumePendingClientLaunch();
         if (init != null) {
@@ -12294,6 +12354,7 @@ public class CoopNetPump implements EveryFrameScript {
      */
     private void launchLiveCombatClientArena(coop.combat.live.CoopCombatNetCodec.CombatInit init) {
         try {
+            liveCombatArenaLaunchedAtMillis = clockMillis.getAsLong();
             SectorAPI sector = Global.getSector();
             CampaignUIAPI ui = sector == null ? null : sector.getCampaignUI();
             if (ui == null) {

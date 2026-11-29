@@ -385,6 +385,11 @@ public final class CoopBattleBridge {
      */
     private static volatile java.util.Set<String> partnerMirrorMemberIds = java.util.Set.of();
 
+    /** Forgets the partner's mirror membership when the battle is over. */
+    public static void clearPartnerMirrorFleet() {
+        partnerMirrorMemberIds = java.util.Set.of();
+    }
+
     /** Called when the partner's mirror fleet joins this battle; see joinMirrorIntoBattle. */
     public static void notePartnerMirrorFleet(com.fs.starfarer.api.campaign.CampaignFleetAPI fleet) {
         java.util.Set<String> ids = new LinkedHashSet<>();
@@ -531,20 +536,30 @@ public final class CoopBattleBridge {
 
     public void onCombatFrame(CombatEngineAPI engine, float dt,
                               List<com.fs.starfarer.api.input.InputEventAPI> events, long nowMillis) {
-        if (engine == null || !isSessionActive() || !service.isConnected()) {
+        if (engine == null || !isSessionActive()) {
             return;
         }
         try {
             // Native real-time co-op client puppet arena: never classify as a local campaign battle.
+            // It keeps ticking even when the link is down: otherwise the arena froze silently with no
+            // watchdog, no notice and no way out but the menu. The client itself decides when the
+            // stall is long enough to leave.
             LiveCombatHook hook = liveCombatHook;
             if (hook != null && hook.isClientArenaActive()) {
-                service.beginFrame();
-                Consumer<CombatEngineAPI> drainer = combatInboundDrainer;
-                if (drainer != null) {
-                    drainer.accept(engine);
+                if (service.isConnected()) {
+                    service.beginFrame();
+                    Consumer<CombatEngineAPI> drainer = combatInboundDrainer;
+                    if (drainer != null) {
+                        drainer.accept(engine);
+                    }
                 }
                 hook.onClientCombatFrame(engine, dt, events, nowMillis);
-                service.flushOutbound();
+                if (service.isConnected()) {
+                    service.flushOutbound();
+                }
+                return;
+            }
+            if (!service.isConnected()) {
                 return;
             }
             if (!isCampaignBattle(engine)) {
@@ -818,6 +833,7 @@ public final class CoopBattleBridge {
             case BATTLE_STATUS -> handleBattleStatus(message);
             case BATTLE_END -> handleBattleEnd(message);
             case BATTLE_ORDER_ACK -> handleBattleOrderAck(message);
+            case BATTLE_ORDER -> rejectOrderOutsideBattle(message);
             case ENGAGE_GUEST -> handleEngageGuest(message);
             case DIALOG_BEGIN -> handleDialogBegin(message);
             default -> {
@@ -924,6 +940,31 @@ public final class CoopBattleBridge {
         notifyBattleConcluded(concluded, false);
         CoopLog.info(CoopBattleBridge.class, "Coop BATTLE_END received battleId=" + battleId
                 + " outcome=" + outcome + " npcFleetIds=" + joinIds(concluded));
+    }
+
+    /**
+     * An order that arrives while this side has no battle running used to be dropped in silence: the
+     * joiner's panel sat on "KIND..." forever because no ack was ever produced. Answer it instead -
+     * the sender can then say why the order did nothing.
+     */
+    private void rejectOrderOutsideBattle(CoopMessages.Message message) {
+        try {
+            CoopMessages.Payload payload = CoopMessages.payload(message);
+            String orderId = payload.requiredString("orderId");
+            String battleId = payload.requiredString("battleId");
+            String shipId = payload.requiredString("shipId");
+            CoopLog.info(CoopBattleBridge.class, "Coop BATTLE_ORDER arrived with no active battle ship="
+                    + shipId + " battle=" + battleId);
+            if (service.isConnected()) {
+                service.send(CoopMessages.battleOrderAck(
+                        session.sessionId(), service.nextSeq(), clock.getAsLong(),
+                        orderId, battleId, shipId, false, "",
+                        "the battle is not running on this side"));
+                service.flushOutbound();
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopBattleBridge.class, "Failed to answer BATTLE_ORDER outside a battle", ex);
+        }
     }
 
     private void handleBattleOrderAck(CoopMessages.Message message) {
@@ -1056,6 +1097,7 @@ public final class CoopBattleBridge {
         }
         lastSeenShips.clear();
         localBattleNpcFleetIds.clear();
+        clearPartnerMirrorFleet();
         if (service.role() == CoopConnectionRole.HOST) {
             pauseCoordinator.setEitherInCombat(combatPauseIntent(false, remoteBattleActive));
         }

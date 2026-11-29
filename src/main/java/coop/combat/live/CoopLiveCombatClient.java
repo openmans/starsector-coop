@@ -48,9 +48,11 @@ import org.lwjgl.util.vector.Vector2f;
 
 import java.awt.Color;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Joining partner's real-time puppet combat client. Runs inside an isolated Starsector
@@ -101,6 +103,12 @@ public final class CoopLiveCombatClient {
     private boolean noSpawnWarned;
     private long arenaStartedAtMillis;
     private long nextInputAtMillis;
+    /** Null means "unknown": the arena then only warns, it never leaves on its own. */
+    private java.util.function.BooleanSupplier linkAliveCheck;
+    private boolean abandonedForDeadLink;
+    /** A dead link plus this much silence means the battle on the other side is gone for good. */
+    private static final long DEAD_LINK_ABANDON_MILLIS = 8_000L;
+
     /** Stream health: the last ship-state batch, and when we last said something about it. */
     private long lastStateBatchAtMillis;
     private long nextHealthAtMillis;
@@ -112,6 +120,13 @@ public final class CoopLiveCombatClient {
     private final Map<Integer, ShipAPI> shipsByNetId = new HashMap<>();
     private final Map<Integer, ShipInterpTarget> interpTargets = new HashMap<>();
     private final Map<Integer, DamagingProjectileAPI> projectilesById = new HashMap<>();
+    /** Engine of the frame in progress; the state-flag backstop needs it without a frame argument. */
+    private transient CombatEngineAPI currentEngine;
+    /** NetIds already shown dying, so a repeated DEAD/HULK sample cannot re-explode a wreck. */
+    private final Set<Integer> deathVisualApplied = new HashSet<>();
+    /** Ghost culls this battle: proves in a log that vanished ships are removed, not just hidden. */
+    private int removedShipCount;
+    private int reportedRemovedShipCount;
 
     public CoopLiveCombatClient(CoopLiveCombatSession session,
                                 CoopLiveCombatAuthority.Transport transport,
@@ -122,11 +137,20 @@ public final class CoopLiveCombatClient {
                 ? "Partner" : localDisplayName.trim();
     }
 
+    /**
+     * Told by the pump whether the socket is up. Without it a stalled arena could not tell "the
+     * partner paused" (link up, states stop) from "the link died" (nothing will come back).
+     */
+    public void setLinkAliveCheck(java.util.function.BooleanSupplier check) {
+        this.linkAliveCheck = check;
+    }
+
     public void onFrame(CombatEngineAPI engine, float dt, List<InputEventAPI> events, long nowMillis) {
         if (engine == null || session.role() != CoopLiveCombatSession.Role.CLIENT) {
             return;
         }
         try {
+            currentEngine = engine;
             if (!arenaInitialized) {
                 initPuppetArena(engine);
             }
@@ -255,6 +279,10 @@ public final class CoopLiveCombatClient {
         shipsByNetId.clear();
         interpTargets.clear();
         projectilesById.clear();
+        deathVisualApplied.clear();
+        currentEngine = null;
+        removedShipCount = 0;
+        reportedRemovedShipCount = 0;
         inputCapture.reset();
         beamRenderer.clear();
     }
@@ -331,18 +359,33 @@ public final class CoopLiveCombatClient {
             return;
         }
         nextHealthAtMillis = nowMillis + HEALTH_INTERVAL_MILLIS;
+        int ships = engine.getShips() == null ? 0 : engine.getShips().size();
+        int streamed = shipsByNetId.size();
+        noteRemovedShips(streamed);
         if (arenaStartedAtMillis > 0 && nowMillis - arenaStartedAtMillis < STATE_STALL_MILLIS * 2) {
             return; // the first states cannot have arrived yet; do not cry wolf on frame one
         }
-        int ships = engine.getShips() == null ? 0 : engine.getShips().size();
-        int streamed = shipsByNetId.size();
         long age = lastStateBatchAtMillis == 0 ? -1L : nowMillis - lastStateBatchAtMillis;
+        boolean linkDown = linkAliveCheck != null && !linkAliveCheck.getAsBoolean();
+        if (linkDown && !abandonedForDeadLink
+                && (age < 0 ? nowMillis - arenaStartedAtMillis : age) > DEAD_LINK_ABANDON_MILLIS) {
+            abandonedForDeadLink = true;
+            CoopLog.warn(CoopLiveCombatClient.class,
+                    "Coop puppet arena: link is down and no ship states for "
+                            + (age < 0 ? "the whole battle" : age + " ms") + "; leaving the arena");
+            coop.ui.CoopHudNotice.show(coop.ui.CoopUiLang.tr(
+                    "Co-op connection lost: leaving the live battle.",
+                    "Связь с напарником потеряна: выходим из боя."), nowMillis);
+            forceExit(engine);
+            return;
+        }
         if (age < 0 || age > STATE_STALL_MILLIS) {
             if (!stateStallWarned) {
                 stateStallWarned = true;
                 CoopLog.warn(CoopLiveCombatClient.class, "Coop puppet arena: no ship states for "
                         + (age < 0 ? "the whole battle" : age + " ms")
                         + " (ships=" + ships + ", streamed=" + streamed
+                        + ", removed=" + removedShipCount
                         + ", lastTickSeq=" + lastStateTickSeq + ")");
             }
             return;
@@ -350,8 +393,38 @@ public final class CoopLiveCombatClient {
         if (stateStallWarned) {
             stateStallWarned = false;
             CoopLog.info(CoopLiveCombatClient.class,
-                    "Coop puppet arena: ship states flowing again (streamed=" + streamed + ")");
+                    "Coop puppet arena: ship states flowing again (streamed=" + streamed
+                            + ", removed=" + removedShipCount + ")");
         }
+    }
+
+    /**
+     * Says how many puppets were dropped, once per health tick and only when the counter moved: the
+     * point is to see in the log that vanished ships really leave the arena, not to spam an idle battle.
+     */
+    private void noteRemovedShips(int streamed) {
+        int delta = removedShipCount - reportedRemovedShipCount;
+        if (delta <= 0) {
+            return;
+        }
+        reportedRemovedShipCount = removedShipCount;
+        CoopLog.info(CoopLiveCombatClient.class, "Coop puppet arena: removed=" + removedShipCount
+                + " (+" + delta + " in the last " + (HEALTH_INTERVAL_MILLIS / 1000L) + " s"
+                + ", streamed=" + streamed + ")");
+    }
+
+    /**
+     * A RETREATED sample means the ship left the battle, so the puppet goes the same way
+     * {@code EVT_SHIP_RETREATED} would take it. {@code FLAG_FIGHTER} is deliberately not consulted:
+     * fighters are ordinary puppets here and only their own flags may remove them.
+     */
+    static boolean sampleSaysRemoved(int flags) {
+        return (flags & CoopCombatNetCodec.FLAG_RETREATED) != 0;
+    }
+
+    /** DEAD or HULK in a state sample: the puppet must die natively even if the event was lost. */
+    static boolean sampleSaysDead(int flags) {
+        return (flags & (CoopCombatNetCodec.FLAG_DEAD | CoopCombatNetCodec.FLAG_HULK)) != 0;
     }
 
     private void spawnShipFromNet(CombatEngineAPI engine, ShipSpawn sp) {
@@ -492,6 +565,19 @@ public final class CoopLiveCombatClient {
             if (ship == null) {
                 continue;
             }
+            int flags = s.flags();
+            // Backstop for COMBAT_EVENTs that never arrive: the authority already streams these flags
+            // in every sample, so a lost REMOVED/RETREATED packet must not leave a puppet parked in
+            // the arena forever. RETREATED is a removal, DEAD/HULK get the native death exactly once.
+            if (sampleSaysRemoved(flags)) {
+                removePuppetShip(currentEngine, s.netId());
+                continue;
+            }
+            if (sampleSaysDead(flags)) {
+                applyPuppetDeathOnce(currentEngine, s.netId(), ship, s.x(), s.y(),
+                        Math.max(60f, ship.getCollisionRadius() * 2.2f));
+                continue;
+            }
             ShipInterpTarget t = interpTargets.computeIfAbsent(s.netId(), k -> new ShipInterpTarget());
             t.x = s.x();
             t.y = s.y();
@@ -506,12 +592,12 @@ public final class CoopLiveCombatClient {
                 ship.setHitpoints(Math.min(ship.getMaxHitpoints(), Math.max(1f, s.hp())));
             }
             ship.setCurrentCR(s.cr());
-            ship.setPhased((s.flags() & CoopCombatNetCodec.FLAG_PHASED) != 0);
+            ship.setPhased((flags & CoopCombatNetCodec.FLAG_PHASED) != 0);
 
             // Shield state
             ShieldAPI shield = ship.getShield();
             if (shield != null && shield.getType() != ShieldAPI.ShieldType.NONE) {
-                boolean on = (s.flags() & CoopCombatNetCodec.FLAG_SHIELD_ON) != 0;
+                boolean on = (flags & CoopCombatNetCodec.FLAG_SHIELD_ON) != 0;
                 if (on) {
                     if (shield.isOff()) {
                         shield.toggleOn();
@@ -528,13 +614,13 @@ public final class CoopLiveCombatClient {
             if (flux != null) {
                 flux.setCurrFlux(Math.max(0f, s.currFlux()));
                 flux.setHardFlux(Math.max(0f, Math.min(s.currFlux(), s.hardFlux())));
-                boolean overloaded = (s.flags() & CoopCombatNetCodec.FLAG_OVERLOADED) != 0;
+                boolean overloaded = (flags & CoopCombatNetCodec.FLAG_OVERLOADED) != 0;
                 if (overloaded && !flux.isOverloaded()) {
                     flux.forceOverload(Math.max(0.25f, s.overloadRem()));
                 } else if (!overloaded && flux.isOverloaded()) {
                     flux.stopOverload();
                 }
-                boolean venting = (s.flags() & CoopCombatNetCodec.FLAG_VENTING) != 0;
+                boolean venting = (flags & CoopCombatNetCodec.FLAG_VENTING) != 0;
                 if (venting && !flux.isVenting()) {
                     flux.ventFlux();
                 } else if (!venting && flux.isVenting()) {
@@ -726,38 +812,12 @@ public final class CoopLiveCombatClient {
             case CoopCombatNetCodec.EVT_SHIP_DEAD, CoopCombatNetCodec.EVT_SHIP_HULK -> {
                 ShipAPI ship = shipsByNetId.get(ev.argInt1());
                 if (ship != null && ship.isAlive()) {
-                    Vector2f pos = new Vector2f(ev.f1(), ev.f2());
-                    float radius = Math.max(60f, ev.f3() * 2.2f);
-                    try {
-                        engine.spawnExplosion(pos, ship.getVelocity(),
-                                new Color(255, 165, 80, 240), radius, 0.9f);
-                        // Lift immunity briefly and deal lethal damage so Starsector creates the native
-                        // hulk. All four channels have to come off: configurePuppetShip zeroes hull,
-                        // armour, shield AND emp taken mults, so a raised shield used to swallow the
-                        // lethal hit with a 0x multiplier and the puppet never died.
-                        MutableShipStatsAPI st = ship.getMutableStats();
-                        if (st != null) {
-                            st.getHullDamageTakenMult().unmodify(PUPPET_IMMUNITY_ID);
-                            st.getArmorDamageTakenMult().unmodify(PUPPET_IMMUNITY_ID);
-                            st.getShieldDamageTakenMult().unmodify(PUPPET_IMMUNITY_ID);
-                            st.getEmpDamageTakenMult().unmodify(PUPPET_IMMUNITY_ID);
-                        }
-                        engine.applyDamage(ship, pos, ship.getMaxHitpoints() * 10f,
-                                DamageType.HIGH_EXPLOSIVE, 0f, true, false, null, false);
-                    } catch (RuntimeException | LinkageError ignored) {
-                    }
+                    applyPuppetDeathOnce(engine, ev.argInt1(), ship, ev.f1(), ev.f2(),
+                            Math.max(60f, ev.f3() * 2.2f));
                 }
             }
-            case CoopCombatNetCodec.EVT_SHIP_RETREATED, CoopCombatNetCodec.EVT_SHIP_REMOVED -> {
-                ShipAPI ship = shipsByNetId.remove(ev.argInt1());
-                interpTargets.remove(ev.argInt1());
-                if (ship != null) {
-                    try {
-                        engine.removeEntity(ship);
-                    } catch (RuntimeException | LinkageError ignored) {
-                    }
-                }
-            }
+            case CoopCombatNetCodec.EVT_SHIP_RETREATED, CoopCombatNetCodec.EVT_SHIP_REMOVED ->
+                    removePuppetShip(engine, ev.argInt1());
             case CoopCombatNetCodec.EVT_EMP_ARC -> {
                 try {
                     engine.spawnEmpArcVisual(
@@ -802,6 +862,59 @@ public final class CoopLiveCombatClient {
             }
         }
         return false;
+    }
+
+    /**
+     * Kills a puppet exactly once. Called both from {@code EVT_SHIP_DEAD}/{@code EVT_SHIP_HULK} and
+     * from the DEAD/HULK state flags, so a lost event and a duplicated sample both end in one native
+     * hulk instead of a wreck that keeps exploding at stream rate.
+     */
+    private void applyPuppetDeathOnce(CombatEngineAPI engine, int netId, ShipAPI ship,
+                                      float x, float y, float radius) {
+        CombatEngineAPI target = engine != null ? engine : currentEngine;
+        if (ship == null || target == null || !ship.isAlive() || !deathVisualApplied.add(netId)) {
+            return;
+        }
+        Vector2f pos = new Vector2f(x, y);
+        try {
+            target.spawnExplosion(pos, ship.getVelocity(), new Color(255, 165, 80, 240), radius, 0.9f);
+            // Lift immunity briefly and deal lethal damage so Starsector creates the native hulk.
+            // All four channels have to come off: configurePuppetShip zeroes hull, armour, shield AND
+            // emp taken mults, so a raised shield used to swallow the lethal hit with a 0x multiplier
+            // and the puppet never died.
+            MutableShipStatsAPI st = ship.getMutableStats();
+            if (st != null) {
+                st.getHullDamageTakenMult().unmodify(PUPPET_IMMUNITY_ID);
+                st.getArmorDamageTakenMult().unmodify(PUPPET_IMMUNITY_ID);
+                st.getShieldDamageTakenMult().unmodify(PUPPET_IMMUNITY_ID);
+                st.getEmpDamageTakenMult().unmodify(PUPPET_IMMUNITY_ID);
+            }
+            target.applyDamage(ship, pos, ship.getMaxHitpoints() * 10f,
+                    DamageType.HIGH_EXPLOSIVE, 0f, true, false, null, false);
+        } catch (RuntimeException | LinkageError ignored) {
+        }
+    }
+
+    /**
+     * Drops a puppet for good: map entry, interpolation target, death latch and the engine entity.
+     * Shared by EVT_SHIP_REMOVED/RETREATED and the state-flag backstop so both paths count alike.
+     */
+    private void removePuppetShip(CombatEngineAPI engine, int netId) {
+        ShipAPI ship = shipsByNetId.remove(netId);
+        interpTargets.remove(netId);
+        deathVisualApplied.remove(netId);
+        if (ship == null) {
+            return;
+        }
+        removedShipCount++;
+        CombatEngineAPI target = engine != null ? engine : currentEngine;
+        if (target == null) {
+            return;
+        }
+        try {
+            target.removeEntity(ship);
+        } catch (RuntimeException | LinkageError ignored) {
+        }
     }
 
     private void suppressLocalAutonomy() {

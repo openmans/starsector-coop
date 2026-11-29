@@ -1,6 +1,6 @@
 # Codebase Map
 
-Orientation map for the Starsector co-op mod. Last checked against the tree on 2026-11-26 (0.2.3 / 0.98.5a-RC9).
+Orientation map for the Starsector co-op mod. Last checked against the tree on 2026-11-29 (0.2.31 / 0.98.5a-RC9).
 
 P26 remains PARTIAL only for manual native visual checks (M4/M5 paired storms/ghosts). M1/M2, shared wrecks, M3 and multi-guest ambient forks are implemented and unit-tested. Decisions and deferred gates live in [the plan](COOP_MP_IMPLEMENTATION_PLAN_V1.md#phase-26-hyperspace-ambient-world-replication-post-v1--slipstreams--abyssal-encounters); dated M3, M4 and M4/M5 acceptance reports retain the run history.
 
@@ -146,15 +146,15 @@ republish, and `ensureAllyAbility` (Phase 33: grants the `coop_ally` toggle and 
 on every load, the way vanilla's `AddAbility` rule command does, so a pre-0.1.4 save gets the
 toggle too).
 
-### `coop.net` (31 classes) - transport and pump
+### `coop.net` (36 classes) - transport and pump
 
 - `CoopNetService` - one TCP control channel per peer (JSON lines, reliable) plus one shared UDP
   channel, all non-blocking. Owns the listening socket, session token, sender id, peer table,
   counters, the UDP inbound filter (pinned source address -> envelope prefix parse -> session token)
   and the Phase 20.4 abuse limits.
-- `CoopNetPump` - the `EveryFrameScript` that drives everything: ~9.5k lines, the frame order above.
+- `CoopNetPump` - the `EveryFrameScript` that drives everything: 13,480 lines at 0.2.31, the frame order above.
 - `CoopNetPumpInstaller` - installs it as a transient script.
-- `CoopMessages` - the `Type` enum (95 constants, including `FF_INTENT`, `BOUNTY_SET`,
+- `CoopMessages` - the `Type` enum (115 constants, including `FF_INTENT`, `BOUNTY_SET`,
   `BATTLE_ORDER`, `BATTLE_ORDER_ACK`), the envelope codec, datagram header parse,
   `isReliableOneShot`, `wireToken`, `MAX_DATAGRAM_CHUNKS`.
 - `CoopPeerLink` - everything known about one peer: TCP channel, half-written frame, inbound
@@ -173,7 +173,7 @@ toggle too).
 
 Owns: every wire type, since the enum lives here.
 
-### `coop.fleet` (36 classes) - player and NPC fleet replication
+### `coop.fleet` (37 classes) - player and NPC fleet replication
 
 - `CoopFleetSnapshot` / `CoopFleetRoster` / `CoopFleetSnapshotFactory` / `CoopRosterCache` - the
   Phase 20 M4 split: volatile tick on UDP, immutable roster on TCP, recombined at the receiver.
@@ -202,7 +202,7 @@ Owns: every wire type, since the enum lives here.
   `CoopMotionSpeedProbe`. Owns `FLEET_SNAPSHOT`, `FLEET_ROSTER`,
   `FLEET_ROSTER_REQUEST`, `NPC_FLEET_SET`, `NPC_FLEET_MOTION`, `RESPAWN_PLAYER`.
 
-### `coop.campaign` (40 classes) - shared world state
+### `coop.campaign` (62 classes) - shared world state
 
 - `CoopCampaignReplicator` - the hub; the pump calls its `tickWorldDeltas`, `tickOrbitSync`,
   `tickPlayerRepSync`, `tickBarAcceptance`, `tickBarPool`, `tickColony*`, `tickExpeditionWarnings`,
@@ -305,7 +305,7 @@ Owns: every wire type, since the enum lives here.
   sending, and refund discarded gifts there. `CoopNetPump` acknowledges a grant only after the
   wallet applies it; a refused write remains eligible for reliable replay after reconnect.
 
-### `coop.ui` (29 classes) - dialogs, HUD, intel pages
+### `coop.ui` (45 classes) - dialogs, HUD, intel pages
 
 - `CoopDialogArbiter` / `CoopDialogController` / `CoopDismissableDialog` - `showInteractionDialog`
   is exclusive, so one arbiter decides which coop dialog may ask for the slot and the controller
@@ -327,7 +327,7 @@ Owns: every wire type, since the enum lives here.
   installs the input listeners; `CoopSharedPauseCoordinator` computes the effective pause;
   `CoopFastForwardLock` owns every `MethodHandles` touch of the engine's fast-forward state;
   `CoopClockReconciler` converges the guest's clock. Owns `TIME_SNAPSHOT`, `PAUSE_INTENT`.
-- **`coop.combat`** (12) - own-fleet battles plus the Phase 33 AI ally. `CoopBattleBridge`;
+- **`coop.combat`** (15) - own-fleet battles plus the Phase 33 AI ally. `CoopBattleBridge`;
   `CoopBattleStatus` + `CoopBattleStatusCombatPlugin` (the only mod code running inside a battle);
   `CoopBattleResult` + `CoopBattleResultReconciler`; `CoopNpcThreatWatcher` (vanilla pursuit AI ->
   guest local combat; its per-frame battle eject skips a partner mirror whose
@@ -340,11 +340,20 @@ Owns: every wire type, since the enum lives here.
   `CoopAllyLossApplier` is the one place allowed to remove ships from, or write hull and CR on, the
   local player's real fleet. Owns `BATTLE_BEGIN`, `BATTLE_STATUS`, `BATTLE_END`, `BATTLE_RESULT`,
   `ENGAGE_GUEST`, `DIALOG_BEGIN`, `ALLY_BATTLE_JOIN`, `ALLY_BATTLE_RESULT`.
+- **`coop.combat.live`** (7) - the physical live battle mirrored from the fight owner's engine.
+  `CoopLiveCombatAuthority` streams spawns, ship state, armor deltas, projectiles, missiles, beams
+  and events; `CoopLiveCombatClient` rebuilds them on the joining player's engine;
+  `CoopLiveCombatSession` owns the puppet-arena lifecycle; `CoopCombatNetCodec` encodes the combat
+  payloads; `CoopCombatInputCapture` collects the joiner's input into `COMBAT_INPUT`;
+  `CoopRemotePilotShipAI` flies the piloted ship from that input; `CoopCombatBeamRenderer` draws
+  streamed beams. Owns `COMBAT_INIT`, `COMBAT_SPAWN`, `COMBAT_STATE`, `COMBAT_INPUT`,
+  `COMBAT_ARMOR_DELTA`, `COMBAT_PROJ_SPAWN`, `COMBAT_PROJ_HIT`, `COMBAT_MISSILE_STATE`,
+  `COMBAT_BEAMS`, `COMBAT_EVENT`.
 - **`coop.colony`** (7) - shared player faction. `CoopColonySync` (found/abandon),
   `CoopColonyManagement` (industries, construction queue, toggles), `CoopColonyIncome`,
   `CoopRaidOutcomeSync`, `CoopExpeditionWarning` + `Sync` + `Intel`. Owns `COLONY_FOUNDED`,
   `COLONY_ABANDONED`, `COLONY_MGMT`, `COLONY_INCOME`, `EXPEDITION_WARNING`, `RAID_RESULT`.
-- **`coop.save`** (7) - `CoopSaveCheckpoint` (host saves -> guest autosaves), `CoopGuestSnapshot` /
+- **`coop.save`** (9) - `CoopSaveCheckpoint` (host saves -> guest autosaves), `CoopGuestSnapshot` /
   `Factory` / `Store`, `CoopSaveIndex` + `CoopSaveIndexSchema`, `CoopCampaignGuard` (the only reader
   of `coop.expectedCampaignId`; a loaded save whose campaign id differs from the invite's, or that
   carries none at all, gets the wrong-campaign notice). Owns `SAVE_CHECKPOINT`,
@@ -367,7 +376,7 @@ Owns: every wire type, since the enum lives here.
   settings file beats the install default); `CoopOptionsPolicy`, the host-authoritative POLICY values
   with a pending/applied split so nothing applies retroactively. Owns `OPTIONS_SNAPSHOT`,
   `OPTIONS_APPLIED`.
-- **`coop.input`** (3) - `CoopCampaignInputBlocker` (guest time keys, `setSuspended` while a blocking
+- **`coop.input`** (4) - `CoopCampaignInputBlocker` (guest time keys, `setSuspended` while a blocking
   screen owns input), `CoopHostPauseInputListener`, `CoopMarkInputListener`.
 - **`coop.stats`** (3) - `CoopSessionStats` (host-tallied, persisted under `coop.sessionStats`),
   `CoopSessionStatsCodec`, `CoopSessionStatsStore`. Owns `SESSION_STATS`, `SHIP_LOST`.
@@ -376,23 +385,22 @@ Owns: every wire type, since the enum lives here.
   the campaign day count (cycle times 360 plus the day into the cycle). Owns `MARK`.
 - **`coop.newgame`** (3) - `CoopNewGameDialogPlugin` (guest-aware New Game dialog),
   `CoopNewGameChoices`, `CoopWorldSettings` (the two settings a sector cannot be asked for later).
-- **`coop.debug`** (4) - `CoopAgentBridge` (dormant localhost TCP listener), `CoopAgentCommands`
+- **`coop.debug`** (7) - `CoopAgentBridge` (dormant localhost TCP listener), `CoopAgentCommands`
   (verb -> handler registry + JSON codec), `CoopOwnFleetProbe`, `CoopDebugClockAlignment`
   (paused, forward-only clock alignment for paired QA samples).
 - **`coop.util`** (5) - `CoopLog`, `CoopDebug` (diagnostics opt-in), `CoopText`, `CoopFrameProfiler`,
   `CoopIntelFacts`.
-- **`coop.wingman`** (3) - optional integration with The Wingman Project (0.9.4-beta+).
-  `CoopWingmanApi` is the narrow interface; `ReflectiveCoopWingmanApi` binds `WingmanAPI` via
-  sandbox-safe `MethodHandles` (never `java.lang.reflect`), short-circuiting when Wingman is not
-  enabled; `CoopWingmanIntegration` drives host session open/pump and dynamic guest flagship
-  reservation, guest name announcement (`WINGMAN_HELLO`) and connect hint, and spectator
-  classification for `CoopBattleBridge`. Owns `WINGMAN_HELLO`.
+- **`coop.wingman`** (3) - retired Wingman seam. `CoopWingmanApi`,
+  `ReflectiveCoopWingmanApi` and `CoopWingmanIntegration` remain in the tree but nothing drives
+  them: `CoopNetPump.tickWingmanPortMapper` is a no-op, `WINGMAN_HELLO` is accepted and ignored, and
+  `coop.wingmanBattles` is in `CoopOptionsView.HIDDEN_KEYS` (kept only so old settings files still
+  parse). Wingman is not needed for joint battles and is not supported.
 - **`coop.rewards`** (1) - `CoopRewardSplitter`, the co-op share policy as pure arithmetic.
-- **`coop.storm`** (4) - system-loader-only `CoopStormBridge`, `CoopStormGrid`,
+- **`coop.storm`** (5) - system-loader-only `CoopStormBridge`, `CoopStormGrid`,
   `CoopStormSnapshot` and `CoopStormControl`. Forks and mod adapters share one parent-loader copy.
   The bridge references native/JDK types, not campaign/network/config classes. Runtime handlers and
   windows stay transient; native objects save primitive M4 metadata under their existing class names.
-- **`coop.trade`** (1), **`coop.chat`** (1), **`coop.compat`** (1) - direct player-to-player atomic
+- **`coop.trade`** (1), **`coop.chat`** (1) - direct player-to-player atomic
   trade state machine (`CoopTradeSession` + `CoopTradeDialogPlugin`, `TRADE_SYNC`), in-game text
   chat (`CoopChatService` + `CoopChatDialog`, `CHAT_MSG`, `coop.chatKey`).
 - **`coop.rng`** (1) and **`coop.presence`** (2) - system classloader only. `CoopRandom` is the
@@ -402,7 +410,7 @@ Owns: every wire type, since the enum lives here.
 
 ## Wire Protocol
 
-Types are declared in `coop/net/CoopMessages.java` as `CoopMessages.Type`: **113 constants**. The
+Types are declared in `coop/net/CoopMessages.java` as `CoopMessages.Type`: **115 constants**. The
 envelope is flat JSON with six fields. With `coop.encryption=aes-gcm` and a `coop.password`, every
 TCP frame and UDP datagram is wrapped in `ENC1:<iv>:<ciphertext>` by `CoopTransportCodec` — the one
 seam all wire reads and writes pass through — and an unsealed frame is refused rather than decoded. Structured payloads travel as primitive text using
@@ -528,14 +536,15 @@ suppressors remove the vanilla spawner and `BarEventManager` scripts, so it will
 run `<install>\jre\bin\javaw.exe` - no JRE to install, no console window.
 
 ```text
-src/launcher/java/coop/launcher/   23 classes
+src/launcher/java/coop/launcher/   25 classes
   CoopLauncherApp      main; CardLayout Install-Update/Host/Join + fixed footer, owned dialogs, modeless Logs
   CoopLauncherConfig   settings round trip through saves/common/coop_options.json.data
   CoopInvite           the invite string; `cid` carries the campaign pick, last and optional
   CoopSaveIndexReader  reads coop_saves.json.data, joins rows to descriptor.xml on disk
   CoopCampaignPicker   the Campaign drop-down (New first, then one entry per campaign)
   CoopLauncherUi       shared Swing primitives: panels, form rows, the wrapping row layouts
-  CoopModInstaller     one-click GitHub downloader/extractor (+ optional Wingman, .pending jar swap)
+  CoopModInstaller     one-click GitHub downloader/extractor (+ .pending jar swap; the launcher UI
+                       still offers an optional Wingman Project install, which the mod does not use)
   CoopInstallCheck / CoopInstallFixer / CoopInstallLayout / CoopVmparamsText   install check, classpath repair, Fix
   CoopUpdateCheck, CoopBugReport, CoopGameProcess, CoopLogTail, CoopPublicAddress, CoopPasswords,
   CoopSeeds, CoopTheme, CoopIcons, CoopAtomicFiles, CoopLauncherProbe, CoopLauncherLogging

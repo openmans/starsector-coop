@@ -36,7 +36,9 @@ import org.lwjgl.util.vector.Vector2f;
 
 import java.awt.Color;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
@@ -59,6 +61,8 @@ public final class CoopLiveCombatAuthority {
     private static final long ARMOR_INTERVAL_MILLIS = 110L;    // ~9 Hz sparse armor deltas TCP
     private static final long MISSILE_INTERVAL_MILLIS = 55L;   // ~18 Hz guided missile UDP
     private static final long BEAM_INTERVAL_MILLIS = 50L;      // ~20 Hz beam rays UDP
+    /** ~1.3 Hz set-difference of tracked netIds against {@code engine.getShips()}. */
+    private static final long REMOVAL_SWEEP_INTERVAL_MILLIS = 750L;
 
     /** Transport seam decoupled from {@code CoopNetPump} for clean unit testing. */
     public interface Transport {
@@ -104,6 +108,7 @@ public final class CoopLiveCombatAuthority {
     private long nextArmorAtMillis;
     private long nextMissileAtMillis;
     private long nextBeamAtMillis;
+    private long nextRemovalSweepAtMillis;
     private boolean lastSentBeamsNonEmpty;
     private boolean lastPausedState;
     private boolean applyingRemotePause;
@@ -162,6 +167,10 @@ public final class CoopLiveCombatAuthority {
             for (ShipSpawn sp : newSpawns) {
                 transport.sendTcp(CoopMessages.Type.COMBAT_SPAWN, CoopCombatNetCodec.encodeSpawn(sp));
             }
+
+            // 3b. Drop ships that left the engine without an alive->dead transition (fighter docked,
+            // hulk pulled, station removed). Throttled: this is a map walk, not a per-frame job.
+            sweepVanishedShips(battleId, allShips, nowMillis);
 
             // 4. Handle inbound events from partner (pilot switch, pause)
             processInboundEvents(engine, battleId, nowMillis);
@@ -236,6 +245,7 @@ public final class CoopLiveCombatAuthority {
         nextArmorAtMillis = 0L;
         nextMissileAtMillis = 0L;
         nextBeamAtMillis = 0L;
+        nextRemovalSweepAtMillis = 0L;
         lastSentBeamsNonEmpty = false;
         shipToNetId.clear();
         netIdToShip.clear();
@@ -480,6 +490,103 @@ public final class CoopLiveCombatAuthority {
                                 ship.getCollisionRadius(), 0f, 0f, ship.getName())));
             }
         }
+    }
+
+    /**
+     * Set difference between the netIds we still stream and the netIds the engine reported this frame.
+     * Engine-free and package-private on purpose: this is the piece of the ghost-ship fix that can be
+     * pinned by a unit test.
+     *
+     * <p>{@code detectShipLifecycleEvents} only walks {@code engine.getShips()}, so a ship that leaves
+     * the engine without an alive-to-dead transition (fighter docked into its carrier, wreck pulled,
+     * station/structure removed) never produces an event and its netId used to stay in every map for
+     * the rest of the battle - a puppet that never goes away. Present hulks are still listed by
+     * {@code getShips()}, so a wreck is only reported as vanished once the engine really took it away.
+     */
+    static List<Integer> netIdsMissingFrom(Set<Integer> trackedNetIds, Collection<Integer> presentNetIds) {
+        if (trackedNetIds == null || trackedNetIds.isEmpty() || presentNetIds == null) {
+            return List.of();
+        }
+        Collection<Integer> present = presentNetIds instanceof Set<?>
+                ? presentNetIds : new HashSet<>(presentNetIds);
+        List<Integer> missing = new ArrayList<>();
+        for (Integer netId : trackedNetIds) {
+            if (netId != null && !present.contains(netId)) {
+                missing.add(netId);
+            }
+        }
+        return missing;
+    }
+
+    /**
+     * Reports and forgets every tracked ship the engine no longer lists. Runs at
+     * {@link #REMOVAL_SWEEP_INTERVAL_MILLIS}, after new spawns were assigned netIds and before
+     * {@link #maintainRemotePilotShip}, so a vanished partner hull is re-seated in the same frame.
+     */
+    private void sweepVanishedShips(String battleId, List<ShipAPI> presentShips, long nowMillis) {
+        if (!initialized || netIdToShip.isEmpty() || nowMillis < nextRemovalSweepAtMillis) {
+            return;
+        }
+        nextRemovalSweepAtMillis = nowMillis + REMOVAL_SWEEP_INTERVAL_MILLIS;
+        // An engine that reports no ships at all is a battle teardown, not a simultaneous death of
+        // every ship: sweeping there would wipe the puppet arena and re-spawn it under fresh netIds
+        // on the next frame that has ships again.
+        if (presentShips == null || presentShips.isEmpty()) {
+            return;
+        }
+
+        Set<Integer> presentNetIds = new HashSet<>(presentShips.size());
+        for (ShipAPI ship : presentShips) {
+            Integer netId = ship == null ? null : shipToNetId.get(ship);
+            if (netId != null) {
+                presentNetIds.add(netId);
+            }
+        }
+
+        List<Integer> vanished = netIdsMissingFrom(netIdToShip.keySet(), presentNetIds);
+        if (vanished.isEmpty()) {
+            return;
+        }
+        for (int netId : vanished) {
+            ShipAPI gone = netIdToShip.get(netId);
+            try {
+                Vector2f loc = gone == null ? null : gone.getLocation();
+                transport.sendTcp(CoopMessages.Type.COMBAT_EVENT,
+                        CoopCombatNetCodec.encodeEvent(new CombatEvent(
+                                battleId, CoopCombatNetCodec.EVT_SHIP_REMOVED,
+                                netId, gone != null && gone.isFighter() ? 1 : 0,
+                                loc != null ? loc.x : 0f, loc != null ? loc.y : 0f,
+                                gone == null ? 0f : gone.getCollisionRadius(), 0f, 0f,
+                                gone == null || gone.getName() == null ? "" : gone.getName())));
+            } catch (RuntimeException | LinkageError ex) {
+                // A disposed hull that will not even be read must not block the rest of the sweep
+                // from being forgotten - one stuck puppet is a bug, forty are a broken arena.
+                CoopLog.warn(CoopLiveCombatAuthority.class,
+                        "Coop live combat: could not report removal of netId=" + netId, ex);
+            }
+            forgetShip(netId);
+            if (netId == currentPilotedNetId) {
+                // The partner's seat vanished: forget it and let maintainRemotePilotShip (this same
+                // frame) hand out the next live partner ship, the way a death already does.
+                currentPilotedShip = null;
+                currentPilotedNetId = 0;
+                activeRemoteAI = null;
+                session.setPilotedShipNetId(0);
+            }
+        }
+        CoopLog.info(CoopLiveCombatAuthority.class, "Coop live combat: dropped " + vanished.size()
+                + " vanished ship(s) from the stream (still tracked=" + netIdToShip.size() + ")");
+    }
+
+    /** Drops every authority-side map entry for a netId whose ship is gone from the engine. */
+    private void forgetShip(int netId) {
+        ShipAPI gone = netIdToShip.remove(netId);
+        if (gone != null) {
+            shipToNetId.remove(gone);
+        }
+        shipAliveLatch.remove(netId);
+        armorCache.remove(netId);
+        partnerOwnedShipNetIds.remove(netId);
     }
 
     private void detectObjectiveFlips(CombatEngineAPI engine, String battleId) {

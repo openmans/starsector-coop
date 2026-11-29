@@ -8,10 +8,10 @@ solo play and the preview features that still need in-game checking.
 
 - **Battles are shared natively.** Since 0.2.6 both players fly the same real-time battle on their
   own PCs — no extra mod needed. Whoever is engaged keeps piloting; the partner gets a live join
-  prompt within `coop.allyJoinRange` (default `3000 su`) and can command their ships on the
-  **Tactical Map**, send their fleet as **AI officers**, or fly manually. Losses are real. The old
-  Wingman path still exists behind `coop.wingmanBattles` (off by default) — see README
-  "Battles together".
+  prompt within `coop.allyJoinRange` (default `3000 su`) and can fly their own ship, command their
+  ships on the **Tactical Map**, or send their fleet as **AI officers**. Losses are real, and the
+  owner can recover destroyed allied hulls afterwards. The Wingman Project is not used, not
+  required, and not supported.
 - **Ambient world synchronization is a preview.** Host slipstreams, floating hyperspace wrecks,
   supported abyssal encounters, lights and storm phases now reach the guest. Matching visuals and
   the full range of native storm effects still need in-game checking.
@@ -27,6 +27,11 @@ solo play and the preview features that still need in-game checking.
 - **The host's save is the campaign** (and embeds per-guest `coop.guestFleetSnapshots` for
   host-driven guest restoration via `GUEST_SNAPSHOT_RESTORE`). The guest's save still needs the mod
   and a host to be worth loading.
+- **The title-screen lobby and the per-player save vault are part of the flow.** The green **CO-OP**
+  button on Starsector's title screen opens the Host/Join lobby before a campaign, with UPnP/NAT-PMP
+  port mapping; **F7** opens the same native dialog in a running campaign. The host keeps each
+  guest's personal save in `saves\coop_vault` by lobby player name, and the lobby roster shows
+  `[Save ✓]` when a player's save is present.
 - **Rejoin by loading the co-op save,** never by starting a New Game on the same seed.
 - **Turn the mod off for solo campaigns.** With it enabled the game is under co-op rules whether or
   not a session exists.
@@ -41,17 +46,17 @@ solo play and the preview features that still need in-game checking.
 
 ## Battles
 
-**Both players fly the same battle.** Whoever gets engaged starts it; the partner's campaign pauses
-for the duration and, if their fleet is within `coop.allyJoinRange` (default `3000 su`), they get a
-live join prompt. Joined partners command their own ships on the **Tactical Map**
-(`ENGAGE / ESCORT / DEFEND / CAPTURE / WAYPOINT / RETREAT / CANCEL`) and can fly manually, or hand
-the fleet to **AI officers**. The coop layer keeps shared pause, `BATTLE_BEGIN/END` and the result
-reconciliation that writes real damage and losses back to the owner's fleet. Guest-initiated battles
-run on the guest's PC with the host waiting paused.
-
-**Legacy: Wingman battles** (`coop.wingmanBattles=true`, Wingman Project installed on both PCs)
-hand the host's battle to Wingman instead of the native path; it needs port `24816` (TCP+UDP) and
-is off by default since 0.2.6.
+**Both players fly the same battle.** Whoever gets engaged starts it on their own PC. The other
+games keep running: `coop.liveWorldInCombat=true` (the default) holds the shared world at 1x during a
+battle instead of pausing it, so a partner can trade, travel, or join the fight; set it to `false` to
+pause the campaign during battles. Interaction dialogs still pause both sides. The campaign map, the
+Tactical Map and chat never pause, and `coop.pauseOnGuestScreens` (default `true`) controls the
+vanilla guest screens. A partner within `coop.allyJoinRange` (default `3000 su`) gets a live join
+prompt and can fly their own ship in the battle, command their ships on the **Tactical Map**
+(`ENGAGE / ESCORT / DEFEND / CAPTURE / WAYPOINT / RETREAT / CANCEL`), or hand the fleet to **AI
+officers**. The coop layer keeps shared pause, `BATTLE_BEGIN/END` and the result reconciliation that
+writes real damage and losses back to the owner's fleet. Guest-initiated battles run on the guest's
+PC, and the host gets the same join prompt rather than a pause.
 
 **Your fleet can join as an AI ally.** The toggle ability on your ability bar decides it: off, your
 fleet is a mirror on your partner's screen and nothing pulls it in; on, your partner's encounters
@@ -66,8 +71,11 @@ fight is solo even with your fleet next to it and the toggle on.
 
 **Losses are real and one-way.** Ships destroyed in your partner's battle are removed from your
 fleet, and the hull and CR the fight left your survivors at are written onto your real ships. You
-get a line naming what you lost. Nobody can recover an allied wreck; vanilla offers no recovery
-dialog for one.
+get a line naming what you lost. The owner can then recover destroyed allied hulls through the
+**Allied Wrecks** dialog after the battle: each recovery costs supplies and returns the ship at 25%
+hull, 15% CR and two fresh D-mods, the same shape as vanilla recovery. With
+`coop.lootSplit=equal` (the default) the recovering owner pays the partner half of the hull's base
+value through the ordinary `CREDITS_GRANT` ledger; `pilot-keeps` pays nothing.
 
 **The pilot keeps the spoils.** XP, salvage, credits and ship recoveries all go to the player who
 fought, as vanilla does for a battle with allies. Kills your ships make count for your partner's
@@ -112,6 +120,12 @@ The launcher names the save to load, down to the character, the level, the save 
 so two campaigns' autosaves cannot be confused. Load a save from a different campaign, or one that
 has never been in a co-op session, and the mod says so in game and names the right one; it is a
 warning you close, not a refusal.
+
+**The host keeps a per-player save vault.** Every time a guest saves, the guest packages that save
+and streams it to the host, which stores it under the player's lobby name in
+`<install>\saves\coop_vault\<name>.zip`; the host's lobby roster marks that player with `[Save ✓]`,
+and starting the lobby sends that save back to a guest who needs it. The vault is a backup channel,
+not a replacement for the coordinated save each player loads.
 
 **A mod update can end a campaign in progress.** Save compatibility across releases is not promised,
 because the co-op state written into a save is versioned with the code that wrote it. Unless a
@@ -327,12 +341,17 @@ stalls the host's. Fullscreen is where it was observed; whether windowed mode av
 
 ## Networking
 
-Traffic is plaintext. Message payloads are readable by anyone on the path between you. The lobby
-password stops strangers from joining an open port; it is a gate, not encryption. A VPN (see
-`CONNECT.md`, tier 0) is the only thing that encrypts the session.
+Traffic is plaintext by default. Message payloads are readable by anyone on the path between you.
+The lobby password stops strangers from joining an open port; it is a gate, not encryption. Set
+`coop.encryption=aes-gcm` with the same `coop.password` on every PC to seal every TCP frame and UDP
+datagram with AES-256-GCM (`CoopTransportCodec`); a plaintext frame on an encrypted transport, or
+the reverse, is refused. A VPN (see `CONNECT.md`, tier 0) remains the simplest way to encrypt the
+whole path.
 
-One guest. The wire format can carry more and the setting exists, but any value other than 1 is
-clamped back to 1 with a warning, because the gameplay side of a third player is not built.
+Up to 3 guests (`coop.maxGuests=1..3`, default `1`). The wire format and the gameplay side support
+all three; `coop.maxGuests=2..3` enables three- and four-player sessions, and live 3–4 player smoke
+testing is the least-exercised configuration. Relayed sessions are host + one guest regardless of
+the setting, because the relay bridges one socket pair.
 
 A minimised window looks like the link going dead, not the clock running slow. See Clocks, above.
 
@@ -345,10 +364,9 @@ If the host's game crashes rather than exits, the port mapping it asked the rout
 Most routers expire it within the hour. At the next launch the mod hits the conflict, asks the router
 who owns that external port, and deletes the entry only when the router names this machine; a port
 held by another device is reported and left alone, and you pick a different `coop.hostPort`. A router
-that refuses timed leases keeps the port open until you next start the game. When Wingman battles
-are enabled on the host and `coop.portMapping` is `auto`, the host also requests a UPnP/NAT-PMP
-mapping for Wingman port `24816` (TCP+UDP); on a manual port-forward setup, forward `24816` TCP+UDP
-alongside `coop.hostPort`.
+that refuses timed leases keeps the port open until you next start the game. The mod never maps any
+port for the Wingman Project: that integration is retired, `tickWingmanPortMapper` is a no-op, and
+only `coop.hostPort` (TCP+UDP) is forwarded.
 
 ## The launcher
 

@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.2.32 (roadmap V2: R0 documentation truth, R1 live-battle reliability)
+
+First release built against `docs/ROADMAP_V2.md`, which audited every feature end to end
+(sender -> transport -> handler -> engine) instead of trusting this file. R0 and the live-battle part
+of R1 are in; R2/R3 follow.
+
+### Documentation (R0)
+
+- `docs/player/LISTING.md` rewritten: it still described the pre-0.2.6 mod and denied native joint
+  combat, player trade, chat, AES-GCM, 3-4 players and shared bounties.
+- Wingman removed from the player docs as a capability (the code path is a no-op, `WINGMAN_HELLO` is
+  ignored and the option is hidden); the launcher still mentions it, which is tracked for the next cut.
+- Combat pause described truthfully (`coop.liveWorldInCombat=true` by default; the map, tactical map
+  and chat never pause), allied wreck recovery documented, inert-option rows and
+  `guestColonizationConsent` removed, `maxGuests 1..3` stated, headless/Nexerelin claims dropped from
+  the roadmap page, versions and `CODEBASE_MAP` refreshed, missing CHANGELOG entries 0.2.22-0.2.24
+  restored.
+
+### Live combat (R1)
+
+- **Ghost ships fixed.** The authority sweeps `shipToNetId` against `engine.getShips()` every 750 ms and
+  sends `EVT_SHIP_REMOVED` for anything that vanished without dying (fighters back in the hangar,
+  cleared hulks, removed stations), then forgets it. `FLAG_DEAD/FLAG_HULK/FLAG_RETREATED` in the state
+  stream are applied as a backstop. `removed=N` in the arena's 10 s diagnostic.
+- **A dead link no longer freezes the arena.** The client keeps ticking with the socket down, and after
+  8 s without states leaves the battle with a banner instead of a frozen screen.
+- **Mid-battle join marks the mirror fleet.** `handleMidBattleAllyJoinReply` now calls
+  `notePartnerMirrorFleet`; without it no ship counted as the partner's, `initialPilotNetId` stayed 0
+  and the joiner could not fly ("connected but nothing happens").
+- **Duplicate `COMBAT_INIT` is ignored** while our arena runs, and an authority ignores any `COMBAT_INIT`
+  at all; previously it reset the client and re-armed a launch that deleted every streamed ship.
+- **Arena launch deadline (20 s).** A launch that never reached a combat frame used to leave
+  `clientArenaActive=true` forever, which made the next real battle look like a puppet arena (no
+  `BATTLE_BEGIN`, deployment screen suppressed). The session is released with a notice instead.
+- **`BATTLE_ORDER` outside a battle gets an ACK** ("the battle is not running on this side") instead of
+  silence, and the tactical panel times a missing ACK out after 5 s.
+- **A pause no longer drops the partner to the vanilla AI.** A long gap between combat frames is
+  recognised as a pause and re-anchors the input timeout instead of firing it.
+- `partnerMirrorMemberIds` is cleared when the battle ends.
+
 ## 0.2.31 (live battle: stop hijacking the fight owner's ship)
 
 The 28.11 live test (host joined the guest's battle, 92 s, arena ran, spawns arrived) exposed a
@@ -137,6 +177,51 @@ was told 7777.
   amount vanilla never exposes - four classes, their message types and the
   `coop.guestColonizationConsent` option are gone, and the docs now say contacts, Nexerelin and
   commission payouts are not synchronized.
+
+## 0.2.24 (remove the dedicated/headless server; built-in client-server only)
+
+The headless dedicated server was a laggy WIP and is gone; co-op is the built-in host/guest model
+again, with the ordinary in-game host or the Title Screen lobby.
+
+- **Removed `coop.headless.CoopHeadlessConsole` and the `-Dcoop.headless` path**, together with
+  `Start Headless Dedicated Server.cmd`, `scripts/start-headless-dedicated.sh`,
+  `scripts/start-headless.ps1`, the Null-LWJGL shim sources and `jars/coop-headless-lwjgl.jar`.
+- **Dropped the dedicated-host branches** from `CoopNetStartupConfig`, `CoopSharedPauseCoordinator`,
+  `CoopTitleScreenOverlay`, `CoopInGameLauncherSession` and the option registry; `coop.jar` no longer
+  carries headless-only classes or settings.
+- **Packaging no longer builds or ships a headless jar**; `coop.jar`, `coop-forks.jar` and
+  `coop-launcher.jar` are the only artifacts.
+
+## 0.2.23 (multi-guest socket attach, relay clock/roster replay, storm warning spam)
+
+- **A second guest attaching no longer drops the first.** Multi-guest hosts share one
+  `connectionGeneration` counter across peer slots; accepting guest 2 bumps it while guest 1 is still
+  connected, and that bump is now ignored while other guests remain (`multiGuestHost`), instead of
+  running the single-peer disconnect teardown.
+- **New guests receive the other guests' rosters.** The host caches each guest's raw `FLEET_ROSTER`
+  and replays the others to a newly joined guest, so every guest renders every other guest's fleet.
+- **One motion clock for relayed snapshots.** Relayed `FLEET_SNAPSHOT` datagrams are re-stamped with
+  the host's stream clock, and relayed rosters get a fresh sequence, so each client's shared
+  `motionTimeline` follows one axis.
+- **Reconnect no longer wipes a co-guest's roster cache.** The roster reset on resume runs only when
+  the session has one guest or fewer.
+- **Storm sync failures log once per interval.** A failing `syncStormReplication` resets the host
+  authority and warns at most once per `FAILURE_LOG_INTERVAL_MILLIS`, instead of one warning per
+  frame.
+
+## 0.2.22 (COOP-SEED guest drop-in adoption, isolate guest seed-lock rejects)
+
+- **Drop-in saves downloaded from the host's live lobby now adopt the host's campaign.** Such a save
+  can lack the host's in-memory campaign id if the host has not saved to disk since the first player
+  joined; the in-game lobby arms the one-shot `coop.adoptCampaignId` consent when it extracts the
+  downloaded save, so seed lock adopts the campaign instead of refusing with `COOP-SEED`.
+  `coop.adoptCampaignId` joins the one-shot keys that are struck from the settings file after
+  publication.
+- **One bad guest no longer ends a multi-guest lobby.** When a guest fails the seed-lock ACK
+  fingerprint check or is rejected while other guests remain active, the host drops only that guest
+  (`hostRemoveGuest` + `dropGuest`) and keeps its lobby and the other sessions running.
+- **Single-guest sessions keep the old terminal behaviour**, so a two-player refusal still rewinds
+  the host to `HOST_WAITING` and shows the desync dialog.
 
 ## 0.2.21 (Allow Title Screen Drop-In & Vault Save Download Directly from a Live Dedicated Server / Host)
 

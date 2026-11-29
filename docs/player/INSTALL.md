@@ -18,8 +18,9 @@ connect time.
 ### Manual quick start
 
 1. Unzip so `mod_info.json` sits in `<Starsector>\mods\coop`.
-2. Launch the co-op launcher: double-click `<Starsector>\mods\coop\Coop Launcher.cmd` on Windows,
-   or run `./Coop\ Launcher.sh` from `<Starsector>/mods/coop` on Linux/macOS.
+2. Launch the co-op launcher: double-click `<Starsector>\mods\coop\Coop Launcher.cmd` on Windows.
+   The desktop launcher is Windows-only in this release; on Linux/macOS, set the connection values
+   in the settings file or with `-D` properties by hand (section 9).
 3. Open **Details** beside the installation status and press **Fix** on each repairable problem.
    That is the classpath entry in `vmparams` and
    the mod tick in `enabled_mods.json`, the two things the mod cannot do for itself once the game is
@@ -55,7 +56,7 @@ For one-click setup on Windows, run **`Starsector Coop Launcher.exe`** from the
 [latest release](https://github.com/openmans/starsector-coop/releases/latest) — it downloads and
 unpacks the archive automatically.
 
-To install manually, download `coop-0.2.30.zip` from the
+To install manually, download `coop-0.2.31.zip` from the
 [latest release](https://github.com/openmans/starsector-coop/releases/latest).
 Both players need this packaged ZIP, which contains the launcher, game jars and data.
 
@@ -189,8 +190,9 @@ that names one of them. Every other red row is reported with the fix and left to
 3. The **Edit connection** pencil beside **Copy invite** opens your address, port, password and full invite. Leave the port at 7777
    unless another program uses it. The address is looked up automatically; use **Look up** to retry,
    or enter the address you use over a LAN or VPN.
-4. The password is generated and included in the invite. The reveal button shows it; deliberately
-   clearing it creates an open session and stops the launcher generating another one.
+4. The password field is empty on a fresh install and otherwise shows the password you saved last
+   time; the launcher never generates one. Type a password to gate the session, or clear it for an
+   open session. The reveal button shows what is stored.
 5. Press **Copy invite** and send the line to your partner. **Copied** confirms the clipboard write.
    Changing the campaign or connection reminds you to copy a fresh invite.
 
@@ -250,6 +252,21 @@ An invalid invite shows an explanation beside the field and blocks launching wit
 Clear the invite to use a manual connection instead. The **Edit connection** pencil on the session card exposes the host address,
 port, password and seed. Sector size and star age come from the invite and remain read-only;
 invitations without those values use `normal` and `mixed`.
+
+### The title-screen lobby
+
+Starsector's title screen carries a green **CO-OP** button. It opens the same Host / Join lobby
+before a campaign, with automatic UPnP/NAT-PMP port mapping when hosting; **F7** opens the same
+native dialog during a running campaign. The host's roster shows each player, readiness and a
+`[Save ✓]` tag when the host's per-player vault already holds that player's save.
+
+### The per-player save vault
+
+Whenever a guest saves, the mod packages that save and streams it to the host, which stores it under
+the player's lobby name in `<install>\saves\coop_vault\<name>.zip`. When the host starts the lobby,
+a guest whose save is in the vault receives it back; if the guest has no personal save, the host's
+latest save is sent as a fallback. The vault is a backup and transfer channel on top of the normal
+coordinated saves.
 
 ### Check connection
 
@@ -351,9 +368,8 @@ API rate limits (common behind CGNAT). It never blocks the **Launch** button. If
 LazyWizard's Version Checker, the mod also ships a `coop.version` file.
 
 Clicking **Install / Update** (on the **Install / Update** tab or from the update prompt) downloads
-and unpacks the latest release automatically, stages any in-use jars as `*.jar.pending` for clean
-swap on restart, and can optionally also install/update **The Wingman Project**
-(`NEOysod/TheWingmanProject` -> `mods\Wingman`, enabled as `wingman_project`).
+and unpacks the latest release automatically and stages any in-use jars as `*.jar.pending` for a
+clean swap on restart.
 
 **A mod update can invalidate a co-op campaign in progress.** Save compatibility across releases is
 not promised. Unless a release note says a save carries over, finish a campaign on the build you
@@ -424,8 +440,9 @@ instead, and your partner is told in their event feed: `Co-op: the host set <nam
 
 Every setting row is a button rather than a text field, so the vocabulary is short: `Turn on` /
 `Turn off` for a yes-or-no setting, `Change to <value>` to walk an enum, `Less` / `More` in 15 second
-steps for the reconnect window, and `Clear` for the password. An address, a name, a marker key or a
-new password still has to be typed into the settings file, and those rows print
+steps for reconnect grace, a numeric stepper for Maximum guests (`1..3`) and Ally join range
+(`250 su` steps), and `Clear` for the password. An address, a name, a marker key or a new password
+still has to be typed into the settings file, and those rows print
 `text setting - edit saves/common/coop_options.json.data` with no button. `Reset to defaults` at the
 bottom puts everything back to the shipped values; pressed by a guest it resets only that guest's own
 preferences.
@@ -452,29 +469,17 @@ battle result`, `next month tick`, `next colonization`. Nothing here applies bac
 comes up in play is the guest-screen pause: flip it while your partner has the map open and it waits
 for them to close it, rather than pulling the pause out from under them.
 
-### Rows that do nothing yet
+### Wired options
 
-Seven rows are on the page with the setting stored and the behaviour not built. They carry the note
-`no effect in this build (key not wired; owner <phase>)`, and pressing the button changes the stored
-value and nothing else. The phase in brackets is the part of the mod the key belongs to, not a
-promise that it will start reading it. Five of them are session rules:
+Every row shipped on the page is wired; `INERT_KEYS` is empty, so the old not-wired note no longer
+appears anywhere.
+`coop.guestColonizationConsent` was removed in 0.2.25 along with the rest of the unwired keys.
 
-| Row | Owner in the note |
-|---|---|
-| Guest may pause the world | `Phase 25` |
-| Allow joining a session in progress | `Phase 27` |
-| Battle loot split | `Phase 22` |
-| Colony income split | `Phase 24` |
-| Guest asks before colonizing | `Phase 24` |
-
-The other two are preferences: **Event feed detail** (`Phase 20.6`) and **Partner marker colour**
-(`Phase 8`).
-
-Two further session rules work, but not the way the rest of the group does. **Maximum guests** and
+Two session rules still work differently from the rest of the group. **Maximum guests** and
 **Reconnect grace** both print
 `each install reads its own value at launch; shown here so both players can see it`, because both are
-read before any campaign exists. They are on the page so the two of you can compare them. Maximum
-guests has no buttons at all: 1 is both its bounds in this build.
+read before any campaign exists. They are on the page so the players can compare them. Maximum
+guests has a stepper (`1..3`, default `1`); reconnect grace steps in 15 seconds.
 
 ### The settings file
 
@@ -565,9 +570,11 @@ campaign already in progress; use the options page for that.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `coop.maxGuests` | `1` | Peer capacity, `1`..`3` (host + up to 3 guests). Values outside the range are clamped with a warning in the log. |
+| `coop.maxGuests` | `1` | Peer capacity, `1`..`3` (host + up to 3 guests). Values outside the range are clamped with a warning in the log. The options page shows a stepper. |
 | `coop.reconnectGraceSeconds` | `60` | How long a dropped link is held open before the session ends, 0 to 3600. `0` ends it on the first drop. Each side sets its own. |
-| `coop.pauseOnGuestScreens` | `true` | Whether the world stops while a guest browses the vanilla auto-pause screens (fleet, character, refit, cargo, intel, outposts). The campaign map, the coop Tactical Map and chat never pause. `false` lets the world keep running. Interaction dialogs and combat pause either way. |
+| `coop.liveWorldInCombat` | `true` | `true` keeps the shared campaign world running at 1x (fast-forward disabled) while a player is in combat, so partners can trade, travel, or join; `false` pauses the campaign during battles. |
+| `coop.allyJoinRange` | `3000` | Distance in space units (`700`..`10000`) within which a partner in the same star system is offered the live battle join prompt. Does not enlarge the NPC enemy join range. |
+| `coop.pauseOnGuestScreens` | `true` | Whether the world stops while a guest browses the vanilla auto-pause screens (fleet, character, refit, cargo, intel, outposts). The campaign map, the coop Tactical Map and chat never pause. `false` lets the world keep running. Interaction dialogs always pause; combat pauses only when `coop.liveWorldInCombat=false`. |
 | `coop.allowGuestPause` | `true` | Whether the guest may pause and unpause the shared world. Never gates the pause an open screen forces. |
 | `coop.allowMidSessionJoin` | `true` | Whether an additional guest may join a multi-guest campaign after the lobby has released. |
 | `coop.lootSplit` | `equal` | `equal` pays the partner half the base value of every allied wreck you recover after a joint battle (through the ordinary credit ledger); `pilot-keeps` pays nothing. |
@@ -631,6 +638,6 @@ it discards the guest's co-op progress. That is the same escape the dev scripts 
 The rejoin path it exists for is the ordinary one: load the co-op autosave the mod wrote, not New
 Game, because a fresh campaign on the same seed is refused while the host's campaign is in flight.
 
-Cadences, gate semantics, the seed and campaign checks, combat auto-pause, host authority itself: not
-options, and not going to become options. The shipped file names that list too, so you can tell a
-missing setting from a deliberate one.
+Cadences, gate semantics, the seed and campaign checks, host authority itself: not options, and not
+going to become options. The shipped file names that list too, so you can tell a missing setting
+from a deliberate one.
