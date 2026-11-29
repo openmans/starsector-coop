@@ -302,6 +302,109 @@ class CoopCampaignReplicatorMarketTxnTest {
         assertEquals(1, trades.get(), "the storage skip must not swallow real trades");
     }
 
+    // ---- Host -> guest live transactions (task R3b) ----------------------------------------------
+
+    /**
+     * Task R3b: the host's own purchase is canonical on its engine, but the guest's mirrored copy of
+     * that shop only moves when told. The same MARKET_TXN the guest sends is produced here, so the
+     * guest updates live instead of waiting for its next dock.
+     */
+    @Test
+    void hostOpenMarketTransactionIsSentToTheGuest() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopCampaignReplicator replicator = new CoopCampaignReplicator(
+                service, activeHostSession(), () -> 5678L);
+
+        replicator.onPlayerMarketTransaction(
+                transaction("sindria", Submarkets.SUBMARKET_OPEN, commodityStack("fuel", 50)));
+
+        List<CoopMessages.Message> txns = marketTxns(service);
+        assertEquals(1, txns.size(), "the host's own trade must reach the guest: " + service.sent);
+        assertEquals("sindria", CoopMessages.requiredPayloadString(txns.get(0), "marketId"));
+        assertEquals(Submarkets.SUBMARKET_OPEN,
+                CoopMessages.requiredPayloadString(txns.get(0), "submarketId"));
+        assertEquals(CoopMarketSync.ItemKind.COMMODITY.name(),
+                CoopMessages.requiredPayloadString(txns.get(0), "kind"));
+        assertEquals("fuel", CoopMessages.requiredPayloadString(txns.get(0), "itemId"));
+        assertEquals(50L, CoopMessages.requiredPayloadLong(txns.get(0), "qty"),
+                "bought leaves the market, so the guest removes 50 too");
+        assertEquals(activeHostSession().localPlayerId(),
+                CoopMessages.requiredPayloadString(txns.get(0), "actingPlayerId"));
+    }
+
+    @Test
+    void hostStorageMoveIsNotSentToTheGuest() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopCampaignReplicator replicator = new CoopCampaignReplicator(
+                service, activeHostSession(), () -> 5678L);
+
+        replicator.onPlayerMarketTransaction(
+                transaction("sindria", Submarkets.SUBMARKET_STORAGE, commodityStack("fuel", 50)));
+
+        assertTrue(marketTxns(service).isEmpty(),
+                "storage is not a trade on either side: " + service.sent);
+    }
+
+    @Test
+    void hostLocalResourcesTransactionIsNotSentToTheGuest() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopCampaignReplicator replicator = new CoopCampaignReplicator(
+                service, activeHostSession(), () -> 5678L);
+
+        replicator.onPlayerMarketTransaction(
+                transaction("sindria", Submarkets.LOCAL_RESOURCES, commodityStack("ore", 30)));
+
+        assertTrue(marketTxns(service).isEmpty(),
+                "local_resources is a derived view, not a mirrored inventory: " + service.sent);
+    }
+
+    /** The reverse direction: the guest applies the host's line to its own mirrored copy. */
+    @Test
+    void guestAppliesHostPurchaseToItsMirroredStock() {
+        List<String> ops = new ArrayList<>();
+        Global.setSector(sectorWithOpenMarketCargo(recordingCargo(ops)));
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
+        CoopCampaignReplicator replicator = new CoopCampaignReplicator(
+                service, activeGuestSession(), () -> 5678L);
+
+        replicator.handle(CoopMessages.marketTxn("session-a", 7L, 5000L, "sindria",
+                Submarkets.SUBMARKET_OPEN, "COMMODITY", "fuel", 50, 0f, "host-player"));
+
+        assertEquals(List.of("remove:fuel:50.0"), ops,
+                "the host bought 50 fuel, so the guest's shelf drops 50");
+    }
+
+    @Test
+    void guestAppliesHostSellBackToItsMirroredStock() {
+        List<String> ops = new ArrayList<>();
+        Global.setSector(sectorWithOpenMarketCargo(recordingCargo(ops)));
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
+        CoopCampaignReplicator replicator = new CoopCampaignReplicator(
+                service, activeGuestSession(), () -> 5678L);
+
+        replicator.handle(CoopMessages.marketTxn("session-a", 7L, 5000L, "sindria",
+                Submarkets.SUBMARKET_OPEN, "COMMODITY", "fuel", -5, 0f, "host-player"));
+
+        assertEquals(List.of("add:fuel:5.0"), ops, "a negative delta returns stock");
+    }
+
+    /** A re-delivered host line must not move the guest's mirrored stock twice. */
+    @Test
+    void guestIgnoresADuplicateHostTransaction() {
+        List<String> ops = new ArrayList<>();
+        Global.setSector(sectorWithOpenMarketCargo(recordingCargo(ops)));
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
+        CoopCampaignReplicator replicator = new CoopCampaignReplicator(
+                service, activeGuestSession(), () -> 5678L);
+        CoopMessages.Message line = CoopMessages.marketTxn("session-a", 7L, 5000L, "sindria",
+                Submarkets.SUBMARKET_OPEN, "COMMODITY", "fuel", 50, 0f, "host-player");
+
+        replicator.handle(line);
+        replicator.handle(line);
+
+        assertEquals(List.of("remove:fuel:50.0"), ops);
+    }
+
     // ---- Transaction harness ---------------------------------------------------------------------
 
     private static CoopCampaignReplicator guestReplicator(RecordingNetService service) {
@@ -312,6 +415,19 @@ class CoopCampaignReplicatorMarketTxnTest {
         return service.sent.stream()
                 .filter(m -> m.type() == CoopMessages.Type.MARKET_TXN)
                 .toList();
+    }
+
+    /** A CargoAPI that records the two stock mutations the engine delta applier performs. */
+    private static CargoAPI recordingCargo(List<String> ops) {
+        return fake(CargoAPI.class, Map.<String, Answer>of(
+                "removeCommodity", args -> {
+                    ops.add("remove:" + args[0] + ":" + args[1]);
+                    return null;
+                },
+                "addCommodity", args -> {
+                    ops.add("add:" + args[0] + ":" + args[1]);
+                    return null;
+                }));
     }
 
     /** A stats sink that counts nothing but {@code onTrade}; the other three hooks are inert here. */

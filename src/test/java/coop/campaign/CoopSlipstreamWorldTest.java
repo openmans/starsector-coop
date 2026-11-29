@@ -203,6 +203,45 @@ class CoopSlipstreamWorldTest {
         assertEquals(1, replica.scripts.size(), "an explicit unfinished checkpoint restores its native sweep cursor");
     }
 
+    /**
+     * Task R3b: the guest's own surge already exists as native terrain when the host's replica
+     * arrives. The replica must adopt that terrain rather than add a second one — two overlapping
+     * surges would push the same fleets twice, and the guest's SlipsurgeEffectScript references this
+     * exact plugin.
+     */
+    @Test
+    void hostSurgeReplicaAdoptsTheGuestsOwnNativeSurgeInsteadOfDuplicatingIt() {
+        Fixture f = new Fixture();
+        FakeTerrain local = f.nativeStream("local-guest-surge");
+        local.scripts.add(new GenerateSlipsurgeAbility.SlipsurgeFadeInScript(local.plugin));
+        CoopSlipstreamRecord source = record("host-surge", true, 0);
+
+        f.world.upsert(source);
+
+        assertEquals(List.of(local.terrain), f.terrains, "one surge, not two");
+        assertEquals(Set.of("host-surge"), f.world.taggedIds());
+        assertEquals("host-surge", local.saved.get(CoopSlipstreamWorld.STREAM_ID));
+        assertTrue(CoopSlipstreamFadeBridge.isControlled(local.plugin),
+                "the adopted terrain is now driven by the host's checkpoints");
+        assertEquals(source.segments(), f.world.captureTable().get(0).stream().segments());
+    }
+
+    /** A surge-shaped record must not adopt an unrelated local stream: seasonal has no surge script. */
+    @Test
+    void aSeasonalRecordNeverAdoptsAnUnrelatedLocalStream() {
+        Fixture f = new Fixture();
+        f.nativeStream("local-seasonal");
+        CoopSlipstreamRecord seasonal = new CoopSlipstreamRecord("host-seasonal",
+                CoopSlipstreamRecord.Kind.SEASONAL, record("t", false, 0).params(),
+                List.of("tag"), record("t", false, 0).segments(), fade(),
+                CoopSlipstreamRecord.Timeline.atOrigin(123L, false, true),
+                CoopSlipstreamRecord.SurgeWaveState.absent());
+
+        f.world.upsert(seasonal);
+
+        assertEquals(2, f.terrains.size(), "the native stream is left alone and a replica is added");
+    }
+
     @Test
     void unfinishedSurgeRestoresPartialFadersAndIntensityAfterNativeScriptConstruction() {
         Fixture f = new Fixture();

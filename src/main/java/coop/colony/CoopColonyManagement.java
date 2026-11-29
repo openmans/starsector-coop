@@ -11,6 +11,9 @@ import com.fs.starfarer.api.loading.IndustrySpecAPI;
 import coop.campaign.CoopDelimited;
 import coop.util.CoopLog;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
@@ -61,15 +64,19 @@ import static coop.util.CoopText.requireText;
  * ({@link Poll#markPendingApply}), which suppresses that market until the apply succeeds on a retry, a
  * later report for the market lands, or the engine reaches the reported content on its own.
  *
- * <p><b>Concurrency is not solved here, and it is not fully solved by the interaction gate either.</b>
- * The Phase 10 gate is a global first-come lockout on interaction <em>dialogs</em>, so it does keep the
- * two players out of the same <em>docked</em> colony screen. It does not cover the colony screen
- * reached from the command/intel UI, which docks nothing and claims no entity (see the paragraph
- * above on why the poll exists) — both players can be in that screen on the same colony at once.
- * There is still no merge, no conflict resolution and no locking here: two edits to one colony inside
- * one {@link Poll} interval resolve as last-writer-wins on each engine, and the losing edit is dropped
- * without a refund. Closing that hole needs either a gate on the OUTPOSTS core tab or a base-state
- * hash on the wire, neither of which lives in this class.
+ * <p><b>Concurrency: a base-state baseline, still no merge.</b> The Phase 10 gate is a global
+ * first-come lockout on interaction <em>dialogs</em>, so it does keep the two players out of the same
+ * <em>docked</em> colony screen. It does not cover the colony screen reached from the command/intel UI,
+ * which docks nothing and claims no entity (see the paragraph above on why the poll exists) — both
+ * players can be in that screen on the same colony at once. Every outbound report therefore carries
+ * {@code baseContentHash}: the {@link State#stableContentFingerprint()} of the state the edit started
+ * from ({@link Poll} remembers the last shared state, {@link Diff} the open-time snapshot). A receiver
+ * whose live stable fingerprint no longer matches refuses the report instead of applying it over a
+ * newer local edit, posts a conflict line, and answers with its own canonical state (the host does the
+ * refusing; a host report stays canonical on the guest, which still prints the line for the losing
+ * local edit). The build phase is excluded from that fingerprint because both engines advance the same
+ * build on their own tick. There is still no merge: the loser's edit is discarded, now loudly instead
+ * of silently.
  *
  * <p><b>Why the construction queue is the load-bearing field.</b> Vanilla's build button does not add
  * an industry — it appends to {@code market.getConstructionQueue()} and charges the player
@@ -238,6 +245,22 @@ public final class CoopColonyManagement {
                     + FIELD_SEPARATOR + CoopDelimited.field(specialItemData);
         }
 
+        /**
+         * {@link #encode()} without the build phase. Both engines advance the same build through
+         * their own vanilla tick, so a checkpoint that crosses a peer's frame carries a different
+         * {@link BuildState} for a state no player edited. Conflict baselines use this form so that
+         * ordinary build progress is not mistaken for a concurrent edit.
+         */
+        String encodeEditable() {
+            return CoopDelimited.field(INDUSTRY_TAG)
+                    + FIELD_SEPARATOR + CoopDelimited.field(industryId)
+                    + FIELD_SEPARATOR + CoopDelimited.field(aiCoreId)
+                    + FIELD_SEPARATOR + improved
+                    + FIELD_SEPARATOR + CoopDelimited.field(upgradeId)
+                    + FIELD_SEPARATOR + CoopDelimited.field(specialItemId)
+                    + FIELD_SEPARATOR + CoopDelimited.field(specialItemData);
+        }
+
         static IndustryState decode(List<String> fields) {
             if (fields.size() != INDUSTRY_FIELDS + 1) {
                 throw new IllegalArgumentException(
@@ -342,6 +365,54 @@ public final class CoopColonyManagement {
             return out.toString();
         }
 
+        /**
+         * The player-editable content: {@link #contentHash()} without the per-industry build phase.
+         * Conflict detection uses this form because build progress advances on both engines
+         * independently, and a checkpoint that crosses the peer's own build tick must not read as a
+         * concurrent edit. Everything a player can change — toggles, the industry set and its items,
+         * the queue, the admin — is still part of it.
+         */
+        public String stableContentHash() {
+            StringBuilder out = new StringBuilder(160);
+            out.append(CoopDelimited.field(marketId))
+                    .append(FIELD_SEPARATOR).append(freePort)
+                    .append(FIELD_SEPARATOR).append(immigrationClosed)
+                    .append(FIELD_SEPARATOR).append(immigrationIncentives)
+                    .append(FIELD_SEPARATOR).append(useStockpilesForShortages);
+            for (IndustryState industry : industries) {
+                out.append(RECORD_SEPARATOR).append(industry.encodeEditable());
+            }
+            for (QueueItem item : queue) {
+                out.append(RECORD_SEPARATOR).append(item.encode());
+            }
+            if (admin.isPresent()) {
+                out.append(RECORD_SEPARATOR).append(admin.encode());
+            }
+            return out.toString();
+        }
+
+        /**
+         * The compact conflict baseline carried in {@code B|...}: SHA-256 of
+         * {@link #stableContentHash()}. A digest rather than the content itself so the baseline adds
+         * a fixed 64 characters to every management report instead of doubling its size.
+         */
+        public String stableContentFingerprint() {
+            try {
+                MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                byte[] hashed = digest.digest(stableContentHash().getBytes(StandardCharsets.UTF_8));
+                StringBuilder hex = new StringBuilder(hashed.length * 2);
+                for (byte b : hashed) {
+                    hex.append(Character.forDigit((b >> 4) & 0xf, 16))
+                            .append(Character.forDigit(b & 0xf, 16));
+                }
+                return hex.toString();
+            } catch (NoSuchAlgorithmException ex) {
+                // Every JRE this mod runs on ships SHA-256; a missing provider is a broken engine,
+                // not something a colony reconcile can recover from.
+                throw new IllegalStateException("SHA-256 is unavailable", ex);
+            }
+        }
+
         /** The same state under a new report id; used to mint the outbound report from a snapshot. */
         public State withReportId(String newReportId) {
             return new State(newReportId, marketId, actingPlayerId, freePort, immigrationClosed,
@@ -356,13 +427,19 @@ public final class CoopColonyManagement {
                     admin, baseHash);
         }
 
-        /** Returns true when this report was edited against a stale canonical hash. */
+        /**
+         * Returns true when this report was edited against a stale canonical state.
+         *
+         * @param currentCanonicalHash the live local {@link #stableContentFingerprint()}; a report
+         *                             whose own content already equals it is not a conflict, it is
+         *                             the converged state arriving late
+         */
         public boolean conflictsWith(String currentCanonicalHash) {
             return !baseContentHash.isEmpty()
                     && currentCanonicalHash != null
                     && !currentCanonicalHash.isEmpty()
                     && !baseContentHash.equals(currentCanonicalHash)
-                    && !contentHash().equals(currentCanonicalHash);
+                    && !stableContentFingerprint().equals(currentCanonicalHash);
         }
 
         public String encode() {
@@ -495,6 +572,26 @@ public final class CoopColonyManagement {
                 market.isImmigrationClosed(), market.isImmigrationIncentivesOn(),
                 market.isUseStockpilesForShortages(), industries, captureQueue(market),
                 captureAdminWithoutMutating(market), "");
+    }
+
+    /**
+     * The live state of one market on this engine, or {@code null} when it is not a managed colony
+     * here. This is the receiver's side of the conflict check and of the canonical answer a rejected
+     * edit gets: it captures through the same path the poll uses, so a fingerprint taken here names
+     * exactly the state this engine would report.
+     */
+    public static State captureLocal(String reportId, String actingPlayerId, String marketId) {
+        MarketAPI market = resolveMarket(marketId);
+        if (market == null || !isManaged(market)) {
+            return null;
+        }
+        try {
+            return capture(reportId, actingPlayerId, market);
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopColonyManagement.class,
+                    "Could not capture the local state of colony " + marketId, ex);
+            return null;
+        }
     }
 
     /**
@@ -758,7 +855,10 @@ public final class CoopColonyManagement {
             if (current.sameStateAs(baseline)) {
                 return null;
             }
-            return current.withReportId(nextReportId(actingPlayerId));
+            // The open-time snapshot is the exact state the edit started from, so it is the base a
+            // concurrent-edit check on the receiver compares against.
+            return current.withReportId(nextReportId(actingPlayerId))
+                    .withBaseContentHash(baseline.stableContentFingerprint());
         }
 
         private String nextReportId(String actingPlayerId) {
@@ -801,6 +901,13 @@ public final class CoopColonyManagement {
      */
     public static final class Poll {
         private final Map<String, String> syncedContent = new LinkedHashMap<>();
+        /**
+         * The stable fingerprint of the last state known to be shared, per market. This is what an
+         * outbound report names as its base: conflict detection deliberately ignores the per-industry
+         * build phase (see {@link State#stableContentHash()}), because both engines advance the same
+         * build on their own tick.
+         */
+        private final Map<String, String> syncedStable = new LinkedHashMap<>();
         private final Map<String, PendingApply> pendingApplies = new LinkedHashMap<>();
         private long counter;
         private boolean baselineArmed = true;
@@ -808,6 +915,7 @@ public final class CoopColonyManagement {
         /** Session (re)start: nothing is known-synced any more, and the next tick is the baseline. */
         public void armBaseline() {
             syncedContent.clear();
+            syncedStable.clear();
             pendingApplies.clear();
             baselineArmed = true;
         }
@@ -833,6 +941,7 @@ public final class CoopColonyManagement {
                 }
                 State current = capture(BASELINE_REPORT_ID, actingPlayerId, market);
                 String content = current.contentHash();
+                String stable = current.stableContentFingerprint();
                 PendingApply pending = pendingApplies.get(market.getId());
                 if (pending != null) {
                     // This engine is behind on purpose: an inbound report for this market never made
@@ -845,13 +954,23 @@ public final class CoopColonyManagement {
                     if (content.equals(pending.contentHash())) {
                         pendingApplies.remove(market.getId());
                         syncedContent.put(market.getId(), content);
+                        syncedStable.put(market.getId(), stable);
                     }
                     continue;
                 }
+                String previousStable = syncedStable.get(market.getId());
                 boolean send = baseline ? baselineSend : !content.equals(syncedContent.get(market.getId()));
                 syncedContent.put(market.getId(), content);
+                syncedStable.put(market.getId(), stable);
                 if (send) {
-                    reports.add(current.withReportId(nextReportId(actingPlayerId)));
+                    State report = current.withReportId(nextReportId(actingPlayerId));
+                    // A baseline is the host's canonical state on a session edge, not an edit: an
+                    // empty base makes the receiver apply it unconditionally. Every later send is an
+                    // edit that started from the last state both engines were known to hold.
+                    if (!baseline && previousStable != null) {
+                        report = report.withBaseContentHash(previousStable);
+                    }
+                    reports.add(report);
                 }
             }
             return reports;
@@ -871,6 +990,7 @@ public final class CoopColonyManagement {
             }
             pendingApplies.remove(state.marketId());
             syncedContent.put(state.marketId(), state.contentHash());
+            syncedStable.put(state.marketId(), state.stableContentFingerprint());
         }
 
         /**
@@ -931,6 +1051,7 @@ public final class CoopColonyManagement {
         public void reset() {
             counter = 0;
             syncedContent.clear();
+            syncedStable.clear();
             pendingApplies.clear();
             baselineArmed = true;
         }

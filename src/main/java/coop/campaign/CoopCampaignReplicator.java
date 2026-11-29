@@ -340,8 +340,9 @@ public final class CoopCampaignReplicator
     // Phase 24 milestone 3: colony management. Bidirectional like the two channels above -- whoever
     // edited the colony ships the resulting absolute state, the host canonicalizes and rebroadcasts,
     // the ledger absorbs the echo. The Phase 10 interaction gate is a global first-come lockout on
-    // dialogs, so the two players are never in colony screens at once and there is no conflict to
-    // resolve.
+    // dialogs, so the two players are never in colony screens at once; the report still carries a
+    // base-state fingerprint, because the gate does not cover the command/intel colony screen and a
+    // stale edit must be refused rather than applied over a newer one (see handleColonyMgmt).
     //
     // Two capture routes into one send helper: the content poll is the primary one (it is the only
     // route that sees a colony managed remotely from the command UI, which docks nowhere and fires no
@@ -350,6 +351,8 @@ public final class CoopCampaignReplicator
     private final CoopColonyManagement.Ledger colonyMgmtLedger = new CoopColonyManagement.Ledger();
     private final CoopColonyManagement.Diff colonyMgmtDiff = new CoopColonyManagement.Diff();
     private final CoopColonyManagement.Poll colonyMgmtPoll = new CoopColonyManagement.Poll();
+    /** Report-id suffix for the canonical state a host sends back to a stale edit. */
+    private long colonyCanonicalReports;
     /**
      * The engine write for one inbound {@code COLONY_MGMT}, as a seam. Production is
      * {@code CoopColonyManagement::applyToEngine}; a test swaps in an apply that fails, because the
@@ -576,6 +579,7 @@ public final class CoopCampaignReplicator
         colonyMgmtPoll.reset();
         lastColonyMgmtPollMillis = 0L;
         colonyMgmtLedger.clear();
+        colonyCanonicalReports = 0L;
         pendingIncomeBanners.clear();
         pendingHostColonyNet = null;
         pendingHostColonyCount = 0L;
@@ -672,7 +676,7 @@ public final class CoopCampaignReplicator
             case MISSION_CLAIM_REJECT -> guestApplyMissionReject(message);
             case MARKET_OPEN -> handleMarketOpen(message);
             case MARKET_SNAPSHOT -> applyMarketSnapshot(message);
-            case MARKET_TXN -> hostApplyMarketTxn(message);
+            case MARKET_TXN -> handleMarketTxn(message);
             case WORLD_DELTA -> handleWorldDelta(message);
             case RAID_RESULT -> handleRaidResult(message);
             case COLONY_FOUNDED, COLONY_ABANDONED -> handleColonyLifecycle(message);
@@ -1953,6 +1957,34 @@ public final class CoopCampaignReplicator
             String hostMarketId = transaction.getMarket().getId();
             long credits = (long) transaction.getCreditValue();
             tally(sink -> sink.onTrade(session.localPlayerId(), hostMarketId, credits));
+            // Task R3b: the host's own transaction is canonical, but the guest's mirror of this
+            // shop is a copy that only moves when told. Ship the same per-item lines the guest->host
+            // direction uses (same type, same MARKET_TXN ledger, same ordered TCP stream), so a host
+            // line sent before its MARKET_SNAPSHOT is applied before that snapshot rather than being
+            // overwritten by it. A submarket outside the shared allowlist is dropped exactly as it is
+            // on the guest side: there is no mirrored inventory to move.
+            if (submarketId == null) {
+                CoopLog.warn(CoopCampaignReplicator.class, "Coop host market transaction at market="
+                        + hostMarketId + " has no submarket; not sent to the guest");
+                return;
+            }
+            if (!isSharedSubmarket(submarketId)) {
+                CoopLog.info(CoopCampaignReplicator.class, "Coop host market transaction at market="
+                        + hostMarketId + " submarket=" + submarketId
+                        + " not sent; only " + SHARED_SUBMARKETS + " are host-synced");
+                return;
+            }
+            try {
+                // Same signs as the guest direction: bought leaves the market (positive delta),
+                // sold returns to it (negative delta).
+                reportCargoDeltas(hostMarketId, submarketId, transaction.getBought(), +1);
+                reportCargoDeltas(hostMarketId, submarketId, transaction.getSold(), -1);
+                reportShipDeltas(hostMarketId, submarketId, transaction.getShipsBought(), +1);
+                reportShipDeltas(hostMarketId, submarketId, transaction.getShipsSold(), -1);
+            } catch (RuntimeException | LinkageError ex) {
+                CoopLog.warn(CoopCampaignReplicator.class,
+                        "Failed to report the host's own market transaction", ex);
+            }
             return;
         }
         String marketId = transaction.getMarket().getId();
@@ -2170,6 +2202,84 @@ public final class CoopCampaignReplicator
     /** The receive-side mirror of {@link #localSuffix}: names the host id behind a local one. */
     private static String hostSuffix(String localId, String wireId) {
         return wireId == null || wireId.equals(localId) ? "" : " (host=" + wireId + ")";
+    }
+
+    /** {@code MARKET_TXN} is bidirectional: the host executes guest lines, the guest mirrors host lines. */
+    private void handleMarketTxn(CoopMessages.Message message) {
+        if (isHost()) {
+            hostApplyMarketTxn(message);
+        } else {
+            guestApplyMarketTxn(message);
+        }
+    }
+
+    /**
+     * Guest: apply one of the host's own transaction lines to this engine's mirrored stock.
+     *
+     * <p>The reverse of {@link #hostApplyMarketTxn}, deliberately sharing its line shape, its
+     * {@code (senderId, seq)} dedup ledger and its shared-submarket allowlist. The guest's copy of a
+     * shop is the snapshot taken at its last dock, so without these lines a host purchase stays
+     * invisible here until the guest docks again. Applying a delta to a shop this engine has never
+     * materialized is refused by {@link #applyItemDeltaToEngine} (no stock is invented), and the next
+     * {@code MARKET_SNAPSHOT} is authoritative either way; a line that crosses an in-flight snapshot
+     * is safe because both ride the same ordered TCP stream. The host also owns the canonical officer
+     * pool, so a host hire removes the same person locally through the shared hire path.
+     */
+    private void guestApplyMarketTxn(CoopMessages.Message message) {
+        if (!isGuest() || !isActive()) {
+            return;
+        }
+        // Same reconnect-edge duplicate guard as the host side: a re-delivered additive line would
+        // otherwise move the guest's mirrored stock twice.
+        if (!recordMarketTxnApplied(message)) {
+            CoopLog.warn(CoopCampaignReplicator.class, "Coop MARKET_TXN (host) ignored as a duplicate"
+                    + " delivery sender=" + message.senderId() + " seq=" + message.seq());
+            return;
+        }
+        CoopMessages.Payload payload = CoopMessages.payload(message);
+        String marketId = marketIds.toLocal(payload.requiredString("marketId"));
+        String submarketId = payload.requiredString("submarketId");
+        if (!isSharedSubmarket(submarketId)) {
+            CoopLog.warn(CoopCampaignReplicator.class, "Coop MARKET_TXN (host) refused: submarket="
+                    + submarketId + " at market=" + marketId + " is not a shared inventory");
+            return;
+        }
+        CoopMarketSync.ItemKind kind = CoopMarketSync.ItemKind.valueOf(
+                payload.requiredString("kind"));
+        String itemId = payload.requiredString("itemId");
+        int qty = (int) payload.requiredLong("qty");
+        float unitPrice = payload.requiredFloat("unitPrice");
+        String detail = payload.requiredString("detail");
+        String actingPlayerId = payload.requiredString("actingPlayerId");
+        boolean isHire = CoopPersonDetail.roleOf(kind) != null;
+        if (isHire && !Submarkets.SUBMARKET_OPEN.equals(submarketId)) {
+            CoopLog.warn(CoopCampaignReplicator.class, "Coop MARKET_TXN (host) refused: a " + kind
+                    + " hire can only happen at " + Submarkets.SUBMARKET_OPEN + ", not submarket="
+                    + submarketId + " at market=" + marketId);
+            return;
+        }
+        // Stats are symmetric: the host tallies a guest trade on arrival, so the guest tallies the
+        // host's. Storage moves are not trades on either side.
+        if (!Submarkets.SUBMARKET_STORAGE.equals(submarketId)) {
+            tally(sink -> sink.onTrade(actingPlayerId, marketId, (long) (qty * unitPrice)));
+        }
+        marketSync.applyTransaction(new CoopMarketSync.Transaction(marketId, submarketId, kind,
+                itemId, qty, unitPrice, detail));
+        MarketAPI targetMarket = findMarket(marketId);
+        if (targetMarket == null) {
+            CoopLog.warn(CoopCampaignReplicator.class, "Coop MARKET_TXN (host) dropped: no local"
+                    + " market for id=" + marketId + " submarket=" + submarketId + " " + kind + ":"
+                    + itemId + " qty=" + qty + "; the line is lost");
+            return;
+        }
+        boolean applied = isHire
+                ? applyHireToEngine(marketId, itemId)
+                : applyItemDeltaToEngine(marketId, submarketId, kind, itemId, qty, detail);
+        if (applied) {
+            CoopLog.info(CoopCampaignReplicator.class, "Coop applied host MARKET_TXN market="
+                    + marketId + " submarket=" + submarketId + " " + kind + ":" + itemId
+                    + " qty=" + qty);
+        }
     }
 
     /**
@@ -3942,8 +4052,30 @@ public final class CoopCampaignReplicator
         CoopColonyManagement.State state = CoopColonyManagement.decode(
                 CoopMessages.requiredPayloadString(message, "mgmt"));
         boolean firstApply = colonyMgmtLedger.apply(state);
+        // The base-state check (task R3b): a report edited against a colony version this engine no
+        // longer holds must not be applied over the newer local state. The host refuses and answers
+        // with its canonical state; a host report is canonical on the guest, which still prints the
+        // line because the *local* edit is the one that loses.
+        //
+        // Re-checked on a duplicate delivery too: a report the host refused keeps its stale base, so
+        // its re-delivery must get the canonical answer again rather than be rebroadcast as if it had
+        // won. A duplicate of an applied report is content-equal to the local market, so it does not
+        // read as a conflict (see State#conflictsWith).
+        boolean conflict = colonyMgmtConflictsHere(state);
+        if (conflict && firstApply) {
+            CoopLog.warn(CoopCampaignReplicator.class, "Coop COLONY_MGMT conflict market="
+                    + state.marketId() + " id=" + state.reportId() + " base="
+                    + state.baseContentHash() + "; "
+                    + (isHost() ? "the guest's edit was edited against a stale colony and is refused"
+                    : "the host's canonical version supersedes this engine's local edit"));
+            CoopFeed.post("Правка колонии отклонена: локальная версия изменилась",
+                    coop.ui.CoopColors.negativeHighlight());
+        }
         if (firstApply) {
-            if (applyColonyMgmt(state)) {
+            if (conflict && isHost()) {
+                // Refused, not applied: applying would overwrite the edit that moved this engine off
+                // the report's base. The ledger entry above still dedupes any echo of this report.
+            } else if (applyColonyMgmt(state)) {
                 // Only now is this state what both engines hold. Marking it synced is what stops both
                 // polls re-reporting an engine-driven transition that fired on both engines at once,
                 // forever.
@@ -3961,12 +4093,49 @@ public final class CoopCampaignReplicator
         // A duplicate changes nothing: whatever the first delivery decided -- synced or suppressed --
         // is still the truth, and re-marking it synced here would quietly undo a suppression.
         // The host owns the canonical market: it integrates the guest's report and rebroadcasts so
-        // both clients converge. The originator's ledger entry kills the echo.
+        // both clients converge. The originator's ledger entry kills the echo. A refused report is
+        // never rebroadcast (that would make the sender believe its edit won); the canonical state is
+        // sent back instead so the sender's engine rolls the losing edit back.
         if (isHost() && isActive()) {
-            send(CoopMessages.colonyMgmt(session.sessionId(), service.nextSeq(), now(), state.encode()));
+            if (conflict) {
+                sendCanonicalColonyMgmt(state.marketId());
+            } else {
+                send(CoopMessages.colonyMgmt(session.sessionId(), service.nextSeq(), now(), state.encode()));
+            }
         }
         CoopLog.info(CoopCampaignReplicator.class, "Coop COLONY_MGMT market=" + state.marketId()
-                + " id=" + state.reportId() + " firstApply=" + firstApply);
+                + " id=" + state.reportId() + " firstApply=" + firstApply + " conflict=" + conflict);
+    }
+
+    /**
+     * True when this report was edited against a colony state this engine no longer holds. Captured
+     * live through the same path the poll uses; a market this engine cannot see (or does not manage)
+     * is not a conflict here — the apply path already handles that case with its own warning.
+     */
+    private static boolean colonyMgmtConflictsHere(CoopColonyManagement.State state) {
+        CoopColonyManagement.State local = CoopColonyManagement.captureLocal(
+                CoopColonyManagement.BASELINE_REPORT_ID, state.actingPlayerId(), state.marketId());
+        return local != null && state.conflictsWith(local.stableContentFingerprint());
+    }
+
+    /**
+     * Host: answer a refused edit with the version this engine actually holds. The reply carries no
+     * base fingerprint, so the sender applies it unconditionally and its losing edit is rolled back;
+     * {@link #sendColonyMgmt} takes the ledger entry and the synced hash in the same step.
+     */
+    private void sendCanonicalColonyMgmt(String marketId) {
+        CoopColonyManagement.State canonical = CoopColonyManagement.captureLocal(
+                CoopColonyManagement.BASELINE_REPORT_ID, session.localPlayerId(), marketId);
+        if (canonical == null) {
+            CoopLog.warn(CoopCampaignReplicator.class, "Coop COLONY_MGMT cannot capture the canonical"
+                    + " state to answer a refused edit market=" + marketId);
+            return;
+        }
+        canonical = canonical.withReportId(session.localPlayerId() + ":canonical:"
+                + (++colonyCanonicalReports));
+        CoopLog.info(CoopCampaignReplicator.class, "Coop COLONY_MGMT sending canonical state market="
+                + marketId + " id=" + canonical.reportId() + " after refusing a stale edit");
+        sendColonyMgmt(canonical, "conflict");
     }
 
     // ---- Phase 24 M3: colony income ------------------------------------------------------------

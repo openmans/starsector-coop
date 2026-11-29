@@ -22,6 +22,7 @@ import java.util.Map;
 import static coop.testing.ProxyDefaults.defaultValue;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -640,6 +641,66 @@ class CoopColonyManagementTest {
         assertEquals(host.contentHash(), guest.contentHash());
         assertFalse(host.contentHash().equals(withFreePortFlipped(host).contentHash()),
                 "but a real content difference still shows");
+    }
+
+    /**
+     * Task R3b: the conflict baseline must not mistake ordinary build progress for a concurrent edit.
+     * Both engines advance the same build on their own tick, so the stable fingerprint ignores the
+     * build phase while still tracking every player-editable field.
+     */
+    @Test
+    void theConflictBaselineIgnoresBuildProgressButTracksPlayerEdits() {
+        FakeMarket market = colony();
+        CoopColonyManagement.State before = CoopColonyManagement.capture(
+                "a:1", "a", market.proxy());
+        market.industry("spaceport").building = true;
+        CoopColonyManagement.State building = CoopColonyManagement.capture(
+                "a:2", "a", market.proxy());
+        assertNotEquals(before.contentHash(), building.contentHash(),
+                "the full content hash still detects the build transition");
+        assertEquals(before.stableContentFingerprint(), building.stableContentFingerprint(),
+                "the conflict baseline does not");
+
+        market.freePort = true;
+        CoopColonyManagement.State edited = CoopColonyManagement.capture(
+                "a:3", "a", market.proxy());
+        assertNotEquals(building.stableContentFingerprint(), edited.stableContentFingerprint(),
+                "a toggle is a player edit and must move the baseline");
+    }
+
+    /** The outbound base is the state the edit started from, not the state it produced. */
+    @Test
+    void thePollStampsTheLastSharedStateAsTheEditBase() {
+        FakeMarket market = colony();
+        CoopColonyManagement.State initial = CoopColonyManagement.capture(
+                "a:1", "host-player", market.proxy());
+        CoopColonyManagement.Poll poll = new CoopColonyManagement.Poll();
+        poll.poll("host-player", List.of(market.proxy()), false);   // consume the baseline tick
+
+        market.freePort = true;
+        List<CoopColonyManagement.State> reports =
+                poll.poll("host-player", List.of(market.proxy()), false);
+
+        assertEquals(1, reports.size());
+        assertEquals(initial.stableContentFingerprint(), reports.get(0).baseContentHash(),
+                "the receiver compares this against the state it last shared");
+        assertTrue(reports.get(0).freePort());
+    }
+
+    /** The close diff already has an exact open-time snapshot; that is its base. */
+    @Test
+    void theCloseDiffStampsItsOpenTimeSnapshotAsTheEditBase() {
+        FakeMarket market = colony();
+        CoopColonyManagement.State initial = CoopColonyManagement.capture(
+                "a:1", "host-player", market.proxy());
+        CoopColonyManagement.Diff diff = new CoopColonyManagement.Diff();
+        diff.onOpened("host-player", market.proxy());
+        market.freePort = true;
+
+        CoopColonyManagement.State report = diff.onClosed("host-player", market.proxy());
+
+        assertEquals(initial.stableContentFingerprint(), report.baseContentHash());
+        assertTrue(report.freePort());
     }
 
     /**

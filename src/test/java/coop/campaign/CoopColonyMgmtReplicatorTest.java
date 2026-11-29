@@ -314,6 +314,73 @@ class CoopColonyMgmtReplicatorTest {
         assertTrue(of(service, CoopMessages.Type.COLONY_MGMT).isEmpty(), "a guest never rebroadcasts");
     }
 
+    // ---- COLONY_MGMT concurrent-edit conflicts (task R3b) ----------------------------------------
+
+    /**
+     * Task R3b: a guest edit based on a colony version the host has already moved off must not be
+     * applied. The host refuses it, says so in the feed, and answers with the canonical state instead
+     * of rebroadcasting the stale report (which would make the guest believe its edit won).
+     */
+    @Test
+    void aStaleGuestReportIsRefusedAnnouncedAndAnsweredWithTheCanonicalState() {
+        FakeMarket market = sector.addColony("market_planet_eos");
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopCampaignReplicator replicator = new CoopCampaignReplicator(
+                service, activeHostSession(), () -> 1_000_000L);
+
+        replicator.handle(mgmtMessage("guest-player:1", "stale-base"));
+
+        assertFalse(market.freePort, "the stale edit must not overwrite the canonical colony");
+        assertFalse(market.industries.contains("mining"), "and must not add its industry");
+        assertTrue(sector.messages.stream().anyMatch(m -> m.contains("Правка колонии отклонена")),
+                "the losing edit is announced, not silently discarded: " + sector.messages);
+
+        List<CoopMessages.Message> replies = of(service, CoopMessages.Type.COLONY_MGMT);
+        assertEquals(1, replies.size(), "one canonical answer, not a rebroadcast of the stale report");
+        CoopColonyManagement.State reply = CoopColonyManagement.decode(
+                CoopMessages.requiredPayloadString(replies.get(0), "mgmt"));
+        assertFalse(reply.freePort(), "the answer carries the host's version");
+        assertTrue(reply.baseContentHash().isEmpty(),
+                "no base: the sender must apply the canonical state unconditionally");
+        assertTrue(reply.reportId().startsWith("host-player:canonical:"), reply.reportId());
+    }
+
+    /** A report edited against the state both engines share is a normal edit, not a conflict. */
+    @Test
+    void aReportBasedOnTheSharedStateAppliesWithoutAConflictLine() {
+        FakeMarket market = sector.addColony("market_planet_eos");
+        String base = CoopColonyManagement.capture("baseline", "guest-player", market.proxy())
+                .stableContentFingerprint();
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
+        CoopCampaignReplicator replicator = new CoopCampaignReplicator(
+                service, activeGuestSession(), () -> 1_000_000L);
+
+        replicator.handle(mgmtMessage("host-player:1", base));
+
+        assertTrue(market.freePort, "a matching base applies normally");
+        assertTrue(sector.messages.isEmpty(), "and prints no conflict line: " + sector.messages);
+    }
+
+    /**
+     * The other ordering: the guest's own edit is in flight when the host's canonical report lands
+     * with a different base. The host still wins (it is canonical), but the guest's losing edit is
+     * announced rather than silently overwritten.
+     */
+    @Test
+    void aConflictingHostReportWinsOnTheGuestAndIsAnnounced() {
+        FakeMarket market = sector.addColony("market_planet_eos");
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
+        CoopCampaignReplicator replicator = new CoopCampaignReplicator(
+                service, activeGuestSession(), () -> 1_000_000L);
+
+        replicator.handle(mgmtMessage("host-player:1", "stale-base"));
+
+        assertTrue(market.freePort, "the host's absolute state is applied");
+        assertTrue(sector.messages.stream().anyMatch(m -> m.contains("Правка колонии отклонена")),
+                "the local edit that lost is named: " + sector.messages);
+        assertTrue(of(service, CoopMessages.Type.COLONY_MGMT).isEmpty(), "a guest answers nothing");
+    }
+
     // ---- COLONY_MGMT apply failures --------------------------------------------------------------
 
     /**
@@ -669,13 +736,18 @@ class CoopColonyMgmtReplicatorTest {
     }
 
     private static CoopMessages.Message mgmtMessage(String reportId) {
+        return mgmtMessage(reportId, "");
+    }
+
+    private static CoopMessages.Message mgmtMessage(String reportId, String baseContentHash) {
         CoopColonyManagement.State state = new CoopColonyManagement.State(reportId,
                 "market_planet_eos", "guest-player", true, false, false, false,
                 List.of(new CoopColonyManagement.IndustryState("population", "", false,
                                 CoopColonyManagement.BuildState.NONE, "", "", ""),
                         new CoopColonyManagement.IndustryState("mining", "", false,
                                 CoopColonyManagement.BuildState.NONE, "", "", "")),
-                List.of());
+                List.of(),
+                CoopColonyManagement.AdminState.UNSET, baseContentHash);
         return CoopMessages.colonyMgmt("session-a", 1L, 0L, state.encode());
     }
 

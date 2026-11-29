@@ -53,8 +53,7 @@ public final class CoopAbilityEffectApplier {
         /**
          * A world-affecting ability with no host-side implementation yet. Today that is
          * {@code remote_survey} (surveys a planet the guest is near: needs the survey-level write to
-         * ride a WORLD_DELTA, not a mirror activation) and {@code generate_slipsurge} (guest surges
-         * stay guest-local by the Phase 26 decision), plus any modded id the arbiter defaulted to
+         * ride a WORLD_DELTA, not a mirror activation), plus any modded id the arbiter defaulted to
          * world-affecting.
          */
         SKIP_UNHANDLED
@@ -82,6 +81,14 @@ public final class CoopAbilityEffectApplier {
             // Checked before the mirror test: this is a no-op regardless of whether a mirror exists.
             return Decision.SKIP_ALREADY_REPLICATED;
         }
+        if (Abilities.GENERATE_SLIPSURGE.equals(id)) {
+            // Task R3b. Generate Slipsurge is a duration ability: activating it starts the guest's
+            // mirror on the same countdown the guest's own fleet runs, and the vanilla plugin creates
+            // the hyperspace terrain when that countdown reaches 1. That terrain is then ordinary
+            // host world state, captured by CoopSlipstreamAuthority and replicated as a STREAM_ADD.
+            // Without this the guest's surge existed only in the guest's engine.
+            return mirrorPresent ? Decision.ACTIVATE_ON_MIRROR : Decision.SKIP_NO_MIRROR;
+        }
         if (!Abilities.INTERDICTION_PULSE.equals(id) && !Abilities.DISTRESS_CALL.equals(id)) {
             return Decision.SKIP_UNHANDLED;
         }
@@ -96,7 +103,13 @@ public final class CoopAbilityEffectApplier {
     public static Decision apply(String abilityId, String playerId) {
         CampaignFleetAPI mirror = null;
         try {
-            mirror = CoopGuestMirrorHandle.current();
+            // Phase 27: with more than one guest, act on the activating player's own mirror. A
+            // single-guest session publishes through publish() rather than publishForPlayer(), so
+            // fall back to the primary handle and keep the pre-Phase-27 behaviour exact.
+            mirror = CoopGuestMirrorHandle.forPlayer(playerId);
+            if (mirror == null) {
+                mirror = CoopGuestMirrorHandle.current();
+            }
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopAbilityEffectApplier.class, "Failed to resolve the guest mirror fleet", ex);
         }

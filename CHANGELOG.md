@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.37 (R3b: the guest's slipsurge, the host's live trades, colony conflicts that speak)
+
+- **A guest's slipsurge now happens on the host too.** `generate_slipsurge` from a guest was answered
+  with `SKIP_UNHANDLED`, so the surge existed only on the guest's engine. The host now activates the
+  vanilla ability on the guest's mirror fleet (long ability, countdown ticks on the mirror), the
+  resulting terrain is captured by the stream authority and replicated back as `STREAM_ADD`; the
+  guest's own native surge is *adopted* instead of duplicated (no `$coopStreamId`, native fade-in
+  script, matching segment count and start within 5000 units), which keeps its travel intact.
+- **The host's own market transactions are replicated live.** They went only to the host's canonical
+  market, so the guest saw new stock only on the next dock. Both sides now send `MARKET_TXN` through
+  the same allowlisted path, and the guest applies host transactions with the same dedup ledger;
+  storage and `local_resources` stay out, as before.
+- **Colony edits detect a conflict instead of silently overwriting.** `baseContentHash` is finally
+  populated (SHA-256 of the serialized colony content with the per-industry build phase excluded, so
+  normal construction progress is not a conflict); a mismatched base no longer applies - the host
+  refuses the report, writes a feed line ("Colony edit rejected: the local version changed") and
+  answers with its canonical state, which the guest applies. No merge and no refund: the losing edit
+  is dropped, but loudly.
+- Tests: 16 new (4 787 total, 0 failures).
+
 ## 0.2.36 (trade that can hand over a ship, and cannot half-apply)
 
 - **Ships move in player-to-player trade.** The offer already carried ship ids; nothing moved them.

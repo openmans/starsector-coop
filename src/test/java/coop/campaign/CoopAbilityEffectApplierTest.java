@@ -1,9 +1,13 @@
 package coop.campaign;
 
+import com.fs.starfarer.api.campaign.CampaignFleetAPI;
+import com.fs.starfarer.api.characters.AbilityPlugin;
+import coop.fleet.CoopGuestMirrorHandle;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * The one decision the host makes for a guest's world-affecting ability, extracted as a pure static
@@ -44,9 +48,68 @@ class CoopAbilityEffectApplierTest {
         assertEquals(CoopAbilityEffectApplier.Decision.SKIP_UNHANDLED,
                 CoopAbilityEffectApplier.decide("remote_survey", true));
         assertEquals(CoopAbilityEffectApplier.Decision.SKIP_UNHANDLED,
-                CoopAbilityEffectApplier.decide("generate_slipsurge", true));
-        assertEquals(CoopAbilityEffectApplier.Decision.SKIP_UNHANDLED,
                 CoopAbilityEffectApplier.decide("some_mod_ability", true));
+    }
+
+    /**
+     * Task R3b: the guest's Generate Slipsurge runs on the guest's mirror so the host's world gets
+     * the terrain. The ability is a duration plugin, so the terrain only appears when the mirror's
+     * countdown reaches 1 — but the host has to start that countdown, which is what this routing does.
+     */
+    @Test
+    void generateSlipsurgeRunsOnTheMirror() {
+        assertEquals(CoopAbilityEffectApplier.Decision.ACTIVATE_ON_MIRROR,
+                CoopAbilityEffectApplier.decide("generate_slipsurge", true));
+        assertEquals(CoopAbilityEffectApplier.Decision.SKIP_NO_MIRROR,
+                CoopAbilityEffectApplier.decide("generate_slipsurge", false));
+    }
+
+    /** The engine seam: a published mirror fleet gets the vanilla plugin added and activated. */
+    @Test
+    void applyActivatesTheSlipsurgePluginOnThePublishedMirror() {
+        java.util.Set<String> known = new java.util.HashSet<>();
+        boolean[] activated = {false};
+        AbilityPlugin plugin = (AbilityPlugin) java.lang.reflect.Proxy.newProxyInstance(
+                AbilityPlugin.class.getClassLoader(), new Class<?>[]{AbilityPlugin.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "isUsable" -> true;
+                    case "activate" -> {
+                        activated[0] = true;
+                        yield null;
+                    }
+                    case "toString" -> "FakeSlipsurge";
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == args[0];
+                    default -> null;
+                });
+        CampaignFleetAPI mirror = (CampaignFleetAPI) java.lang.reflect.Proxy.newProxyInstance(
+                CampaignFleetAPI.class.getClassLoader(), new Class<?>[]{CampaignFleetAPI.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "isAlive" -> true;
+                    case "getContainingLocation" -> java.lang.reflect.Proxy.newProxyInstance(
+                            com.fs.starfarer.api.campaign.LocationAPI.class.getClassLoader(),
+                            new Class<?>[]{com.fs.starfarer.api.campaign.LocationAPI.class},
+                            (location, locationMethod, locationArgs) -> null);
+                    case "hasAbility" -> known.contains((String) args[0]);
+                    case "addAbility" -> {
+                        known.add((String) args[0]);
+                        yield null;
+                    }
+                    case "getAbility" -> plugin;
+                    case "toString" -> "FakeMirror";
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == args[0];
+                    default -> null;
+                });
+        CoopGuestMirrorHandle.publishForPlayer("guest-player", mirror);
+        try {
+            assertEquals(CoopAbilityEffectApplier.Decision.ACTIVATE_ON_MIRROR,
+                    CoopAbilityEffectApplier.apply("generate_slipsurge", "guest-player"));
+            assertTrue(activated[0], "the vanilla plugin must run on the guest's mirror");
+            assertEquals(java.util.Set.of("generate_slipsurge"), known);
+        } finally {
+            CoopGuestMirrorHandle.clear();
+        }
     }
 
     @Test

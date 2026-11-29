@@ -209,7 +209,9 @@ gone when you get there. What a trade *causes* stays local: your smuggling suspi
 being scanned, blueprints learned from a sale and the price impact of a big trade are each game's
 own, so the two of you can read different suspicion strings at the same market.
 
-**A commission is the host's, and the guest gets the door it opens.** While the host holds one, the
+**A commission is the host's, and the guest gets the door it opens.** (By design, not a gap: the
+salary and the commission's own bounties are paid to the host's engine. Replicating them would invent
+money for the guest, so the guest gets the access the flag unlocks and nothing else.) While the host holds one, the
 guest can buy the commission-gated items at that faction's military submarket. The salary and the
 commission's own bounties are paid to the host. The guest cannot sign or resign a commission of its
 own; those dialog options are removed on the guest's game.

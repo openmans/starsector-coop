@@ -356,6 +356,15 @@ public final class CoopSlipstreamWorld implements CoopSlipstreamAuthority.Stream
                 hyper.removeEntity(candidate);
             }
         }
+        // Task R3b: a guest's Generate Slipsurge runs on its own engine too, so its native surge
+        // terrain exists here before the host's replica arrives. Adopt that terrain as the replica
+        // instead of adding a second one: two overlapping surges would push the same fleets twice,
+        // and the guest's own SlipsurgeEffectScript holds a reference to this exact plugin, so
+        // replacing it would abort the guest's travel. The record still has exactly one creator --
+        // the host -- and the guest's terrain becomes its controlled local copy.
+        if (terrain == null && record.kind() != CoopSlipstreamRecord.Kind.TRAIL) {
+            terrain = adoptableLocalSurge(hyper, record);
+        }
 
         boolean created = terrain == null;
         SlipstreamTerrainPlugin2 plugin;
@@ -754,6 +763,40 @@ public final class CoopSlipstreamWorld implements CoopSlipstreamAuthority.Stream
         }
         return true;
     }
+
+    /**
+     * The guest's own vanilla surge waiting for the host's replica, or null.
+     *
+     * <p>Identified by the native {@code SlipsurgeFadeInScript} (only Generate Slipsurge attaches it),
+     * by having no {@code $coopStreamId} yet, and by geometry close to the record: the host starts its
+     * surge from the guest's mirror, so both starts differ only by the fleet-position rounding. More
+     * than one candidate is ambiguous and is left alone rather than adopted by guesswork; the caller
+     * then creates a normal replica and the unmatched local surge keeps its native life.
+     */
+    private static CampaignTerrainAPI adoptableLocalSurge(LocationAPI hyper,
+                                                          CoopSlipstreamRecord record) {
+        if (!record.surgeWave().present()) return null;
+        if (record.segments().isEmpty()) return null;
+        CampaignTerrainAPI found = null;
+        for (CampaignTerrainAPI candidate : hyper.getTerrainCopy()) {
+            if (!eligible(candidate) || ownedId(candidate) != null) continue;
+            SlipstreamTerrainPlugin2 plugin = plugin(candidate);
+            if (plugin.isDynamic()) continue;
+            if (plugin.getSegments().size() != record.segments().size()) continue;
+            if (!CoopSlipstreamFadeBridge.captureSurgeWave(plugin).present()) continue;
+            SlipstreamSegment first = plugin.getSegments().get(0);
+            CoopSlipstreamRecord.Segment wanted = record.segments().get(0);
+            float dx = first.loc.x - wanted.x();
+            float dy = first.loc.y - wanted.y();
+            if (dx * dx + dy * dy > SURGE_ADOPTION_RADIUS * SURGE_ADOPTION_RADIUS) continue;
+            if (found != null) return null;
+            found = candidate;
+        }
+        return found;
+    }
+
+    /** How far a guest surge may start from the host replica's first segment and still be the same surge. */
+    private static final float SURGE_ADOPTION_RADIUS = 5000f;
 
     private static CoopSlipstreamRecord capture(SectorAPI sector, CampaignTerrainAPI terrain, String id,
                                                 CoopSlipstreamRecord.Kind kind) {
