@@ -17,6 +17,7 @@ import coop.util.CoopLog;
 import org.lwjgl.util.vector.Vector2f;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
@@ -361,6 +362,16 @@ public final class CoopFleetSnapshotFactory {
         float cr = captureCr(member);
         float hullFraction = readFloat(() -> member.getStatus().getHullFraction(), 1f);
 
+        // The fit (2026-11-29) rides the same switch as the officers, and for the same reason: it is
+        // the full-fidelity half of a member that only the player-mirror stream needs. The NPC
+        // replicator deliberately asks for the cheap shape (captureMembersWithoutOfficers) because
+        // NPC_FLEET_SET carries the whole sector's population and has already crossed 64 KB once;
+        // NPC mirrors do not fight, so their fit would buy nothing and cost real bytes.
+        List<CoopFleetSnapshot.WeaponSlot> weapons =
+                withOfficers ? captureWeapons(variant) : List.of();
+        int fluxVents = withOfficers ? captureFluxVents(variant) : 0;
+        int fluxCaps = withOfficers ? captureFluxCaps(variant) : 0;
+
         return new CoopFleetSnapshot.Member(
                 member.getId(),
                 hullId,
@@ -378,7 +389,62 @@ public final class CoopFleetSnapshotFactory {
                 // late-game fleet's strength and the losses were real either way.
                 withOfficers ? captureCaptainLevel(captain) : 0,
                 withOfficers ? capturePersonality(captain) : "",
-                withOfficers ? captureSkills(captain) : "");
+                withOfficers ? captureSkills(captain) : "",
+                weapons,
+                fluxVents,
+                fluxCaps);
+    }
+
+    /**
+     * The variant's fitted weapons in slot order (2026-11-29): every fitted slot and the stock weapon
+     * id mounted in it. A slot whose id or weapon id reads empty is skipped — the mirror cannot mount
+     * either, and one unreadable slot must not cost the ship the rest of its fit.
+     *
+     * <p>Best-effort like every other per-member read: a variant that cannot report its slots
+     * replicates as a stock ship rather than costing the roster a member.
+     */
+    static List<CoopFleetSnapshot.WeaponSlot> captureWeapons(ShipVariantAPI variant) {
+        if (variant == null) {
+            return List.of();
+        }
+        try {
+            Collection<String> slots = variant.getFittedWeaponSlots();
+            if (slots == null || slots.isEmpty()) {
+                return List.of();
+            }
+            List<CoopFleetSnapshot.WeaponSlot> weapons = new ArrayList<>(slots.size());
+            for (String slot : slots) {
+                if (slot == null || slot.isEmpty()) {
+                    continue;
+                }
+                String weaponId = variant.getWeaponId(slot);
+                if (weaponId == null || weaponId.isEmpty()) {
+                    continue;
+                }
+                weapons.add(new CoopFleetSnapshot.WeaponSlot(slot, weaponId));
+            }
+            return weapons;
+        } catch (RuntimeException | LinkageError ignored) {
+            return List.of();
+        }
+    }
+
+    /** The variant's flux vents, or 0 when it cannot report them (the pre-fit meaning). */
+    static int captureFluxVents(ShipVariantAPI variant) {
+        try {
+            return variant == null ? 0 : Math.max(0, variant.getNumFluxVents());
+        } catch (RuntimeException | LinkageError ignored) {
+            return 0;
+        }
+    }
+
+    /** The variant's flux capacitors, or 0 when it cannot report them. */
+    static int captureFluxCaps(ShipVariantAPI variant) {
+        try {
+            return variant == null ? 0 : Math.max(0, variant.getNumFluxCapacitors());
+        } catch (RuntimeException | LinkageError ignored) {
+            return 0;
+        }
     }
 
     /** The captain's character level, or 0 when there is no captain or it cannot be read. */

@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.44 (the partner's ships keep their fit)
+
+- **Weapons and vents travel with the roster.** `CoopFleetSnapshot.Member` now carries the fitted
+  weapons slot by slot plus flux vents and capacitors, so a mirrored ship is rebuilt with its owner's
+  loadout instead of a stock `variantId` the receiving install may not even have. The 2026-11-29
+  smoke is what surfaced it: the partner's ships entered the battle with no fit at all, because a
+  custom refit lives under a save-local variant id and the roster had nothing else to send.
+- `CoopFleetMirror` clones the stock variant (never mutating the spec store), falls back to an empty
+  hull variant when there is no stock id, and then overwrites the fitted slots with the streamed ones;
+  each slot is applied on its own, so one weapon the other install does not know costs that slot and
+  nothing else.
+- The fit is part of `computeFleetHash` and of the canonical ordering: otherwise a refit would never
+  reach an already-built mirror, and two identical hulls with different fits would hash in capture
+  order.
+- The older 14-, 11- and 10-field roster frames still decode - a frame without a fit means "stock",
+  exactly as before.
+- Not replicated (deliberate, documented): fighters/wings, modules, weapon groups, ammo, non-permanent
+  hullmods. NPC fleets (the sector-wide `NPC_FLEET_SET` stream) stay stock for the same byte-budget
+  reason the officers there are omitted.
+- Tests: 14 new (`CoopMirrorFitTest`), 4 966 total.
+
 ## 0.2.43 (the coop's own pages no longer hold the world still)
 
 - **The coop intel pages do not pause.** Opening Coop Session (Players, Kick, Help), Coop Options or

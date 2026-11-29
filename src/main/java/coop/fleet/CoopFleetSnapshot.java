@@ -124,12 +124,23 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
      * receiver re-applies them on top of the clean stock ship it built ({@link CoopShipMods}, which
      * documents why the engine keeps the three lists apart). Without them a battered, story-pointed
      * host ship mirrored as a pristine one — see {@code docs/starsector-runtime-limitations.md}, "Mirrors of inflated fleets".
+     *
+     * <p><b>{@code weapons}, {@code fluxVents} and {@code fluxCaps} (2026-11-29)</b> are the ship's
+     * real combat fit, captured off the owner's live variant: the fitted slots in slot order, each
+     * carrying the stock weapon id mounted in it, plus the flux distribution. They exist because
+     * {@code variantId} cannot express a player's own refit — the engine names that variant with a
+     * runtime id derived from the <em>sender's</em> fleet, which no other install can resolve — so a
+     * mirror built from the stock variant arrived with the stock weapons, or with none at all when
+     * even the stock variant was missing. The receiver lays these on top of the stock ship it builds
+     * ({@link CoopFleetMirror}). An empty list with both counts zero is the pre-fit wire shape and
+     * means "nothing to apply": the mirror then keeps the stock variant exactly as before.
      */
     public record Member(String fleetMemberId, String hullId, String variantId, String shipName,
                          String captainName, float cr, float hullFraction,
                          String dmodIds, String sModIds, String sModdedBuiltInIds,
                          boolean mothballed,
-                         int captainLevel, String captainPersonality, String captainSkills) {
+                         int captainLevel, String captainPersonality, String captainSkills,
+                         List<WeaponSlot> weapons, int fluxVents, int fluxCaps) {
         public Member {
             fleetMemberId = normalize(fleetMemberId);
             hullId = normalize(hullId);
@@ -142,6 +153,42 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
             captainLevel = Math.max(0, captainLevel);
             captainPersonality = normalize(captainPersonality);
             captainSkills = normalize(captainSkills);
+            weapons = normalizeWeapons(weapons);
+            fluxVents = Math.max(0, fluxVents);
+            fluxCaps = Math.max(0, fluxCaps);
+        }
+
+        /** Empty and blank ids are not a fit; drop them rather than send a slot no install can mount. */
+        private static List<WeaponSlot> normalizeWeapons(List<WeaponSlot> weapons) {
+            if (weapons == null || weapons.isEmpty()) {
+                return List.of();
+            }
+            List<WeaponSlot> safe = new ArrayList<>(weapons.size());
+            for (WeaponSlot weapon : weapons) {
+                if (weapon != null && !weapon.slotId().isEmpty() && !weapon.weaponId().isEmpty()) {
+                    safe.add(weapon);
+                }
+            }
+            return List.copyOf(safe);
+        }
+
+        /**
+         * The pre-fit shape of this record (2026-11-29 fields absent). Kept so every call site, test
+         * and recorded body that predates the fit fields reads exactly as it did.
+         */
+        public Member(String fleetMemberId, String hullId, String variantId, String shipName,
+                      String captainName, float cr, float hullFraction,
+                      String dmodIds, String sModIds, String sModdedBuiltInIds,
+                      boolean mothballed,
+                      int captainLevel, String captainPersonality, String captainSkills) {
+            this(fleetMemberId, hullId, variantId, shipName, captainName, cr, hullFraction,
+                    dmodIds, sModIds, sModdedBuiltInIds, mothballed, captainLevel,
+                    captainPersonality, captainSkills, List.of(), 0, 0);
+        }
+
+        /** True when this member carries a combat fit the mirror should lay down. */
+        public boolean hasFit() {
+            return !weapons.isEmpty() || fluxVents > 0 || fluxCaps > 0;
         }
 
         /**
@@ -168,6 +215,23 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
         /** True when this ship carries an officer worth rebuilding on the mirror. */
         public boolean hasCaptain() {
             return !captainName.isEmpty() || captainLevel > 0 || !captainSkills.isEmpty();
+        }
+    }
+
+    /**
+     * One fitted weapon slot as it travels on the wire: the hull slot id ({@code "WS 000"}) and the
+     * stock weapon id mounted in it ({@code "lightpd"}). Both are engine/spreadsheet ids, so they
+     * resolve on both installs exactly like {@code variantId} does; a slot the receiving hull does
+     * not have is skipped rather than costing the rest of the fit ({@link CoopFleetMirror}).
+     *
+     * <p>Kept in slot order: the wire order is the owner's variant's own
+     * {@code getFittedWeaponSlots()} order, and the receiver mounts them in that order, which is what
+     * makes the mirrored ship read back with the same slots filled.
+     */
+    public record WeaponSlot(String slotId, String weaponId) {
+        public WeaponSlot {
+            slotId = normalize(slotId);
+            weaponId = normalize(weaponId);
         }
     }
 
@@ -200,7 +264,7 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
 
     /**
      * SHA-256 over the member records sorted by {@code fleetMemberId}. <b>Structural fields only</b>
-     * (identity, hull, variant, names, permanent hullmods): the hash gates a full mirror-roster
+     * (identity, hull, variant, names, permanent hullmods, the fit): the hash gates a full mirror-roster
      * teardown and rebuild on the remote client, so it must flip only when the ship set actually
      * changes.
      *
@@ -216,6 +280,11 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
      * build time — a ship that gains one has to be rebuilt for the mirror to show it. They are also
      * slow-moving (recovery, refit and fleet inflation, not repair), so including them cannot
      * reproduce the CR rebuild storm described below.
+     *
+     * <p><b>The fit is structural (2026-11-29).</b> Weapons and flux distribution are laid down only
+     * when a mirror member is built, so a refit that did not move this hash would reach an
+     * already-built mirror never — the same argument as d-mods and the officer. A refit is a rare
+     * event (a refit screen visit), not per-second churn, so it cannot reproduce the rebuild storm.
      *
      * <p>CR and hull fraction used to be included rounded to a whole percent, and that was a
      * measured performance defect: at 10 game-seconds per real second, a repairing or CR-recovering
@@ -258,7 +327,11 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
                     // officer moved between ships), so this cannot reproduce the CR rebuild storm.
                     .append('|').append(member.captainLevel())
                     .append('|').append(member.captainPersonality())
-                    .append('|').append(member.captainSkills());
+                    .append('|').append(member.captainSkills())
+                    // The fit, in slot order (2026-11-29). See the class note above.
+                    .append('|').append(CoopFleetCodec.encodeWeapons(member.weapons()))
+                    .append('|').append(member.fluxVents())
+                    .append('|').append(member.fluxCaps());
         }
         return CoopChecksum.sha256Text(canonical.toString());
     }
@@ -276,7 +349,13 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
                     .thenComparing(Member::mothballed)
                     .thenComparing(Member::captainLevel)
                     .thenComparing(Member::captainPersonality)
-                    .thenComparing(Member::captainSkills);
+                    .thenComparing(Member::captainSkills)
+                    // Same reason as every field above: the hash is order-independent, so the
+                    // comparator has to separate members that differ only by their fit or two
+                    // otherwise-identical ships could hash in capture order.
+                    .thenComparing(member -> CoopFleetCodec.encodeWeapons(member.weapons()))
+                    .thenComparingInt(Member::fluxVents)
+                    .thenComparingInt(Member::fluxCaps);
 
     /**
      * The permutation that puts {@code members} into the hash's canonical order: element {@code k} is

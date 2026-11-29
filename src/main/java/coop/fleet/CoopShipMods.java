@@ -46,10 +46,11 @@ import java.util.function.Predicate;
  * <p><b>Plain (non-S) perma-mods need no field of their own.</b> On both paths that produce them,
  * {@code permaMods} is exactly the union of the d-mods and the S-mods: {@code DModManager} writes
  * {@code addPermaMod(id, false)} only for {@code HULLMOD_DMOD}-tagged specs, and the autofit plugin
- * writes {@code addPermaMod(id, true)} only for S-mods. A hull's own built-in mods live on the hull
- * spec, which the receiver already reproduces from {@code hullId}/{@code variantId}. The
- * non-permanent half of an autofit loadout (weapons, ordinary hullmods) stays out of scope — that is
- * the "full loadout replication" item still parked (see {@code docs/starsector-runtime-limitations.md}, "Mirrors of inflated fleets").
+ * {@code addPermaMod(id, true)} only for S-mods. A hull's own built-in mods live on the hull
+ * spec, which the receiver already reproduces from {@code hullId}/{@code variantId}. Ordinary
+ * (non-permanent) hullmods stay out of scope here; the fitted <em>weapons</em> used to as well, until
+ * the fleet mirror grew its own fit fields ({@code CoopFleetSnapshot.Member#weapons}, 2026-11-29) —
+ * nothing about that replication goes through this class.
  *
  * <p><b>The clone is the whole safety story.</b> A member created from a stock variant id carries the
  * <em>shared global spec object</em> for that variant, not a copy of it. Adding perma-mods to it in

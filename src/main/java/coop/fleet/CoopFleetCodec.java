@@ -22,10 +22,22 @@ final class CoopFleetCodec {
     /**
      * Bumped 7 -&gt; 10 by Phase 16 for the replicated permanent hullmods ({@code dmodIds},
      * {@code sModIds}, {@code sModdedBuiltInIds}), 10 -&gt; 11 on 2026-09-14 (S4-B) for
-     * {@code mothballed}, and 11 -&gt; 14 by Phase 33 for the officer ({@code captainLevel},
-     * {@code captainPersonality}, {@code captainSkills}); see {@link CoopFleetSnapshot.Member}.
+     * {@code mothballed}, 11 -&gt; 14 by Phase 33 for the officer ({@code captainLevel},
+     * {@code captainPersonality}, {@code captainSkills}), and 14 -&gt; 17 on 2026-11-29 for the
+     * ship's combat fit ({@code weapons}, {@code fluxVents}, {@code fluxCaps}); see
+     * {@link CoopFleetSnapshot.Member}.
      */
-    static final int MEMBER_FIELD_COUNT = 14;
+    static final int MEMBER_FIELD_COUNT = 17;
+
+    /**
+     * The member record shape before the fit fields (2026-11-29). Peers always run the same build —
+     * the handshake's {@code COOP-GAME} version check refuses anything else — so nothing in a live
+     * session can emit one of these. The decoder accepts it anyway for the same reasons the other
+     * old shapes are accepted: wiretap fixtures and recorded bodies predate the fields, and an
+     * absent trailing block has exactly one sane reading (no fit to apply) while a hard throw drops
+     * the whole roster the member is in.
+     */
+    static final int MEMBER_FIELD_COUNT_PRE_FIT = 14;
 
     /**
      * The member record shape before {@code mothballed} (2026-09-14, S4-B). Both peers always run the
@@ -45,6 +57,16 @@ final class CoopFleetCodec {
     static final int MEMBER_FIELD_COUNT_PRE_OFFICERS = 11;
     /** U+001F UNIT SEPARATOR: the datagram envelope's record separator, and player-typeable. */
     static final char UNIT_SEPARATOR = (char) 0x1F;
+    /**
+     * The two separators inside the fit field (2026-11-29): fitted slots are {@code slotId:weaponId}
+     * pairs, comma-joined in slot order. Both halves are engine/spreadsheet ids ({@code "WS 000"},
+     * {@code "lightpd"}) and never contain either character — the same assumption
+     * {@link CoopShipMods#SEPARATOR} makes for hullmod ids. The field as a whole still goes through
+     * {@link #escape(String)} like every other string field, so a pipe or newline inside an id (a
+     * mod's, in principle) round-trips exactly.
+     */
+    static final char WEAPON_SLOT_SEPARATOR = ':';
+    static final char WEAPON_PAIR_SEPARATOR = ',';
 
     /**
      * Position and velocity quantum, in su. Also an exact binary fraction, so the snapped value always
@@ -216,6 +238,9 @@ final class CoopFleetCodec {
      * Appends one ship member as a pipe-delimited record (no leading/trailing separator). CR and hull
      * fraction are quantized on the way out; the {@code fleetHash} carried alongside them is computed
      * from the unquantized member and is deliberately not a function of either field anyway.
+     *
+     * <p>The fit fields go <em>last</em>, after the officer block (2026-11-29), so every older shape
+     * stays a prefix of this one and {@link #parseMember} can read it by field count alone.
      */
     static void appendMember(StringBuilder out, CoopFleetSnapshot.Member member) {
         out.append(escape(member.fleetMemberId()))
@@ -231,32 +256,101 @@ final class CoopFleetCodec {
                 .append(FIELD_SEPARATOR).append(member.mothballed() ? '1' : '0')
                 .append(FIELD_SEPARATOR).append(Integer.toString(member.captainLevel()))
                 .append(FIELD_SEPARATOR).append(escape(member.captainPersonality()))
-                .append(FIELD_SEPARATOR).append(escape(member.captainSkills()));
+                .append(FIELD_SEPARATOR).append(escape(member.captainSkills()))
+                .append(FIELD_SEPARATOR).append(escape(encodeWeapons(member.weapons())))
+                .append(FIELD_SEPARATOR).append(Integer.toString(member.fluxVents()))
+                .append(FIELD_SEPARATOR).append(Integer.toString(member.fluxCaps()));
     }
 
     /**
      * Parses the {@value #MEMBER_FIELD_COUNT} fields of one member record produced by
-     * {@link #appendMember}, tolerating the {@value #MEMBER_FIELD_COUNT_PRE_MOTHBALL}-field shape that
-     * predates {@code mothballed} (see {@link #MEMBER_FIELD_COUNT_PRE_MOTHBALL}). Any other count is
-     * still a hard error: a record that is neither shape has been corrupted or truncated somewhere
+     * {@link #appendMember}, tolerating every older shape: {@value #MEMBER_FIELD_COUNT_PRE_FIT}
+     * fields (pre-fit), {@value #MEMBER_FIELD_COUNT_PRE_OFFICERS} (pre-officer) and
+     * {@value #MEMBER_FIELD_COUNT_PRE_MOTHBALL} (pre-mothball). Each missing trailing block has
+     * exactly one sane reading, spelled out on the corresponding constant. Any other count is still a
+     * hard error: a record that is none of those shapes has been corrupted or truncated somewhere
      * this codec cannot reason about, and guessing which fields survived would silently build the
      * wrong ship.
      */
     static CoopFleetSnapshot.Member parseMember(List<String> fields) {
-        if (fields.size() != MEMBER_FIELD_COUNT && fields.size() != MEMBER_FIELD_COUNT_PRE_MOTHBALL
+        if (fields.size() != MEMBER_FIELD_COUNT
+                && fields.size() != MEMBER_FIELD_COUNT_PRE_FIT
+                && fields.size() != MEMBER_FIELD_COUNT_PRE_MOTHBALL
                 && fields.size() != MEMBER_FIELD_COUNT_PRE_OFFICERS) {
             throw new IllegalArgumentException("Expected " + MEMBER_FIELD_COUNT
                     + " member fields, got " + fields.size());
         }
         boolean mothballed = fields.size() > MEMBER_FIELD_COUNT_PRE_MOTHBALL
                 && "1".equals(fields.get(MEMBER_FIELD_COUNT_PRE_MOTHBALL));
-        boolean officers = fields.size() == MEMBER_FIELD_COUNT;
+        boolean officers = fields.size() >= MEMBER_FIELD_COUNT_PRE_FIT;
+        boolean carriesFit = fields.size() == MEMBER_FIELD_COUNT;
         return new CoopFleetSnapshot.Member(fields.get(0), fields.get(1), fields.get(2), fields.get(3),
                 fields.get(4), parseFiniteFloat(fields.get(5)), parseFiniteFloat(fields.get(6)),
                 fields.get(7), fields.get(8), fields.get(9), mothballed,
                 officers ? parseOfficerLevel(fields.get(11)) : 0,
                 officers ? fields.get(12) : "",
-                officers ? fields.get(13) : "");
+                officers ? fields.get(13) : "",
+                carriesFit ? parseWeapons(fields.get(14)) : List.of(),
+                carriesFit ? parseCount(fields.get(15)) : 0,
+                carriesFit ? parseCount(fields.get(16)) : 0);
+    }
+
+    /**
+     * The fit field: {@code slotId:weaponId} pairs in slot order, comma-joined, empty when the ship
+     * carries no fit or cannot report it. Empty/blank pairs are dropped rather than written.
+     */
+    static String encodeWeapons(List<CoopFleetSnapshot.WeaponSlot> weapons) {
+        if (weapons == null || weapons.isEmpty()) {
+            return "";
+        }
+        StringBuilder out = new StringBuilder(weapons.size() * 24);
+        for (CoopFleetSnapshot.WeaponSlot weapon : weapons) {
+            if (weapon == null || weapon.slotId().isEmpty() || weapon.weaponId().isEmpty()) {
+                continue;
+            }
+            if (out.length() > 0) {
+                out.append(WEAPON_PAIR_SEPARATOR);
+            }
+            out.append(weapon.slotId()).append(WEAPON_SLOT_SEPARATOR).append(weapon.weaponId());
+        }
+        return out.toString();
+    }
+
+    /**
+     * Reverses {@link #encodeWeapons}. Tolerant by construction: a pair with no separator or an empty
+     * half is skipped, because one broken slot must not cost the rest of the ship's fit (or the
+     * roster it rides in).
+     */
+    static List<CoopFleetSnapshot.WeaponSlot> parseWeapons(String encoded) {
+        if (encoded == null || encoded.isEmpty()) {
+            return List.of();
+        }
+        List<CoopFleetSnapshot.WeaponSlot> weapons = new ArrayList<>(8);
+        for (String raw : encoded.split(String.valueOf(WEAPON_PAIR_SEPARATOR), -1)) {
+            if (raw.isEmpty()) {
+                continue;
+            }
+            int split = raw.indexOf(WEAPON_SLOT_SEPARATOR);
+            if (split <= 0 || split >= raw.length() - 1) {
+                continue;
+            }
+            weapons.add(new CoopFleetSnapshot.WeaponSlot(raw.substring(0, split),
+                    raw.substring(split + 1)));
+        }
+        return weapons;
+    }
+
+    /**
+     * A flux distribution count off the wire. Unparsable reads as zero — "no fit information" — not
+     * as a throw: the rest of the ship is intact and a roster is not worth dropping over two numbers
+     * the mirror only uses to seed a variant.
+     */
+    private static int parseCount(String text) {
+        try {
+            return Math.max(0, Integer.parseInt(text.trim()));
+        } catch (NumberFormatException ignored) {
+            return 0;
+        }
     }
 
     /**

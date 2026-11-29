@@ -39,13 +39,19 @@ import java.util.WeakHashMap;
  */
 final class CoopInflationLatch {
 
-    /** The per-member fields inflation writes and deflation throws away. */
+    /**
+     * The per-member fields inflation writes and deflation throws away. The fit rides along
+     * (2026-11-29): the inflater autofits weapons too, and a replay that dropped them would strip the
+     * fit off every replayed member on the way to the mirror.
+     */
     record Fitted(String hullId, String variantId, String dmodIds, String sModIds,
-                  String sModdedBuiltInIds) {
+                  String sModdedBuiltInIds,
+                  List<CoopFleetSnapshot.WeaponSlot> weapons, int fluxVents, int fluxCaps) {
 
         static Fitted of(CoopFleetSnapshot.Member member) {
             return new Fitted(member.hullId(), member.variantId(), member.dmodIds(),
-                    member.sModIds(), member.sModdedBuiltInIds());
+                    member.sModIds(), member.sModdedBuiltInIds(),
+                    member.weapons(), member.fluxVents(), member.fluxCaps());
         }
 
         boolean matches(CoopFleetSnapshot.Member member) {
@@ -53,7 +59,10 @@ final class CoopInflationLatch {
                     && variantId.equals(member.variantId())
                     && dmodIds.equals(member.dmodIds())
                     && sModIds.equals(member.sModIds())
-                    && sModdedBuiltInIds.equals(member.sModdedBuiltInIds());
+                    && sModdedBuiltInIds.equals(member.sModdedBuiltInIds())
+                    && weapons.equals(member.weapons())
+                    && fluxVents == member.fluxVents()
+                    && fluxCaps == member.fluxCaps();
         }
 
         /** The same member, wearing the latched fit instead of the freshly-read (stripped) one. */
@@ -63,7 +72,10 @@ final class CoopInflationLatch {
                     dmodIds, sModIds, sModdedBuiltInIds,
                     // Live state, not fitted state: inflation does not mothball or un-mothball
                     // anything, so the freshly-read flag is the true one (2026-09-14, S4-B).
-                    member.mothballed());
+                    member.mothballed(),
+                    // Live state for the same reason; inflation does not touch the officer.
+                    member.captainLevel(), member.captainPersonality(), member.captainSkills(),
+                    weapons, fluxVents, fluxCaps);
         }
     }
 

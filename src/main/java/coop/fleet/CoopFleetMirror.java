@@ -1,6 +1,7 @@
 package coop.fleet;
 
 import com.fs.starfarer.api.Global;
+import com.fs.starfarer.api.SettingsAPI;
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
 import com.fs.starfarer.api.campaign.FleetDataAPI;
 import com.fs.starfarer.api.campaign.LocationAPI;
@@ -10,6 +11,7 @@ import com.fs.starfarer.api.campaign.rules.MemoryAPI;
 import com.fs.starfarer.api.characters.FullName;
 import com.fs.starfarer.api.characters.MutableCharacterStatsAPI;
 import com.fs.starfarer.api.characters.PersonAPI;
+import com.fs.starfarer.api.combat.ShipHullSpecAPI;
 import com.fs.starfarer.api.combat.ShipVariantAPI;
 import com.fs.starfarer.api.fleet.FleetMemberAPI;
 import com.fs.starfarer.api.fleet.FleetMemberType;
@@ -1725,13 +1727,19 @@ public class CoopFleetMirror implements CoopNpcMirror {
                     + " variantId=" + member.variantId() + " hullId=" + member.hullId());
             return null;
         }
-        FleetMemberAPI created;
-        try {
-            created = Global.getFactory().createFleetMember(FleetMemberType.SHIP, creationId);
-        } catch (RuntimeException ex) {
-            CoopLog.warn(CoopFleetMirror.class, "Failed to create coop mirror member from "
-                    + creationId + " (coopFleetId=" + coopFleetId + ")", ex);
-            return null;
+        // The owner's real fit first (2026-11-29): a stock variant id cannot express a player's own
+        // refit, so a ship built from it alone arrives with the stock weapons or with none at all.
+        // A member carrying no fit, or one whose fit cannot be laid down, falls through to exactly
+        // the stock build this class has always done.
+        FleetMemberAPI created = createFromStreamedFit(member, creationId);
+        if (created == null) {
+            try {
+                created = Global.getFactory().createFleetMember(FleetMemberType.SHIP, creationId);
+            } catch (RuntimeException ex) {
+                CoopLog.warn(CoopFleetMirror.class, "Failed to create coop mirror member from "
+                        + creationId + " (coopFleetId=" + coopFleetId + ")", ex);
+                return null;
+            }
         }
         if (created == null) {
             CoopLog.warn(CoopFleetMirror.class, "Coop mirror member came back null from " + creationId
@@ -1749,6 +1757,157 @@ public class CoopFleetMirror implements CoopNpcMirror {
             return null;
         }
         return created;
+    }
+
+    /**
+     * Builds one mirror ship from the owner's streamed fit, or null when there is none to build.
+     *
+     * <p>The variant is a <em>copy</em> of the resolved stock variant (or, failing that, an empty
+     * variant on the streamed hull), its fitted slots are cleared and the owner's weapons mounted in
+     * the wire's slot order, then the owner's flux distribution is written. That order matters: the
+     * stock variant may well carry a different loadout, and clearing it is what makes the mirrored
+     * ship's fit exactly the owner's rather than a union of the two.
+     *
+     * <p>Never fatal. If the fit cannot be laid down the caller builds the stock ship exactly as it
+     * did before this path existed; a mirror short by one ship would be worse than either.
+     */
+    private FleetMemberAPI createFromStreamedFit(CoopFleetSnapshot.Member member, String creationId) {
+        if (!member.hasFit()) {
+            return null;
+        }
+        ShipVariantAPI variant = buildFittedVariant(member, creationId, settingsOrNull());
+        if (variant == null) {
+            return null;
+        }
+        try {
+            return Global.getFactory().createFleetMember(FleetMemberType.SHIP, variant);
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopFleetMirror.class, "Coop mirror could not build a member from its"
+                    + " streamed fit; falling back to the stock variant coopFleetId=" + coopFleetId
+                    + " fleetMemberId=" + member.fleetMemberId(), ex);
+            return null;
+        }
+    }
+
+    /**
+     * The member's streamed fit as a variant this install can build, or null when it cannot lay the
+     * fit down at all.
+     *
+     * <p><b>Copy first.</b> {@code getVariant(id)} returns the spec store's shared object for that
+     * stock variant, so mutating it in place would re-arm every ship of that variant in the
+     * receiving player's universe — the same invariant {@link #engineVariantOps} documents for the
+     * hullmod apply. {@code clone()} is the copy, and it keeps the hull spec, built-ins and any
+     * non-permanent hullmods the stock variant carried.
+     *
+     * <p>The empty-variant fallback exists for the case where the id resolved as a hull variant
+     * ({@code "<hull>_Hull"}) but the spec store's lookup fails: a hull spec is enough to build from,
+     * and a ship with the owner's weapons on a bare hull still beats a stock ship with the wrong
+     * ones.
+     */
+    static ShipVariantAPI buildFittedVariant(CoopFleetSnapshot.Member member, String creationId,
+                                             SettingsAPI settings) {
+        if (member == null || !member.hasFit() || settings == null) {
+            return null;
+        }
+        ShipVariantAPI variant = cloneStockVariant(settings, creationId);
+        if (variant == null) {
+            variant = emptyVariantOnHull(settings, member);
+        }
+        if (variant == null) {
+            return null;
+        }
+        try {
+            variant.setSource(VariantSource.REFIT);
+        } catch (RuntimeException | LinkageError ignored) {
+            // Source is bookkeeping on a mirror's throwaway runtime variant; the fit still applies.
+        }
+        applyStreamedFit(variant, member);
+        return variant;
+    }
+
+    /** A private copy of the resolved stock variant, or null when the spec store cannot hand it over. */
+    private static ShipVariantAPI cloneStockVariant(SettingsAPI settings, String creationId) {
+        if (creationId == null || creationId.isEmpty()) {
+            return null;
+        }
+        try {
+            ShipVariantAPI stock = settings.getVariant(creationId);
+            return stock == null ? null : stock.clone();
+        } catch (RuntimeException | LinkageError ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * An empty variant on the member's streamed hull (its non-D parent as a second try), for when the
+     * spec store has no variant object for the creation id. The synthetic id is never registered
+     * anywhere — it is only what {@code createEmptyVariant} names the object it hands back.
+     */
+    private static ShipVariantAPI emptyVariantOnHull(SettingsAPI settings,
+                                                     CoopFleetSnapshot.Member member) {
+        for (String candidate : List.of(member.hullId(),
+                CoopFleetSnapshotFactory.baseHullId(member.hullId()))) {
+            if (candidate.isEmpty()) {
+                continue;
+            }
+            try {
+                ShipHullSpecAPI hull = settings.getHullSpec(candidate);
+                if (hull != null) {
+                    return settings.createEmptyVariant(candidate + "_coop_mirror", hull);
+                }
+            } catch (RuntimeException | LinkageError ignored) {
+                // Try the non-D parent; a throw from getHullSpec is its documented miss.
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Lays the member's weapons and flux distribution onto a variant, replacing whatever it carried.
+     * Returns false when the member names no fit — the pre-fit wire shape — so a caller can tell
+     * "nothing to do" from "done".
+     *
+     * <p>Each engine write is individually guarded: one slot the receiving hull does not have (a mod
+     * hull differing, a removed weapon) must cost exactly that slot, not the ship's whole fit.
+     */
+    static boolean applyStreamedFit(ShipVariantAPI variant, CoopFleetSnapshot.Member member) {
+        if (variant == null || member == null || !member.hasFit()) {
+            return false;
+        }
+        try {
+            for (String slot : List.copyOf(variant.getFittedWeaponSlots())) {
+                variant.clearSlot(slot);
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // A variant that cannot enumerate its slots still gets the addWeapon pass below.
+        }
+        for (CoopFleetSnapshot.WeaponSlot weapon : member.weapons()) {
+            try {
+                variant.addWeapon(weapon.slotId(), weapon.weaponId());
+            } catch (RuntimeException | LinkageError ignored) {
+                // One bad slot must not cost the rest of the fit.
+            }
+        }
+        try {
+            variant.setNumFluxVents(member.fluxVents());
+        } catch (RuntimeException | LinkageError ignored) {
+            // Flux distribution is fidelity, never a reason to lose the ship.
+        }
+        try {
+            variant.setNumFluxCapacitors(member.fluxCaps());
+        } catch (RuntimeException | LinkageError ignored) {
+            // As above.
+        }
+        return true;
+    }
+
+    /** {@code Global.getSettings()} without the throw a headless test would see instead. */
+    private static SettingsAPI settingsOrNull() {
+        try {
+            return Global.getSettings();
+        } catch (RuntimeException | LinkageError ignored) {
+            return null;
+        }
     }
 
     /**
