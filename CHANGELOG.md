@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.36 (trade that can hand over a ship, and cannot half-apply)
+
+- **Ships move in player-to-player trade.** The offer already carried ship ids; nothing moved them.
+  Now each side picks up to eight of its own ships (flagship, mothballed, fighters and destroyed hulls
+  are excluded) and the receiver rebuilds them from its own spec store; name, class, hull fraction
+  and CR survive, D-mods and custom hullmods do not.
+- **The exchange is two-phase and all-or-nothing.** `CONFIRM` no longer applies anything: each side
+  prepares (validates its credits, cargo, own ships and the ships it must receive) and only mutually
+  ready sides commit; `ABORT` - from a failed check, a failed commit, the Cancel button or simply
+  closing the dialog - rolls back whatever the other side already applied. One bad ship now cancels
+  the whole trade instead of silently dropping credits and cargo.
+- Wire: the existing `TRADE_SYNC` message grew `D|` (ship descriptor) and `R|` (abort reason) lines;
+  the old `S|` body still decodes, and the old `CANCEL` reads as `ABORT`.
+- Tests: 31 new across transfer, handshake, wire and dialog-close (4 771 total, 0 failures).
+
 ## 0.2.35 (network refusals that say what they mean)
 
 - **An encryption mismatch is now visible.** Frames that fail to open are counted per peer; three in

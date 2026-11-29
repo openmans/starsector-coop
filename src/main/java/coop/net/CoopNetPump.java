@@ -652,6 +652,12 @@ public class CoopNetPump implements EveryFrameScript {
     private com.fs.starfarer.api.campaign.BattleAPI lastOfferedBattle;
     private coop.trade.CoopTradeSession activeTradeSession;
     /**
+     * The engine half of {@link #activeTradeSession}: validates and applies this client's side and
+     * journals it for a rollback. Rebuilt with the session, because the journal must never straddle
+     * two trades.
+     */
+    private coop.trade.CoopTradeTransfer activeTradeBridge;
+    /**
      * The marker itself: the per-session counter, both log lines, the partner's copy and the HUD
      * acknowledgement. Every seam is a bound {@code this::} reference rather than a lambda over a
      * field, because the fields below it are not assigned yet when this initialiser runs.
@@ -10869,7 +10875,7 @@ public class CoopNetPump implements EveryFrameScript {
         }
     }
 
-    /** Bidirectional direct player-to-player trade frame. */
+    /** Bidirectional direct player-to-player trade frame (two-phase, see {@link coop.trade.CoopTradeSession}). */
     private void handleTradeSync(CoopMessages.Message message) {
         if (droppedBeforeTheSession(message.type())) {
             return;
@@ -10887,9 +10893,13 @@ public class CoopNetPump implements EveryFrameScript {
                 return;
             }
             String remoteName = sessionState.guestDisplayName(remoteId);
-            if ("CANCEL".equals(frame.action())) {
+            boolean abortFrame = coop.trade.CoopTradeSession.ACTION_ABORT.equals(frame.action())
+                    || coop.trade.CoopTradeSession.ACTION_CANCEL.equals(frame.action());
+            if (abortFrame) {
                 if (activeTradeSession != null && activeTradeSession.tradeId().equals(frame.tradeId())) {
-                    activeTradeSession.cancel("partner-cancelled");
+                    // Rolls this side's half back if it had already been applied: an abort after a
+                    // commit must not leave one fleet holding the goods.
+                    activeTradeSession.abortFromRemote(remoteId, tradeBridge(), frame.reason());
                     if (!tradeDialogs.isShown()) {
                         tradeDialogs.close();
                         coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
@@ -10903,19 +10913,14 @@ public class CoopNetPump implements EveryFrameScript {
             boolean newlyOpened = false;
             if (activeTradeSession == null || !activeTradeSession.tradeId().equals(frame.tradeId())) {
                 activeTradeSession = new coop.trade.CoopTradeSession(frame.tradeId(), remoteId, localId);
+                activeTradeBridge = new coop.trade.CoopTradeTransfer(coop.trade.CoopTradeFleet.local());
                 newlyOpened = true;
             }
-            switch (frame.action()) {
-                case "OPEN" -> {
-                    // Session initialized above; auto-open below.
-                }
-                case "OFFER" -> activeTradeSession.updateOffer(remoteId, frame.offer().credits(),
-                        frame.offer().cargo(), frame.offer().shipMemberIds());
-                case "LOCK" -> activeTradeSession.lock(remoteId);
-                case "UNLOCK" -> activeTradeSession.unlock(remoteId);
-                case "CONFIRM" -> activeTradeSession.confirm(remoteId, this::settleTradeTransfer);
-                default -> {
-                }
+            // The session owns the handshake: it answers with the frames this client must send back
+            // (READY / COMMITTED / ABORT), and never applies anything on CONFIRM alone.
+            for (String wire : activeTradeSession.onRemote(remoteId, frame.action(), frame.reason(),
+                    frame.offer(), tradeBridge())) {
+                sendTradeFrame(remoteId, wire);
             }
             if (newlyOpened) {
                 coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
@@ -10926,7 +10931,8 @@ public class CoopNetPump implements EveryFrameScript {
             }
             coop.trade.CoopTradeSession.State st = activeTradeSession.state();
             if (st == coop.trade.CoopTradeSession.State.OPEN
-                    || st == coop.trade.CoopTradeSession.State.LOCKED) {
+                    || st == coop.trade.CoopTradeSession.State.LOCKED
+                    || st == coop.trade.CoopTradeSession.State.READY) {
                 if (dialogSpectatorDialogs.isRequested()) {
                     dialogSpectatorDialogs.close();
                 }
@@ -10938,6 +10944,15 @@ public class CoopNetPump implements EveryFrameScript {
                                 "Обмен с " + remoteName + " успешно завершён!"),
                         com.fs.starfarer.api.util.Misc.getPositiveHighlightColor(),
                         coop.ui.CoopFeed.Severity.IMPORTANT);
+            } else if (st == coop.trade.CoopTradeSession.State.CANCELLED && !tradeDialogs.isShown()) {
+                // A phase refused locally while the dialog was still queued behind another screen.
+                tradeDialogs.close();
+                coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                                "Trade with " + remoteName + " was cancelled ("
+                                        + activeTradeSession.cancelReason() + ").",
+                                "Обмен с " + remoteName + " отменён ("
+                                        + activeTradeSession.cancelReason() + ")."),
+                        null, coop.ui.CoopFeed.Severity.IMPORTANT);
             }
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopNetPump.class, "Failed to handle TRADE_SYNC", ex);
@@ -12144,6 +12159,7 @@ public class CoopNetPump implements EveryFrameScript {
             }
             activeTradeSession = new coop.trade.CoopTradeSession(
                     "trade-" + clockMillis.getAsLong(), localId, partnerId);
+            activeTradeBridge = new coop.trade.CoopTradeTransfer(coop.trade.CoopTradeFleet.local());
             sendTradeFrame(partnerId, coop.trade.CoopTradeSession.encodeOffer(
                     activeTradeSession.tradeId(), localId, "OPEN",
                     coop.trade.CoopTradeSession.Offer.EMPTY));
@@ -12166,7 +12182,7 @@ public class CoopNetPump implements EveryFrameScript {
                 localId,
                 partnerName,
                 wire -> sendTradeFrame(partnerId, wire),
-                this::settleTradeTransfer,
+                tradeBridge(),
                 tradeDialogs::close);
         tradeDialogs.request(plugin);
     }
@@ -12182,50 +12198,16 @@ public class CoopNetPump implements EveryFrameScript {
         }
     }
 
-    private boolean settleTradeTransfer(String fromPlayerId, String toPlayerId,
-                                        coop.trade.CoopTradeSession.Offer offer) {
-        try {
-            com.fs.starfarer.api.campaign.SectorAPI sector = com.fs.starfarer.api.Global.getSector();
-            com.fs.starfarer.api.campaign.CampaignFleetAPI fleet =
-                    sector == null ? null : sector.getPlayerFleet();
-            if (fleet == null || fleet.getCargo() == null) {
-                return true;
-            }
-            String localId = sessionState.localPlayerId();
-            if (localId.equals(fromPlayerId)) {
-                // Validate credits AND all cargo commodities BEFORE deducting anything.
-                if (offer.credits() > 0L && fleet.getCargo().getCredits().get() < offer.credits()) {
-                    return false;
-                }
-                for (coop.trade.CoopTradeSession.CargoItem item : offer.cargo()) {
-                    if (item.quantity() > 0
-                            && fleet.getCargo().getCommodityQuantity(item.commodityId()) < item.quantity()) {
-                        return false;
-                    }
-                }
-                if (offer.credits() > 0L) {
-                    fleet.getCargo().getCredits().subtract(offer.credits());
-                }
-                for (coop.trade.CoopTradeSession.CargoItem item : offer.cargo()) {
-                    if (item.quantity() > 0) {
-                        fleet.getCargo().removeCommodity(item.commodityId(), item.quantity());
-                    }
-                }
-            } else if (localId.equals(toPlayerId)) {
-                if (offer.credits() > 0L) {
-                    fleet.getCargo().getCredits().add(offer.credits());
-                }
-                for (coop.trade.CoopTradeSession.CargoItem item : offer.cargo()) {
-                    if (item.quantity() > 0) {
-                        fleet.getCargo().addCommodity(item.commodityId(), item.quantity());
-                    }
-                }
-            }
-            return true;
-        } catch (RuntimeException | LinkageError ex) {
-            CoopLog.warn(CoopNetPump.class, "Coop trade settlement failed", ex);
-            return false;
+    /**
+     * The engine half of the active trade. Created on demand because a frame can arrive before the
+     * dialog is shown (the partner may confirm while this side's dialog is queued behind a market
+     * screen), and rebuilt with every new session so a journal never outlives its trade.
+     */
+    private coop.trade.CoopTradeSession.TradeBridge tradeBridge() {
+        if (activeTradeBridge == null) {
+            activeTradeBridge = new coop.trade.CoopTradeTransfer(coop.trade.CoopTradeFleet.local());
         }
+        return activeTradeBridge;
     }
 
     private void tickCommsDialogs() {

@@ -23,6 +23,7 @@ import com.fs.starfarer.api.ui.ScrollPanelAPI;
 import com.fs.starfarer.api.ui.TextFieldAPI;
 import com.fs.starfarer.api.ui.TooltipMakerAPI;
 import com.fs.starfarer.api.util.Misc;
+import coop.trade.CoopTradeFleet;
 import coop.trade.CoopTradeSession;
 import coop.util.CoopLog;
 import org.lwjgl.input.Keyboard;
@@ -30,10 +31,13 @@ import org.lwjgl.input.Keyboard;
 import java.awt.Color;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Consumer;
 
 /**
@@ -46,10 +50,15 @@ import java.util.function.Consumer;
  *       unlocks, confirms, or cancels.</li>
  *   <li>Lists every real commodity stack in the player's fleet cargo with native icons,
  *       localized names, owned counts, and clamped {@code -50/-10/-1/+1/+10/+50/All} controls.</li>
+ *   <li>Lists the player's own ships (flagship, mothballed and fighter wings excluded) and moves the
+ *       selected ones to the partner's fleet as part of the same atomic offer — up to
+ *       {@link CoopTradeSession#MAX_TRANSFER_SHIPS} per side.</li>
  *   <li>Flexible credit transfer with a direct numeric input field plus quick increment buttons
  *       ({@code +1k/+10k/+50k/+100k/Reset}), capped to owned credits.</li>
  *   <li>Two-step mutual confirmation ({@code Lock} -> {@code Confirm}) with automatic unlock on
- *       any edit by either side to prevent bait-and-switch.</li>
+ *       any edit by either side to prevent bait-and-switch, followed by the two-phase
+ *       prepare/commit handshake in {@link CoopTradeSession} so a refusal on one machine refuses the
+ *       trade on both instead of committing half of it.</li>
  *   <li>Supports both two-way swaps and one-way gifts (e.g. sending credits or supplies with
  *       nothing requested in return).</li>
  * </ul>
@@ -74,6 +83,7 @@ public final class CoopTradeDialogPlugin implements InteractionDialogPlugin, Coo
     private static final String BTN_CANCEL = "trade.cancel";
     private static final String BTN_LANG = "trade.lang";
     private static final String BTN_CARGO_PREFIX = "trade.cargo.";
+    private static final String BTN_SHIP_PREFIX = "trade.ship.";
 
     private static final Color HEADER_GREEN = new Color(110, 255, 165);
     private static final Color TARGET_CYAN = new Color(130, 225, 255);
@@ -99,16 +109,20 @@ public final class CoopTradeDialogPlugin implements InteractionDialogPlugin, Coo
     private final String localPlayerId;
     private final String partnerName;
     private final Consumer<String> onSyncFrame;
-    private final CoopTradeSession.Settlement settlement;
+    private final CoopTradeSession.TradeBridge bridge;
     private final Runnable onClosed;
 
     private InteractionDialogAPI dialog;
     private TextFieldAPI creditsField;
     private TooltipMakerAPI cargoListUi;
+    private TooltipMakerAPI shipListUi;
     private float savedCargoScrollY;
+    private float savedShipScrollY;
 
     private long draftCredits;
     private final Map<String, Integer> draftCargo = new LinkedHashMap<>();
+    /** Member ids of this fleet's ships in the offer, in the order the player picked them. */
+    private final Set<String> draftShips = new LinkedHashSet<>();
 
     private long lastRenderedRevision = -1L;
     private boolean lastRenderedRussian;
@@ -120,21 +134,21 @@ public final class CoopTradeDialogPlugin implements InteractionDialogPlugin, Coo
                                  String localPlayerId,
                                  String partnerName,
                                  Consumer<String> onSyncFrame,
-                                 CoopTradeSession.Settlement settlement) {
-        this(session, localPlayerId, partnerName, onSyncFrame, settlement, null);
+                                 CoopTradeSession.TradeBridge bridge) {
+        this(session, localPlayerId, partnerName, onSyncFrame, bridge, null);
     }
 
     public CoopTradeDialogPlugin(CoopTradeSession session,
                                  String localPlayerId,
                                  String partnerName,
                                  Consumer<String> onSyncFrame,
-                                 CoopTradeSession.Settlement settlement,
+                                 CoopTradeSession.TradeBridge bridge,
                                  Runnable onClosed) {
         this.session = Objects.requireNonNull(session, "session");
         this.localPlayerId = Objects.requireNonNull(localPlayerId, "localPlayerId");
         this.partnerName = partnerName == null || partnerName.isBlank() ? "Partner" : partnerName.trim();
         this.onSyncFrame = onSyncFrame == null ? frame -> {} : onSyncFrame;
-        this.settlement = Objects.requireNonNull(settlement, "settlement");
+        this.bridge = Objects.requireNonNull(bridge, "bridge");
         this.onClosed = onClosed == null ? () -> {} : onClosed;
         syncDraftFromSession();
     }
@@ -185,6 +199,13 @@ public final class CoopTradeDialogPlugin implements InteractionDialogPlugin, Coo
 
     @Override
     public void close() {
+        if (!dismissed) {
+            // The engine closed the dialog (Escape handled by the dialog itself, a market screen taking
+            // the slot, a controller replaced): the partner must not be left holding a live trade that
+            // no longer exists here. localAbort answers with the ABORT frame and is a no-op once the
+            // session is already committed or cancelled, so this cannot double-send.
+            sendFrames(session.localAbort(localPlayerId, bridge, "dialog-closed"));
+        }
         dismissInternal(false);
     }
 
@@ -197,16 +218,37 @@ public final class CoopTradeDialogPlugin implements InteractionDialogPlugin, Coo
                 draftCargo.put(item.commodityId(), item.quantity());
             }
         }
+        draftShips.clear();
+        draftShips.addAll(mine.shipMemberIds());
     }
 
     private void captureScrollPosition() {
-        if (cargoListUi == null) {
+        savedCargoScrollY = scrollerOffset(cargoListUi, savedCargoScrollY);
+        savedShipScrollY = scrollerOffset(shipListUi, savedShipScrollY);
+    }
+
+    private static float scrollerOffset(TooltipMakerAPI ui, float fallback) {
+        if (ui == null) {
+            return fallback;
+        }
+        try {
+            ScrollPanelAPI scroller = ui.getExternalScroller();
+            if (scroller != null) {
+                return scroller.getYOffset();
+            }
+        } catch (Throwable ignored) {
+        }
+        return fallback;
+    }
+
+    private static void restoreScrollOffset(TooltipMakerAPI ui, float offset) {
+        if (ui == null || offset <= 0f) {
             return;
         }
         try {
-            ScrollPanelAPI scroller = cargoListUi.getExternalScroller();
+            ScrollPanelAPI scroller = ui.getExternalScroller();
             if (scroller != null) {
-                savedCargoScrollY = scroller.getYOffset();
+                scroller.setYOffset(offset);
             }
         } catch (Throwable ignored) {
         }
@@ -263,10 +305,15 @@ public final class CoopTradeDialogPlugin implements InteractionDialogPlugin, Coo
             float rightW = PANEL_W - pad * 2f - leftW - gap;
             float rightX = pad + leftW + gap;
 
-            // ---- 2. Left Column: Credits box + Cargo inventory ----
+            // ---- 2. Left Column: credits box, cargo inventory, then this fleet's ships ----
             float creditsBoxH = 104f;
+            float shipsBoxH = 174f;
+            float cargoY = bodyY + creditsBoxH + 6f;
+            float cargoH = Math.max(90f, bodyH - creditsBoxH - shipsBoxH - 12f);
             buildCreditsBox(panel, pad, bodyY, leftW, creditsBoxH, ownedCredits);
-            buildCargoList(panel, pad, bodyY + creditsBoxH + 6f, leftW, bodyH - creditsBoxH - 6f, ownedCargo);
+            buildCargoList(panel, pad, cargoY, leftW, cargoH, ownedCargo);
+            buildShipPicker(panel, pad, cargoY + cargoH + 6f, leftW,
+                    Math.max(96f, shipsBoxH - 6f));
 
             // ---- 3. Right Column: Live Two-Sided Trade Summary ----
             float halfH = (bodyH - 10f) * 0.5f;
@@ -404,15 +451,79 @@ public final class CoopTradeDialogPlugin implements InteractionDialogPlugin, Coo
         }
 
         panel.addUIElement(cargoListUi).inTL(x, y + 44f);
-        if (savedCargoScrollY > 0f) {
-            try {
-                ScrollPanelAPI scroller = cargoListUi.getExternalScroller();
-                if (scroller != null) {
-                    scroller.setYOffset(savedCargoScrollY);
-                }
-            } catch (Throwable ignored) {
+        restoreScrollOffset(cargoListUi, savedCargoScrollY);
+    }
+
+    /**
+     * Ship picker: this fleet's own ships, flagship / mothballed / fighter wings excluded, with a
+     * toggle per row. Selection rides in the offer as member ids <em>plus</em> a descriptor (variant,
+     * hull, name, hull fraction, CR), because the partner has no such member in its own game and has
+     * to rebuild the hull from its own spec store.
+     */
+    private void buildShipPicker(CustomPanelAPI panel, float x, float y, float w, float h) {
+        TooltipMakerAPI hdr = panel.createUIElement(w, 42f, false);
+        String counter = draftShips.size() + " / " + CoopTradeSession.MAX_TRANSFER_SHIPS;
+        hdr.addSectionHeading(
+                CoopUiLang.tr("Your Ships (send with the trade)", "Ваши корабли (передать в обмене)"),
+                TARGET_CYAN, new Color(16, 40, 56), Alignment.MID, 0f);
+
+        LabelAPI countLbl = hdr.addPara(counter, draftShips.isEmpty() ? MUTED : GOLD, 0f);
+        countLbl.setAlignment(Alignment.TR);
+        countLbl.getPosition().setSize(90f, 18f);
+        countLbl.getPosition().inTR(6f, 6f);
+        panel.addUIElement(hdr).inTL(x, y);
+
+        shipListUi = panel.createUIElement(w, Math.max(56f, h - 44f), true);
+        List<CoopTradeFleet.Ship> roster = offerableShips();
+        if (roster.isEmpty()) {
+            shipListUi.addPara(CoopUiLang.tr(
+                    "No ships can be offered: the flagship, mothballed hulls and fighter wings stay home.",
+                    "Нет кораблей для передачи: флагман, законсервированные и истребители не передаются."),
+                    MUTED, 10f);
+        } else {
+            RowForwardPlugin rowPlugin = new RowForwardPlugin();
+            float rowW = w - 18f;
+            for (CoopTradeFleet.Ship ship : roster) {
+                boolean selected = draftShips.contains(ship.memberId());
+                CustomPanelAPI rowPanel = panel.createCustomPanel(rowW, 24f, rowPlugin);
+                TooltipMakerAPI rowUi = rowPanel.createUIElement(rowW, 24f, false);
+                String name = ship.shipName().isBlank() ? ship.hullId() : ship.shipName();
+                addTableLabel(rowUi, trimCell(name, 26), selected ? HEADER_GREEN : BODY_TEXT,
+                        4f, 3f, 208f);
+                addTableLabel(rowUi, ship.hullId(), MUTED, 214f, 3f, 96f);
+                addTableLabel(rowUi, crLabel(ship.cr()), TARGET_CYAN, 312f, 3f, 54f);
+
+                boolean canAdd = selected || draftShips.size() < CoopTradeSession.MAX_TRANSFER_SHIPS;
+                String label = selected
+                        ? CoopUiLang.tr("Remove", "Убрать")
+                        : CoopUiLang.tr("Offer", "Отдать");
+                ButtonAPI btn = rowUi.addButton(label, BTN_SHIP_PREFIX + ship.memberId(),
+                        canAdd ? (selected ? WARN_AMBER : BTN_TEXT) : BTN_DISABLED_TEXT,
+                        canAdd ? (selected ? BTN_WARN_BG : BTN_BG) : BTN_DISABLED_BG,
+                        Alignment.MID, CutStyle.ALL, 90f, 20f, 0f);
+                btn.setEnabled(canAdd);
+                btn.getPosition().inTL(rowW - 96f, 2f);
+                rowPanel.addUIElement(rowUi).inTL(0f, 0f);
+                shipListUi.addCustom(rowPanel, 1f);
             }
         }
+        panel.addUIElement(shipListUi).inTL(x, y + 44f);
+        restoreScrollOffset(shipListUi, savedShipScrollY);
+    }
+
+    private static String crLabel(float cr) {
+        return "CR " + Math.round(cr * 100f) + "%";
+    }
+
+    /** The player's own roster minus everything a trade may not move. */
+    private static List<CoopTradeFleet.Ship> offerableShips() {
+        List<CoopTradeFleet.Ship> out = new ArrayList<>();
+        for (CoopTradeFleet.Ship ship : CoopTradeFleet.local().ships()) {
+            if (ship.offerable()) {
+                out.add(ship);
+            }
+        }
+        return out;
     }
 
     private static void addTableLabel(TooltipMakerAPI ui, String text, Color color,
@@ -420,6 +531,20 @@ public final class CoopTradeDialogPlugin implements InteractionDialogPlugin, Coo
         LabelAPI lbl = ui.addPara(text == null ? "" : text, color, 0f);
         lbl.getPosition().setSize(w, 18f);
         lbl.getPosition().inTL(x, y);
+    }
+
+    /** A ship's label on the wire is its own name, else the hull it was built from. */
+    static String shipDisplayName(CoopTradeSession.ShipTransfer ship) {
+        if (ship == null) {
+            return "";
+        }
+        if (!ship.shipName().isBlank()) {
+            return ship.shipName();
+        }
+        if (!ship.hullId().isBlank()) {
+            return ship.hullId();
+        }
+        return ship.variantId();
     }
 
     private static String trimCell(String s, int maxLen) {
@@ -475,6 +600,12 @@ public final class CoopTradeDialogPlugin implements InteractionDialogPlugin, Coo
             }
         }
 
+        for (CoopTradeSession.ShipTransfer ship : offer.ships()) {
+            String name = shipDisplayName(ship);
+            String line = CoopUiLang.tr("Ship: " + name, "Корабль: " + name);
+            card.addPara(line, 4f, BODY_TEXT, GOLD, name);
+        }
+
         if (empty) {
             card.addPara(isLocal
                     ? CoopUiLang.tr("Nothing offered yet (credits or cargo).",
@@ -511,7 +642,9 @@ public final class CoopTradeDialogPlugin implements InteractionDialogPlugin, Coo
         }
 
         String confirmLabel;
-        if (mine.confirmed()) {
+        if (session.state() == CoopTradeSession.State.READY) {
+            confirmLabel = CoopUiLang.tr("Both validated - applying...", "Оба проверили — применяем...");
+        } else if (mine.confirmed()) {
             confirmLabel = CoopUiLang.tr("Confirmed! Waiting for " + partnerName + "...",
                     "Подтверждено! Ждём " + partnerName + "...");
         } else if (bothLocked) {
@@ -568,6 +701,7 @@ public final class CoopTradeDialogPlugin implements InteractionDialogPlugin, Coo
             case BTN_CLEAR_ALL -> {
                 draftCredits = 0L;
                 draftCargo.clear();
+                draftShips.clear();
                 pushOffer();
                 rebuild();
             }
@@ -594,10 +728,10 @@ public final class CoopTradeDialogPlugin implements InteractionDialogPlugin, Coo
                 if (session.state() != CoopTradeSession.State.LOCKED) {
                     return;
                 }
-                if (session.confirm(localPlayerId, settlement)) {
-                    onSyncFrame.accept(CoopTradeSession.encodeOffer(
-                            session.tradeId(), localPlayerId, "CONFIRM", session.offerOf(localPlayerId)));
-                }
+                // Phase 1 + whatever the handshake decides locally (READY, or ABORT with a reason).
+                // Anything applied here would be half a trade: the commit happens only once both
+                // sides have validated their own half.
+                sendFrames(session.localConfirm(localPlayerId, bridge));
                 if (session.state() == CoopTradeSession.State.COMMITTED) {
                     notifyCommittedOnce();
                     dismissInternal(false);
@@ -605,7 +739,7 @@ public final class CoopTradeDialogPlugin implements InteractionDialogPlugin, Coo
                 }
                 if (session.state() == CoopTradeSession.State.CANCELLED) {
                     notifyCancelledOnce();
-                    dismissInternal(false);
+                    dismissInternal(true);
                     return;
                 }
                 rebuild();
@@ -614,6 +748,8 @@ public final class CoopTradeDialogPlugin implements InteractionDialogPlugin, Coo
             default -> {
                 if (id.startsWith(BTN_CARGO_PREFIX)) {
                     handleCargoButton(id.substring(BTN_CARGO_PREFIX.length()));
+                } else if (id.startsWith(BTN_SHIP_PREFIX)) {
+                    handleShipButton(id.substring(BTN_SHIP_PREFIX.length()));
                 }
             }
         }
@@ -664,6 +800,27 @@ public final class CoopTradeDialogPlugin implements InteractionDialogPlugin, Coo
         rebuild();
     }
 
+    /** Toggles one of this fleet's ships in and out of the offer, capped per side. */
+    private void handleShipButton(String memberId) {
+        if (memberId == null || memberId.isBlank()) {
+            return;
+        }
+        if (draftShips.contains(memberId)) {
+            draftShips.remove(memberId);
+        } else {
+            if (draftShips.size() >= CoopTradeSession.MAX_TRANSFER_SHIPS) {
+                inlineStatusMessage = CoopUiLang.tr(
+                        "At most " + CoopTradeSession.MAX_TRANSFER_SHIPS + " ships per trade.",
+                        "Не больше " + CoopTradeSession.MAX_TRANSFER_SHIPS + " кораблей за обмен.");
+                rebuild();
+                return;
+            }
+            draftShips.add(memberId);
+        }
+        pushOffer();
+        rebuild();
+    }
+
     private void clampDraftToOwned() {
         long ownedCredits = availableCredits();
         if (draftCredits > ownedCredits) {
@@ -680,11 +837,20 @@ public final class CoopTradeDialogPlugin implements InteractionDialogPlugin, Coo
                 draftCargo.put(id, max);
             }
         }
+        // A ship sold, scuttled or mothballed since it was picked must drop out of the offer.
+        Set<String> stillOfferable = new LinkedHashSet<>();
+        for (CoopTradeFleet.Ship ship : offerableShips()) {
+            stillOfferable.add(ship.memberId());
+        }
+        draftShips.retainAll(stillOfferable);
     }
 
     private boolean matchesCurrentOffer() {
         CoopTradeSession.Offer cur = session.offerOf(localPlayerId);
         if (cur.credits() != draftCredits) {
+            return false;
+        }
+        if (!cur.shipMemberIds().equals(new ArrayList<>(draftShips))) {
             return false;
         }
         List<CoopTradeSession.CargoItem> draftList = buildCargoList();
@@ -701,20 +867,57 @@ public final class CoopTradeDialogPlugin implements InteractionDialogPlugin, Coo
         return items;
     }
 
+    /**
+     * The selected ships as full descriptors, captured now from the live roster: the partner rebuilds
+     * each hull from these, and CR / hull damage must be the values at offer time rather than whatever
+     * the ship looked like when it was first clicked.
+     */
+    private List<CoopTradeSession.ShipTransfer> buildShipList() {
+        if (draftShips.isEmpty()) {
+            return List.of();
+        }
+        Map<String, CoopTradeFleet.Ship> byId = new HashMap<>();
+        for (CoopTradeFleet.Ship ship : offerableShips()) {
+            byId.put(ship.memberId(), ship);
+        }
+        List<CoopTradeSession.ShipTransfer> out = new ArrayList<>();
+        for (String id : draftShips) {
+            CoopTradeFleet.Ship ship = byId.get(id);
+            if (ship != null) {
+                out.add(ship.descriptor());
+                if (out.size() >= CoopTradeSession.MAX_TRANSFER_SHIPS) {
+                    break;
+                }
+            }
+        }
+        return out;
+    }
+
     private void pushOffer() {
-        session.updateOffer(localPlayerId, draftCredits, buildCargoList(), List.of());
-        onSyncFrame.accept(CoopTradeSession.encodeOffer(
-                session.tradeId(), localPlayerId, "OFFER", session.offerOf(localPlayerId)));
+        session.updateOfferDetailed(localPlayerId, draftCredits, buildCargoList(), buildShipList());
+        sendFrames(List.of(CoopTradeSession.encodeOffer(
+                session.tradeId(), localPlayerId, CoopTradeSession.ACTION_OFFER,
+                session.offerOf(localPlayerId))));
+    }
+
+    private void sendFrames(List<String> frames) {
+        if (frames == null) {
+            return;
+        }
+        for (String frame : frames) {
+            if (frame != null && !frame.isBlank()) {
+                onSyncFrame.accept(frame);
+            }
+        }
     }
 
     private void cancelByLocalUser() {
-        if (session.state() != CoopTradeSession.State.COMMITTED
-                && session.state() != CoopTradeSession.State.CANCELLED) {
-            session.cancel("player-cancelled");
-            onSyncFrame.accept(CoopTradeSession.encodeOffer(
-                    session.tradeId(), localPlayerId, "CANCEL", CoopTradeSession.Offer.EMPTY));
+        // localAbort answers with the ABORT frame the partner needs; without it the other side could
+        // still lock/confirm a trade that no longer exists here.
+        sendFrames(session.localAbort(localPlayerId, bridge, "player-cancelled"));
+        if (session.state() == CoopTradeSession.State.CANCELLED) {
+            notifyCancelledOnce();
         }
-        notifyCancelledOnce();
         dismissInternal(true);
     }
 
@@ -748,13 +951,21 @@ public final class CoopTradeDialogPlugin implements InteractionDialogPlugin, Coo
             return;
         }
         outcomeNotified = true;
+        String reason = session.cancelReason();
+        boolean failed = reason.startsWith("prepare-failed") || reason.startsWith("commit-failed");
+        String suffix = failed ? " (" + reason + ")" : "";
         CoopFeed.post(CoopUiLang.tr(
-                        "Trade with " + partnerName + " was cancelled.",
-                        "Обмен с " + partnerName + " отменён."),
+                        "Trade with " + partnerName + " was cancelled." + suffix,
+                        "Обмен с " + partnerName + " отменён." + suffix),
                 WARN_AMBER, CoopFeed.Severity.IMPORTANT);
     }
 
     private String headerStatusText(CoopTradeSession.Offer mine, CoopTradeSession.Offer theirs) {
+        if (session.state() == CoopTradeSession.State.READY) {
+            return CoopUiLang.tr(
+                    "Both sides validated the deal - applying it now...",
+                    "Обе стороны проверили обмен — применяем...");
+        }
         if (session.state() == CoopTradeSession.State.LOCKED) {
             if (mine.confirmed()) {
                 return CoopUiLang.tr(
