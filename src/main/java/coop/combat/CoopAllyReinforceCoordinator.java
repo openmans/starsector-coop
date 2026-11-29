@@ -24,11 +24,9 @@ import java.util.Objects;
  * <p>When a player opens a pre-battle encounter and a partner is in the same star system within
  * {@code coop.allyJoinRange}, the fighting side sends {@code ALLY_JOIN_OFFER}. The partner chooses:
  * <ul>
- *   <li>{@link JoinChoice#JOIN_TACTICAL} — join with their fleet and auto-open the live Tactical
- *       Map ({@code CoopTacticalMapDialogPlugin}) once combat starts so they command their ships.</li>
  *   <li>{@link JoinChoice#JOIN_LIVE_COMBAT} — join with their fleet and pilot a ship directly.</li>
- *   <li>{@link JoinChoice#JOIN_AI} — join with their fleet under AI officers without opening the
- *       tactical map.</li>
+ *   <li>{@link JoinChoice#JOIN_AI} — join with their fleet under AI officers and watch the battle as
+ *       an arena observer.</li>
  *   <li>{@link JoinChoice#DECLINE} — stay out of this battle.</li>
  * </ul>
  */
@@ -41,7 +39,6 @@ public final class CoopAllyReinforceCoordinator {
 
     public enum JoinChoice {
         JOIN_LIVE_COMBAT,
-        JOIN_TACTICAL,
         JOIN_AI,
         DECLINE;
 
@@ -123,7 +120,6 @@ public final class CoopAllyReinforceCoordinator {
     }
 
     private final Map<String, JoinOffer> outgoingOffers = new LinkedHashMap<>();
-    private boolean autoOpenTacticalMapPending;
     private boolean liveCombatRequested;
     private long nextOfferCounter;
 
@@ -248,25 +244,7 @@ public final class CoopAllyReinforceCoordinator {
 
     /** Records the local partner's choice when replying to an inbound {@link JoinOffer}. */
     public synchronized void noteLocalChoice(JoinChoice choice) {
-        autoOpenTacticalMapPending = (choice == JoinChoice.JOIN_TACTICAL);
         liveCombatRequested = (choice == JoinChoice.JOIN_LIVE_COMBAT);
-    }
-
-    /** Consumes the one-shot auto-open latch when remote combat begins. */
-    public synchronized boolean consumeAutoOpenTacticalMap() {
-        boolean v = autoOpenTacticalMapPending;
-        autoOpenTacticalMapPending = false;
-        return v;
-    }
-
-    /**
-     * Whether the one-shot "open the tactical map when combat starts" latch is still armed. The pump
-     * reads this before trying, and only consumes the latch once the open has actually been handed to
-     * the dialog arbiter — a consumed latch plus a refused request left the tactical joiner with no
-     * map and no second chance.
-     */
-    public synchronized boolean isAutoOpenTacticalMapPending() {
-        return autoOpenTacticalMapPending;
     }
 
     public synchronized boolean isLiveCombatRequested() {
@@ -274,13 +252,11 @@ public final class CoopAllyReinforceCoordinator {
     }
 
     public synchronized void clearBattleEnd() {
-        autoOpenTacticalMapPending = false;
         liveCombatRequested = false;
     }
 
     public synchronized void reset() {
         outgoingOffers.clear();
-        autoOpenTacticalMapPending = false;
         liveCombatRequested = false;
     }
 
@@ -372,9 +348,14 @@ public final class CoopAllyReinforceCoordinator {
         }
         try {
             String rawChoice = f.get(2).trim();
-            JoinChoice choice = "JOIN_WINGMAN".equals(rawChoice)
-                    ? JoinChoice.JOIN_LIVE_COMBAT
-                    : JoinChoice.valueOf(rawChoice);
+            // Legacy wire words: a pre-R5 peer still says JOIN_WINGMAN for live piloting, and a peer
+            // from the removed tactical-map build says JOIN_TACTICAL. The map no longer exists, so
+            // that choice degrades to the AI-ally observer join: the fleet still enters the fight.
+            JoinChoice choice = switch (rawChoice) {
+                case "JOIN_WINGMAN" -> JoinChoice.JOIN_LIVE_COMBAT;
+                case "JOIN_TACTICAL" -> JoinChoice.JOIN_AI;
+                default -> JoinChoice.valueOf(rawChoice);
+            };
             return new JoinReply(f.get(0), f.get(1), choice);
         } catch (IllegalArgumentException ex) {
             return null;

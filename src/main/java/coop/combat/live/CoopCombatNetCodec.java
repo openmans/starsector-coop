@@ -42,6 +42,8 @@ public final class CoopCombatNetCodec {
     public static final int CMD_PULL_FIGHTERS = 1 << 13;
     public static final int CMD_SHIELD_DESIRED_ON = 1 << 14;
     public static final int CMD_SHIELD_HAS_DESIRED = 1 << 15;
+    /** Shift held: the hull turns toward the mouse and accelerates when roughly aligned. */
+    public static final int CMD_FOLLOW_CURSOR = 1 << 16;
 
     // ---- ShipStateSample flags ----
     public static final int FLAG_SHIELD_ON = 1 << 0;
@@ -76,12 +78,21 @@ public final class CoopCombatNetCodec {
 
     public record CombatInit(String battleId, float mapWidth, float mapHeight,
                              String authorityName, String partnerPlayerId,
-                             int initialPilotNetId, List<ObjectiveInit> objectives) {
+                             int initialPilotNetId, List<ObjectiveInit> objectives,
+                             boolean observer) {
         public CombatInit {
             battleId = safe(battleId);
             authorityName = safe(authorityName);
             partnerPlayerId = safe(partnerPlayerId);
             objectives = objectives == null ? List.of() : List.copyOf(objectives);
+        }
+
+        /** Pre-observer shape: a client that gets a pilot seat and no observer flag. */
+        public CombatInit(String battleId, float mapWidth, float mapHeight,
+                          String authorityName, String partnerPlayerId,
+                          int initialPilotNetId, List<ObjectiveInit> objectives) {
+            this(battleId, mapWidth, mapHeight, authorityName, partnerPlayerId,
+                    initialPilotNetId, objectives, false);
         }
     }
 
@@ -240,6 +251,11 @@ public final class CoopCombatNetCodec {
                 .append(CoopDelimited.field(init.authorityName())).append('|')
                 .append(CoopDelimited.field(init.partnerPlayerId())).append('|')
                 .append(init.initialPilotNetId());
+        // Observer is a trailing flag, written only when true. A seated INIT therefore stays
+        // byte-for-byte the pre-observer frame, and an old peer reading this one ignores the field.
+        if (init.observer()) {
+            sb.append("|1");
+        }
         for (ObjectiveInit o : init.objectives()) {
             sb.append("\nO|")
                     .append(CoopDelimited.field(o.id())).append('|')
@@ -261,6 +277,7 @@ public final class CoopCombatNetCodec {
         String authName = "";
         String partnerId = "";
         int pilotNetId = 0;
+        boolean observer = false;
         boolean header = false;
         List<ObjectiveInit> objs = new ArrayList<>();
         for (String line : body.split("\n")) {
@@ -276,13 +293,16 @@ public final class CoopCombatNetCodec {
                 authName = f.get(4);
                 partnerId = f.get(5);
                 pilotNetId = parseInt(f.get(6), 0);
+                // Tolerant: an old frame has no eighth field at all, which means "not an observer".
+                observer = f.size() >= 8 && "1".equals(f.get(7).trim());
             } else if ("O".equals(f.get(0)) && f.size() >= 6) {
                 objs.add(new ObjectiveInit(f.get(1), f.get(2),
                         parseFloat(f.get(3), 0f), parseFloat(f.get(4), 0f),
                         parseInt(f.get(5), 100)));
             }
         }
-        return header ? new CombatInit(battleId, mapW, mapH, authName, partnerId, pilotNetId, objs) : null;
+        return header ? new CombatInit(battleId, mapW, mapH, authName, partnerId,
+                pilotNetId, objs, observer) : null;
     }
 
     // ---- COMBAT_SPAWN ---------------------------------------------------------------------------

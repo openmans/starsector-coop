@@ -19,9 +19,8 @@ import java.util.function.Consumer;
  * Interactive partner reinforcement prompt opened when a partner engages a hostile fleet within
  * {@code coop.allyJoinRange} (up to 3,000+ su). Lets the player choose between:
  * <ul>
- *   <li>Tactical Map command mode (joins with fleet + auto-opens the live tactical map)</li>
  *   <li>Direct ship piloting (live combat, host-authoritative ships)</li>
- *   <li>AI ally only (joins with fleet, stays on campaign view)</li>
+ *   <li>AI ally + observer arena (the fleet joins under AI officers; the player watches the battle)</li>
  *   <li>Decline (stay out of this battle)</li>
  * </ul>
  */
@@ -64,20 +63,19 @@ public final class CoopAllyJoinDialogPlugin implements InteractionDialogPlugin, 
                 "Выберите, как ваш флот примет участие в этом бою:"), Misc.getGrayColor());
         text.addPara(CoopUiLang.tr(
                 "Live piloting puts you in one ship: your other ships are flown by the AI on the"
-                        + " fighting side. To command your own ships, take the Tactical Map option.",
+                        + " fighting side. The AI-ally option sends your whole fleet and lets you"
+                        + " watch the battle as an observer.",
                 "Живое пилотирование — это один ваш корабль: остальными управляет ИИ на стороне"
-                        + " боя. Чтобы командовать своими кораблями, выберите вариант с Тактической"
-                        + " картой."), Misc.getGrayColor());
+                        + " боя. Вариант с ИИ-союзником отправляет весь ваш флот, а вы смотрите бой"
+                        + " наблюдателем."), Misc.getGrayColor());
 
         opts.addOption(CoopUiLang.tr(
                 "Fly one ship with your partner — live piloting (your fleet stays AI)",
                 "Летать одним кораблём вместе с напарником — живое пилотирование"
                         + " (флотом управляет ИИ)"), JoinChoice.JOIN_LIVE_COMBAT);
-        opts.addOption(CoopUiLang.tr("Send your fleet and open the Tactical Map (command your ships)",
-                "Отправить флот и открыть Тактическую карту (командовать своими кораблями)"),
-                JoinChoice.JOIN_TACTICAL);
-        opts.addOption(CoopUiLang.tr("Send your fleet as an AI ally (no piloting)",
-                "Отправить флот как ИИ-союзника (без пилотирования)"), JoinChoice.JOIN_AI);
+        opts.addOption(CoopUiLang.tr(
+                "Send your fleet as an AI ally and watch the battle as an observer",
+                "Отправить флот как ИИ-союзника и смотреть бой наблюдателем"), JoinChoice.JOIN_AI);
         opts.addOption(CoopUiLang.tr("Decline (stay out of this battle)",
                 "Отказаться (не участвовать в бою)"), JoinChoice.DECLINE);
     }

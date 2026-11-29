@@ -154,9 +154,8 @@ toggle too).
   and the Phase 20.4 abuse limits.
 - `CoopNetPump` - the `EveryFrameScript` that drives everything: 13,480 lines at 0.2.31, the frame order above.
 - `CoopNetPumpInstaller` - installs it as a transient script.
-- `CoopMessages` - the `Type` enum (115 constants, including `FF_INTENT`, `BOUNTY_SET`,
-  `BATTLE_ORDER`, `BATTLE_ORDER_ACK`), the envelope codec, datagram header parse,
-  `isReliableOneShot`, `wireToken`, `MAX_DATAGRAM_CHUNKS`.
+- `CoopMessages` - the `Type` enum (including `FF_INTENT` and `BOUNTY_SET`), the envelope codec,
+  datagram header parse, `isReliableOneShot`, `wireToken`, `MAX_DATAGRAM_CHUNKS`.
 - `CoopPeerLink` - everything known about one peer: TCP channel, half-written frame, inbound
   assembly, validated send address, watermarks.
 - `CoopPortMapper` + `CoopSsdpMessages` / `CoopUpnpDescriptor` / `CoopUpnpSoap` / `CoopUpnpXml` /
@@ -656,7 +655,6 @@ game's own `vmparams` do, because XStream 1.4.10 reflects into `java.base` durin
 | `docs/COOP_MP_IMPLEMENTATION_PLAN_V1.md` | the phase ledger and every agreed decision. **Canonical for status** - when it and a phase's checkboxes disagree, the ledger wins |
 | `docs/starsector-runtime-limitations.md` | engine and sandbox facts plus accepted divergences; current facts only, entries are deleted when their fix lands |
 | `docs/PHASE20_SPIKE_RESULTS.md` | the measured networking spike results: UPnP and NAT-PMP against the real router, dual-stack IPv6 binds, a session across the real Internet |
-| `docs/PHASE22_TACTICAL_FEASIBILITY.md` | the 2026-09-05 source pass on tactical orders over joined ships |
 | `docs/roadmap.html` | **generated** from `roadmap.data.json` + the ledger by `roadmap_gen.js`; never hand-edited |
 | `docs/player/INSTALL.md` | install, plus "Every setting" with defaults for every `coop.*` property |
 | `docs/player/CONNECT.md` | the player-facing networking guide |

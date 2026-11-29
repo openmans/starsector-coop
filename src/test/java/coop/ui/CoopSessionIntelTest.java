@@ -272,7 +272,7 @@ class CoopSessionIntelTest {
         assertTrue(page.headings.contains("Помощь"), page.headings.toString());
         assertTrue(page.paras.stream().anyMatch(line -> line.contains("F7") && line.contains("хост")),
                 "the RU list is the one drawn: " + page.paras);
-        assertTrue(page.paras.stream().anyMatch(line -> line.contains("Тактическая карта")));
+        assertTrue(page.paras.stream().anyMatch(line -> line.contains("наблюдателем")));
     }
 
     /**

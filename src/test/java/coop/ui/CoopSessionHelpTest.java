@@ -63,7 +63,7 @@ class CoopSessionHelpTest {
         assertTrue(all.contains("F8"), "chat key: " + all);
         assertTrue(all.contains("F11"), "the log marker key: " + all);
         assertTrue(all.contains("COOP-MARK"), "what F11 actually writes: " + all);
-        assertTrue(all.contains("Tactical Map"), "how to open the tactical map: " + all);
+        assertTrue(all.contains("observer"), "the AI-ally observer join: " + all);
         assertTrue(all.contains("Kick"), "where the kick control is: " + all);
         assertTrue(all.contains("starsector.log"), "the file a bug report needs: " + all);
         assertTrue(all.contains("Bug report"), "the launcher's one-click pack: " + all);
@@ -84,7 +84,7 @@ class CoopSessionHelpTest {
         assertTrue(all.contains("F7") && all.contains("F8") && all.contains("F11"),
                 "keys are not translated: " + all);
         assertTrue(all.contains("COOP-MARK"), all);
-        assertTrue(all.contains("Тактическая карта"), "the tactical map button: " + all);
+        assertTrue(all.contains("наблюдателем"), "the observer join: " + all);
         assertTrue(all.contains("Выгнать"), "the kick control: " + all);
         assertTrue(all.contains("starsector.log"), all);
         assertTrue(all.contains("Bug report"), "the launcher button keeps its English name: " + all);

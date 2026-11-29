@@ -9,22 +9,22 @@ import java.util.Locale;
 import java.util.Objects;
 
 /**
- * Snapshot of a coop battle as seen by the <em>engaging</em> client, plus its codec (Phase 14 +
- * Phase 22 tactical-map extension).
+ * Snapshot of a coop battle as seen by the <em>engaging</em> client, plus its codec (Phase 14, with
+ * the battle-position fields added in Phase 22).
  *
  * <p>Format lines:
  * <ul>
  *   <li>{@code S|shipId|hullId|name|enemy|hull|flux|state[|x|y|facing|cr|ally|assignment|retreating]}</li>
  *   <li>{@code K|killFeedEntry}</li>
- *   <li>{@code O|id|type|name|owner|x|y} (Phase 22 battle objectives)</li>
- *   <li>{@code B|width|height|paused} (Phase 22 map bounds and tactical pause state)</li>
+ *   <li>{@code O|id|type|name|owner|x|y} (battle objectives)</li>
+ *   <li>{@code B|width|height|paused} (map bounds and battle pause state)</li>
  * </ul>
  */
 public record CoopBattleStatus(String battleId, long statusSeq, long elapsedMillis,
                                List<ShipRecord> ships, List<String> killFeed,
                                List<ObjectiveRecord> objectives, MapBounds bounds) {
 
-    /** Per-ship liveness as the spectator panel / tactical map renders it. */
+    /** Per-ship liveness as the battle status and the survivor line read it. */
     public enum ShipState {
         ALIVE,
         DISABLED,
@@ -50,7 +50,7 @@ public record CoopBattleStatus(String battleId, long statusSeq, long elapsedMill
             assignment = CoopDelimited.normalize(assignment);
         }
 
-        /** Phase 14 compatibility constructor (no tactical coordinates). */
+        /** Phase 14 compatibility constructor (no world coordinates). */
         public ShipRecord(String shipId, String hullId, String name, boolean enemy,
                           float hullFraction, float fluxLevel, ShipState state) {
             this(shipId, hullId, name, enemy, hullFraction, fluxLevel, state,
@@ -58,7 +58,7 @@ public record CoopBattleStatus(String battleId, long statusSeq, long elapsedMill
         }
     }
 
-    /** Phase 22 battle objective (nav buoy, sensor array, comm relay). */
+    /** Battle objective (nav buoy, sensor array, comm relay). */
     public record ObjectiveRecord(String id, String type, String name, int owner, float x, float y) {
         public ObjectiveRecord {
             id = CoopDelimited.normalize(id);
@@ -67,7 +67,7 @@ public record CoopBattleStatus(String battleId, long statusSeq, long elapsedMill
         }
     }
 
-    /** Phase 22 combat map bounds and tactical-pause flag. */
+    /** Combat map bounds and battle-pause flag. */
     public record MapBounds(float width, float height, boolean paused) {
         public static final MapBounds DEFAULT = new MapBounds(14_000f, 14_000f, false);
 

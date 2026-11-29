@@ -39,7 +39,7 @@ class CoopAllyReinforceAndCommTest {
     }
 
     @Test
-    void offerAndReplyRoundTripForTacticalLiveCombatAiAndDeclineChoices() {
+    void offerAndReplyRoundTripForLiveCombatAiAndDeclineChoices() {
         CoopAllyReinforceCoordinator coord = new CoopAllyReinforceCoordinator();
         CoopAllyReinforceCoordinator.JoinOffer offer = coord.createOffer(
                 "host-1", "Captain Rex", "Pirate Armada", 2450.4f, 50_000L);
@@ -64,21 +64,26 @@ class CoopAllyReinforceAndCommTest {
                     choice.joinsBattle());
         }
 
-        // Auto-open tactical map latch works only for JOIN_TACTICAL
-        coord.noteLocalChoice(CoopAllyReinforceCoordinator.JoinChoice.JOIN_TACTICAL);
-        assertTrue(coord.consumeAutoOpenTacticalMap());
-        assertFalse(coord.consumeAutoOpenTacticalMap(), "one-shot consume");
-
         coord.noteLocalChoice(CoopAllyReinforceCoordinator.JoinChoice.JOIN_LIVE_COMBAT);
-        assertFalse(coord.consumeAutoOpenTacticalMap());
         assertTrue(coord.isLiveCombatRequested());
 
         coord.noteLocalChoice(CoopAllyReinforceCoordinator.JoinChoice.JOIN_AI);
-        assertFalse(coord.consumeAutoOpenTacticalMap());
-        assertFalse(coord.isLiveCombatRequested());
+        assertFalse(coord.isLiveCombatRequested(),
+                "JOIN_AI is the observer join: the fleet is AI-flown and there is no pilot seat");
 
         assertNotNull(coord.consumeOutgoingOffer(offer.offerId()));
         assertNull(coord.consumeOutgoingOffer(offer.offerId()));
+    }
+
+    /** A peer from the removed tactical-map build said JOIN_TACTICAL; the fleet still joins. */
+    @Test
+    void aLegacyTacticalChoiceDegradesToTheAiObserverJoin() {
+        CoopAllyReinforceCoordinator.JoinReply reply = CoopAllyReinforceCoordinator.decodeReply(
+                "ally-offer-1-5|guest-1|JOIN_TACTICAL");
+
+        assertNotNull(reply);
+        assertEquals(CoopAllyReinforceCoordinator.JoinChoice.JOIN_AI, reply.choice(),
+                "the old choice must not fail the decode or drop the join");
     }
 
     /** R5-2 M3: the fan-out that used to stop at the first mirror fleet. */
@@ -144,10 +149,9 @@ class CoopAllyReinforceAndCommTest {
     }
 
     @Test
-    void dialogArbiterPrioritizesAllyJoinAboveTacticalChatAndTrade() {
+    void dialogArbiterPrioritizesAllyJoinAboveChatAndTrade() {
         assertTrue(CoopDialogArbiter.RECONNECT.outranks(CoopDialogArbiter.ALLY_JOIN));
         assertTrue(CoopDialogArbiter.LOBBY.outranks(CoopDialogArbiter.ALLY_JOIN));
-        assertTrue(CoopDialogArbiter.ALLY_JOIN.outranks(CoopDialogArbiter.TACTICAL_MAP));
         assertTrue(CoopDialogArbiter.ALLY_JOIN.outranks(CoopDialogArbiter.CHAT));
         assertTrue(CoopDialogArbiter.ALLY_JOIN.outranks(CoopDialogArbiter.TRADE));
     }

@@ -17,8 +17,8 @@ import java.util.List;
 /**
  * Captures real-time local piloting inputs on the joining partner's combat client (LWJGL keyboard,
  * mouse buttons, world-space mouse aim via {@link ViewportAPI}, weapon group selection, autofire
- * toggles, ship-switch key {@code F8}/{@code ]}/{@code [}, and synchronized combat pause
- * {@code Space}).
+ * toggles, ship-switch key {@code F8}/{@code ]}/{@code [}, synchronized combat pause {@code Space},
+ * and the vanilla Shift follow-the-cursor modifier).
  */
 public final class CoopCombatInputCapture {
 
@@ -170,8 +170,13 @@ public final class CoopCombatInputCapture {
 
         int mask = 0;
         if (!inCommandUi && pilotedShip != null && pilotedShip.isAlive() && !pilotedShip.isHulk()) {
-            boolean strafeHeld = safeKeyDown(Keyboard.KEY_LSHIFT) || safeKeyDown(Keyboard.KEY_RSHIFT)
-                    || (ui != null && ui.isStrafeToggledOn());
+            boolean shiftHeld = safeKeyDown(Keyboard.KEY_LSHIFT) || safeKeyDown(Keyboard.KEY_RSHIFT);
+            boolean strafeHeld = shiftHeld || (ui != null && ui.isStrafeToggledOn());
+            // Starsector's Shift is "follow the cursor": the authority turns the hull toward the
+            // mouse target and accelerates once it is roughly pointed there.
+            if (shiftHeld) {
+                mask |= CoopCombatNetCodec.CMD_FOLLOW_CURSOR;
+            }
 
             if (safeKeyDown(Keyboard.KEY_W) || safeKeyDown(Keyboard.KEY_UP)) {
                 mask |= CoopCombatNetCodec.CMD_ACCEL;
@@ -218,17 +223,10 @@ public final class CoopCombatInputCapture {
                     mask |= CoopCombatNetCodec.CMD_SHIELD_DESIRED_ON;
                 }
             } else {
-                // Vanilla raises the shield on the right mouse button, but a pilot's hands expect
-                // Shift to do it (the 2026-11-29 report: "shift does nothing, plain presses and
-                // firing work"). Both are honoured: Shift holds the shield up, right click toggles.
-                boolean shiftHeld = safeKeyDown(Keyboard.KEY_LSHIFT)
-                        || safeKeyDown(Keyboard.KEY_RSHIFT);
-                if (shiftHeld) {
-                    if (!desiredShieldOn) {
-                        lastLocalShieldClickAtMillis = nowMillis;
-                    }
-                    desiredShieldOn = true;
-                } else if (rmbClicked) {
+                // Shield stays on the right mouse button, exactly as in vanilla. Shift is NOT the
+                // shield: in Starsector it is "follow the cursor", and it is captured as its own
+                // command bit below.
+                if (rmbClicked) {
                     desiredShieldOn = !desiredShieldOn;
                     lastLocalShieldClickAtMillis = nowMillis;
                 }

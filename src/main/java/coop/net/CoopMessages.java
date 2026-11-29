@@ -109,10 +109,6 @@ public final class CoopMessages {
         BATTLE_STATUS,
         BATTLE_END,
         BATTLE_RESULT,
-        /** Phase 22: partner &rarr; fighting side tactical order for an owned allied ship. */
-        BATTLE_ORDER,
-        /** Phase 22: fighting side &rarr; partner acknowledgement for {@code BATTLE_ORDER}. */
-        BATTLE_ORDER_ACK,
         ENGAGE_GUEST,
         DIALOG_BEGIN,
         GUEST_SNAPSHOT,
@@ -511,7 +507,7 @@ public final class CoopMessages {
                   INTERACTION_CLAIM, INTERACTION_ACCEPT, INTERACTION_REJECT, INTERACTION_RELEASE,
                   ABILITY_ACTIVATE, DIALOG_BEGIN,
                   BATTLE_BEGIN, BATTLE_STATUS, BATTLE_END, BATTLE_RESULT,
-                  BATTLE_ORDER, BATTLE_ORDER_ACK, ENGAGE_GUEST, ALLY_JOIN_OFFER, ALLY_JOIN_REPLY,
+                  ENGAGE_GUEST, ALLY_JOIN_OFFER, ALLY_JOIN_REPLY,
                   // The answer to one already-answered invitation: it describes a battle that has
                   // either started or ended, so a replay on a later socket would name a fight
                   // nobody can join any more. The guest's dialog is the only consumer.
@@ -965,35 +961,6 @@ public final class CoopMessages {
     public static Message bountySet(String sessionId, long seq, long sentAtMillis, String body) {
         return new Message(Type.BOUNTY_SET, requireText(sessionId, "sessionId"), seq, sentAtMillis,
                 "{\"body\":\"" + escapeJson(body == null ? "" : body) + "\"}");
-    }
-
-    /** Phase 22 partner&rarr;fighting-side tactical order for a joined allied ship. */
-    public static Message battleOrder(String sessionId, long seq, long sentAtMillis,
-                                      String orderId, String battleId, String shipId, String kind,
-                                      String targetId, float targetX, float targetY,
-                                      boolean directRetreat) {
-        return new Message(Type.BATTLE_ORDER, requireText(sessionId, "sessionId"), seq, sentAtMillis,
-                "{\"orderId\":\"" + escapeJson(orderId == null ? "" : orderId) + "\","
-                        + "\"battleId\":\"" + escapeJson(battleId == null ? "" : battleId) + "\","
-                        + "\"shipId\":\"" + escapeJson(shipId == null ? "" : shipId) + "\","
-                        + "\"kind\":\"" + escapeJson(kind == null ? "CANCEL" : kind) + "\","
-                        + "\"targetId\":\"" + escapeJson(targetId == null ? "" : targetId) + "\","
-                        + "\"targetX\":\"" + targetX + "\","
-                        + "\"targetY\":\"" + targetY + "\","
-                        + "\"directRetreat\":\"" + directRetreat + "\"}");
-    }
-
-    /** Phase 22 fighting-side&rarr;partner acknowledgement for a {@code BATTLE_ORDER}. */
-    public static Message battleOrderAck(String sessionId, long seq, long sentAtMillis,
-                                         String orderId, String battleId, String shipId,
-                                         boolean accepted, String activeAssignment, String reason) {
-        return new Message(Type.BATTLE_ORDER_ACK, requireText(sessionId, "sessionId"), seq, sentAtMillis,
-                "{\"orderId\":\"" + escapeJson(orderId == null ? "" : orderId) + "\","
-                        + "\"battleId\":\"" + escapeJson(battleId == null ? "" : battleId) + "\","
-                        + "\"shipId\":\"" + escapeJson(shipId == null ? "" : shipId) + "\","
-                        + "\"accepted\":\"" + accepted + "\","
-                        + "\"activeAssignment\":\"" + escapeJson(activeAssignment == null ? "" : activeAssignment) + "\","
-                        + "\"reason\":\"" + escapeJson(reason == null ? "" : reason) + "\"}");
     }
 
     public static Message interactionClaim(String sessionId, long seq, long sentAtMillis,

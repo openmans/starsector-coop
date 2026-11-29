@@ -60,7 +60,7 @@ class CoopBattleStatusTest {
 
     @Test
     void unknownRecordTypesAndExtraFieldsAreIgnored() {
-        // Forward compatibility for Phase 22's tactical map: optional position fields appended to an
+        // Forward compatibility: optional position fields appended to an
         // S line, and whole new record types, must not break an older decoder.
         String body = "S|s1|lasher|Lasher|1|0.5|0.25|ALIVE|123.0|456.0|90.0\nP|s1|123|456\nK|boom";
 

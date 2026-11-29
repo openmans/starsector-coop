@@ -357,8 +357,8 @@ public final class CoopOptionsRegistry {
                 "Phase 28 (Phase 11 lever)", "next screen open/close", ApplyBoundary.NEXT_SCREEN_TOGGLE,
                 "true is exact Phase 11 behaviour: the world stops while a guest browses the vanilla"
                         + " auto-pause screens (fleet/character/refit/cargo/intel/outposts). The"
-                        + " campaign map is never a pause, and neither are the coop's own Tactical Map"
-                        + " and chat dialogs - those are views onto a world that keeps running. false lets"
+                        + " campaign map is never a pause, and neither is the coop chat dialog"
+                        + " - that is a view onto a world that keeps running. false lets"
                         + " the world keep running - your partner reads while time passes. Does NOT"
                         + " touch the two hardwired pause intents: interaction dialogs (the market"
                         + " open-snapshot model trades against open-time state, so that pause is"
@@ -375,7 +375,7 @@ public final class CoopOptionsRegistry {
                 "immediately", ApplyBoundary.IMMEDIATE,
                 "Maximum distance in space units (700..10000 su, default 3000) at which a partner"
                         + " in the same star system is offered to join a player's battle as an ally"
-                        + " (tactical map or AI) without enlarging NPC enemy join range."));
+                        + " (AI-flown fleet with an observer view) without enlarging NPC enemy join range."));
         options.add(enumOption(LOOT_SPLIT, Tier.POLICY, "equal", List.of("equal", "pilot-keeps"),
                 "Phase 22", "next battle result", ApplyBoundary.NEXT_BATTLE_RESULT,
                 "How salvage credit value from a battle joined by an ally is divided:"

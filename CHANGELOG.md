@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.46 (no tactical map, an observer seat that works, five command points, Shift follows the cursor)
+
+- **The tactical map is gone.** `CoopBattleOrder`, `CoopTacticalMapPanel`, `CoopTacticalMapDialogPlugin`,
+  the `JOIN_TACTICAL` choice, the `BATTLE_ORDER`/`BATTLE_ORDER_ACK` messages, the dialog-arbiter entry,
+  the auto-open latch, the intel button and every mention in the player docs and the help list were
+  deleted rather than stubbed. A pre-0.2.46 partner that still sends `JOIN_TACTICAL` now degrades to
+  the AI-ally path, so an old guest cannot lose its fleet.
+- **"Send your fleet as an AI ally" is now a real spectator seat.** The fleet joins and fights under
+  AI, the guest's arena opens with `observer=true` and no seat, the camera follows the live ships, the
+  HUD says it is watching, and no input (not even pause or chat) is forwarded. A seat-less INIT
+  *without* the observer flag still waits for a real seat, as 0.2.45 established.
+- **Five command points instead of zero.** The client arena's placeholder fleet had no commander, so
+  the engine computed zero CP. It now takes the player's own person as commander (`getPlayerPerson()`,
+  so CP follow the real skills) with a five-point fallback on the commander's stat.
+- **Shift follows the cursor again.** 0.2.45 wrongly bound Shift to the shield; the shield stays on the
+  right mouse button as in vanilla, and Shift now sends a follow-cursor intent: the hull turns toward
+  the pointer (turn command above 5 degrees of error) and thrusts once it is within 45 degrees.
+- Tests: 4 977 total, 0 failures (8 tactical-map tests removed, 10 added for the observer seat, the
+  follow-cursor geometry and the observer field on the wire).
+
 ## 0.2.45 (the seat, the shield, and whose battle this is)
 
 - **A seat-less battle is never opened.** A `COMBAT_INIT` whose pilot seat is zero used to launch the

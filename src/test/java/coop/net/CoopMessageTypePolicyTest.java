@@ -62,7 +62,6 @@ class CoopMessageTypePolicyTest {
             CoopMessages.Type.STORM_SET, CoopMessages.Type.STORM_GRID, CoopMessages.Type.STORM_CONTROL,
             CoopMessages.Type.BATTLE_BEGIN, CoopMessages.Type.BATTLE_STATUS,
             CoopMessages.Type.BATTLE_END, CoopMessages.Type.BATTLE_RESULT,
-            CoopMessages.Type.BATTLE_ORDER, CoopMessages.Type.BATTLE_ORDER_ACK,
             CoopMessages.Type.ENGAGE_GUEST, CoopMessages.Type.DIALOG_BEGIN,
             CoopMessages.Type.GUEST_SNAPSHOT, CoopMessages.Type.SAVE_CHECKPOINT,
             CoopMessages.Type.RESPAWN_PLAYER, CoopMessages.Type.PING, CoopMessages.Type.PONG,

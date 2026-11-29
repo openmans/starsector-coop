@@ -72,6 +72,11 @@ public final class CoopLiveCombatSession {
      * pre-R5 1:1 case, where every event is implicitly for the partner.
      */
     private String localPlayerId = "";
+    /**
+     * Client-side observer mode, from {@code COMBAT_INIT.observer}. The arena still opens and streams
+     * the whole battle, but there is no pilot seat to take and no input to send: the player watches.
+     */
+    private boolean observerClientMode;
 
     // Pause synchronization
     /** What actually arrived, by message type. Zeroes are as informative as counts: they say
@@ -129,6 +134,12 @@ public final class CoopLiveCombatSession {
      */
     private final Set<String> clientPlayerIds = new LinkedHashSet<>();
 
+    /**
+     * Clients that joined as observers: their fleet fights under the AI on the authority's side, and
+     * their arena is a camera, not a cockpit. An observer is never picked for a pilot seat.
+     */
+    private final Set<String> observerPlayerIds = new LinkedHashSet<>();
+
     // Per-ship desired pilot assignment map (partnerPlayerId -> netId)
     private final Map<String, Integer> pilotShipByPlayer = new HashMap<>();
 
@@ -153,6 +164,8 @@ public final class CoopLiveCombatSession {
         String previousPartner = this.partnerPlayerId;
         this.partnerPlayerId = partnerId == null ? "" : partnerId.trim();
         this.partnerDisplayName = partnerName == null || partnerName.isBlank() ? "Partner" : partnerName.trim();
+        // A re-arm as a pilot overrides an earlier observer arm for the same player.
+        observerPlayerIds.remove(this.partnerPlayerId);
         // Keep the client set and the single partner field in step: a re-arm for a different guest
         // must not leave the previous one listed as a live client.
         if (!previousPartner.isEmpty() && !previousPartner.equals(this.partnerPlayerId)) {
@@ -175,6 +188,8 @@ public final class CoopLiveCombatSession {
         if (id.isEmpty()) {
             return false;
         }
+        // A re-arm as a pilot overrides an earlier observer arm for the same player.
+        observerPlayerIds.remove(id);
         boolean added = clientPlayerIds.add(id);
         // The 1:1 view must always point at somebody who is actually in this battle: a stale
         // partner id would send every unaddressed frame to a client that already left.
@@ -185,6 +200,43 @@ public final class CoopLiveCombatSession {
         }
         this.liveCombatRequestedForNextBattle = true;
         return added;
+    }
+
+    /**
+     * Arms one client as an arena observer: its mirror fleet joins the authority's battle as an AI
+     * ally, and the client opens the puppet arena with {@code observer=true} and no seat. Registering
+     * it through the same roster as a pilot is what makes the existing INIT/stream plumbing reach it;
+     * {@link #observerPlayerIds} is the one thing the authority consults so it is never seated.
+     */
+    public synchronized boolean armObserverForClient(String playerId, String displayName) {
+        String id = playerId == null ? "" : playerId.trim();
+        if (id.isEmpty()) {
+            return false;
+        }
+        observerPlayerIds.add(id);
+        boolean added = clientPlayerIds.add(id);
+        if (partnerPlayerId.isEmpty() || !clientPlayerIds.contains(partnerPlayerId)) {
+            partnerPlayerId = id;
+            partnerDisplayName = displayName == null || displayName.isBlank()
+                    ? "Partner" : displayName.trim();
+        }
+        this.liveCombatRequestedForNextBattle = true;
+        return added;
+    }
+
+    /** Authority-side: whether {@code playerId} joined as an observer and must never be seated. */
+    public synchronized boolean isObserverPlayer(String playerId) {
+        return observerPlayerIds.contains(playerId == null ? "" : playerId.trim());
+    }
+
+    /** Immutable snapshot of the observer roster, in registration order. */
+    public synchronized Set<String> observers() {
+        return Collections.unmodifiableSet(new LinkedHashSet<>(observerPlayerIds));
+    }
+
+    /** Client-side: this arena was opened by an {@code observer=true} INIT. */
+    public synchronized boolean isObserverClient() {
+        return role == Role.CLIENT && observerClientMode;
     }
 
     /**
@@ -231,6 +283,7 @@ public final class CoopLiveCombatSession {
         latestInputAtMillisByPlayer.remove(id);
         lastAcceptedInputSeqByPlayer.remove(id);
         ownedShipNetIdsByPlayer.remove(id);
+        observerPlayerIds.remove(id);
         return clientPlayerIds.remove(id);
     }
 
@@ -288,13 +341,20 @@ public final class CoopLiveCombatSession {
         this.pendingClientInit = init;
         this.activeClientInit = init;
         this.pilotedShipNetId = init.initialPilotNetId();
+        this.observerClientMode = init.observer();
         // A seat of zero means the authority has no hull of ours in its engine. Opening the arena
         // anyway hands the player a dummy flagship that is not combat-ready and refuses to be
         // flown - the 2026-11-29 "ship is not ready for battle, and it will not let me steer"
         // report. Wait for the late INIT that names a real seat instead; the authority sends one as
         // soon as it can seat us, and if it never does the wait expires with a feed line rather
         // than a broken battle.
-        if (init.initialPilotNetId() > 0) {
+        //
+        // An OBSERVER is the one expected seat-less arena: there is no ship of ours to steer on
+        // purpose, and the whole point is watching the fight from a camera.
+        if (init.observer()) {
+            this.clientArenaLaunchRequested = true;
+            this.seatWaitSinceMillis = 0L;
+        } else if (init.initialPilotNetId() > 0) {
             this.clientArenaLaunchRequested = true;
             this.seatWaitSinceMillis = 0L;
         } else {
@@ -312,7 +372,8 @@ public final class CoopLiveCombatSession {
                 + init.initialPilotNetId() + " battle=" + init.battleId()
                 + " localPlayerId=" + (this.localPlayerId.isEmpty() ? "<unnamed>" : this.localPlayerId)
                 + " authority=" + (this.partnerPlayerId.isEmpty() ? "<unnamed>" : this.partnerPlayerId)
-                + (init.initialPilotNetId() > 0 ? "" : " (no seat: the arena will open as an observer)"));
+                + (init.observer() ? " (observer: the arena opens with no seat)"
+                : init.initialPilotNetId() > 0 ? "" : " (no seat: the arena will open as an observer)"));
     }
 
     public synchronized CombatInit consumePendingClientLaunch() {
@@ -436,6 +497,10 @@ public final class CoopLiveCombatSession {
         }
         String playerId = pilotSlotFor(senderId);
         if (playerId == null) {
+            return;
+        }
+        // An observer's fleet is flown by the authority's AI: nothing it sends may move a hull.
+        if (observerPlayerIds.contains(playerId)) {
             return;
         }
         if (!ownsShip(playerId, input.shipNetId())) {
@@ -680,6 +745,8 @@ public final class CoopLiveCombatSession {
         pausedByName = "";
         pilotShipByPlayer.clear();
         clientPlayerIds.clear();
+        observerPlayerIds.clear();
+        observerClientMode = false;
         localPlayerId = "";
         clearQueuesLocked();
         this.seatWaitSinceMillis = 0L;

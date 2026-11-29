@@ -76,10 +76,36 @@ class CoopLiveCombatTest {
     }
 
     @Test
+    void combatInitObserverFlagIsTrailingAndTolerated() {
+        CombatInit seated = new CombatInit("b1", 18000f, 16000f, "Host", "guest-1", 7, List.of());
+        String seatedWire = CoopCombatNetCodec.encodeInit(seated);
+        assertEquals("CI|b1|18000|16000|Host|guest-1|7", seatedWire,
+                "a non-observer INIT must stay byte-for-byte the pre-observer frame");
+        assertFalse(CoopCombatNetCodec.decodeInit(seatedWire).observer());
+
+        CombatInit observer = new CombatInit("b1", 18000f, 16000f, "Host", "guest-1", 0,
+                List.of(new ObjectiveInit("obj-0", "nav_buoy", 10f, 20f, 0)), true);
+        String observerWire = CoopCombatNetCodec.encodeInit(observer);
+        assertTrue(observerWire.startsWith("CI|b1|18000|16000|Host|guest-1|0|1"),
+                "the observer flag is the trailing field of the CI header: " + observerWire);
+        CombatInit decoded = CoopCombatNetCodec.decodeInit(observerWire);
+        assertNotNull(decoded);
+        assertTrue(decoded.observer());
+        assertEquals(0, decoded.initialPilotNetId());
+        assertEquals(1, decoded.objectives().size());
+
+        // A pre-observer frame has no eighth field at all: not an observer, not a decode failure.
+        CombatInit legacy = CoopCombatNetCodec.decodeInit("CI|b1|18000|16000|Host|guest-1|7");
+        assertNotNull(legacy);
+        assertFalse(legacy.observer());
+        assertEquals(7, legacy.initialPilotNetId());
+    }
+
+    @Test
     void pilotInputRoundTripsUnderTinyUdpBudget() {
         int mask = CoopCombatNetCodec.CMD_ACCEL | CoopCombatNetCodec.CMD_STRAFE_LEFT
                 | CoopCombatNetCodec.CMD_FIRE | CoopCombatNetCodec.CMD_SHIELD_HAS_DESIRED
-                | CoopCombatNetCodec.CMD_SHIELD_DESIRED_ON;
+                | CoopCombatNetCodec.CMD_SHIELD_DESIRED_ON | CoopCombatNetCodec.CMD_FOLLOW_CURSOR;
         PilotInput in = new PilotInput("b-9", 1234, 7, mask, 1425.25f, -890.5f, 2, 0b1011);
         String wire = CoopCombatNetCodec.encodeInput(in);
         assertTrue(wire.length() < 96, "Expected tiny input wire payload, got " + wire.length());

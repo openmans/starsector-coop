@@ -8,8 +8,8 @@ solo play and the preview features that still need in-game checking.
 
 - **Battles are shared natively.** Since 0.2.6 both players fly the same real-time battle on their
   own PCs — no extra mod needed. Whoever is engaged keeps piloting; the partner gets a live join
-  prompt within `coop.allyJoinRange` (default `3000 su`) and can fly their own ship, command their
-  ships on the **Tactical Map**, or send their fleet as **AI officers**. Losses are real, and the
+  prompt within `coop.allyJoinRange` (default `3000 su`) and can fly their own ship, or send their
+  fleet as **AI officers** and watch the fight from an **observer** view. Losses are real, and the
   owner can recover destroyed allied hulls afterwards. The Wingman Project is not used, not
   required, and not supported.
 - **Ambient world synchronization is a preview.** Host slipstreams, floating hyperspace wrecks,
@@ -49,12 +49,11 @@ solo play and the preview features that still need in-game checking.
 **Both players fly the same battle.** Whoever gets engaged starts it on their own PC. The other
 games keep running: `coop.liveWorldInCombat=true` (the default) holds the shared world at 1x during a
 battle instead of pausing it, so a partner can trade, travel, or join the fight; set it to `false` to
-pause the campaign during battles. Interaction dialogs still pause both sides. The campaign map, the
-Tactical Map and chat never pause, and `coop.pauseOnGuestScreens` (default `true`) controls the
+pause the campaign during battles. Interaction dialogs still pause both sides. The campaign map and
+chat never pause, and `coop.pauseOnGuestScreens` (default `true`) controls the
 vanilla guest screens. A partner within `coop.allyJoinRange` (default `3000 su`) gets a live join
-prompt and can fly their own ship in the battle, command their ships on the **Tactical Map**
-(`ENGAGE / ESCORT / DEFEND / CAPTURE / WAYPOINT / RETREAT / CANCEL`), or hand the fleet to **AI
-officers**. The coop layer keeps shared pause, `BATTLE_BEGIN/END` and the result reconciliation that
+prompt and can fly their own ship in the battle, or hand the fleet to **AI officers** and watch the
+fight as an **observer**. The coop layer keeps shared pause, `BATTLE_BEGIN/END` and the result reconciliation that
 writes real damage and losses back to the owner's fleet. Guest-initiated battles run on the guest's
 PC, and the host gets the same join prompt rather than a pause.
 
@@ -86,13 +85,14 @@ ship inside their battle; the arena has no deployment screen and no command poin
 fight is theirs to command. Your other ships are flown by the AI on the fighting side, and deploying
 reinforcements is the fighting player's call.
 
-**You can direct your joined ships from the Tactical Map.** While your partner fights, open
-**Intel → Coop Session** and click **Open Tactical Map** to see the fighting side's fog-filtered
-battlefield at 5 Hz, select your own contributed allied ships, and issue ENGAGE, ESCORT, DEFEND,
-CAPTURE, WAYPOINT, RETREAT, or CANCEL orders. Ship AI still flies, and stations cannot be ordered.
+**You can watch the battle as an observer.** Choose the AI-ally option in the join prompt: your
+fleet fights under the fighting side's AI, and you enter the same arena with a camera on the centre
+of the fight. There is no ship of yours to steer and no input is sent — the observer view is
+expected to be seat-less, so it never reports "ship not ready for battle".
 
 **Your partner gets a banner**, one when a battle starts, one when it ends, and one more if their
-fleet was in it. The Tactical Map is strictly opt-in so it never interrupts Discord screen-sharing.
+fleet was in it. The observer arena never interrupts Discord screen-sharing: it opens only when you
+pick the AI-ally option.
 
 ## Saves
 

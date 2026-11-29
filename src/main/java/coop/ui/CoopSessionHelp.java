@@ -66,8 +66,8 @@ public final class CoopSessionHelp {
                         "F11 - marker: writes a COOP-MARK line into both players' starsector.log. Press it the moment a bug happens.",
                         "F11 - метка: пишет строку COOP-MARK в starsector.log обоих игроков. Жмите сразу в момент бага."),
                 CoopUiLang.tr(
-                        "Tactical map: Intel -> Coop Session -> \"Open Tactical Map\". The button appears while your partner is in a battle.",
-                        "Тактическая карта: Intel -> Coop Session -> \"Открыть тактическую карту\". Кнопка есть, пока напарник в бою."),
+                        "Battle invite: live piloting, or an AI ally and an observer view of the fight.",
+                        "Приглашение в бой: живое пилотирование или ИИ-союзник и просмотр боя наблюдателем."),
                 CoopUiLang.tr(
                         "Players / Kick: the host's Players section is on this page. Kick removes one guest after a confirmation.",
                         "Игроки / Kick: раздел \"Игроки\" у хоста на этой странице. \"Выгнать\" убирает гостя после подтверждения."),

@@ -97,9 +97,9 @@ public final class CoopPartnerCommPlugin implements InteractionDialogPlugin {
                         + "  |  Дальность подкрепления в бой: " + rangeSu + " su"));
         text.addPara(CoopUiLang.tr(
                 "When either player starts a battle within " + rangeSu
-                        + " su, the partner receives an interactive prompt to join (Live Real-Time Piloting, Tactical Map, or AI).",
+                        + " su, the partner receives an interactive prompt to join (Live Real-Time Piloting, or an AI ally with an observer view).",
                 "Если один из игроков начнёт бой в пределах " + rangeSu
-                        + " su, напарник получит запрос на участие (Живой бой в реальном времени, Тактическая карта или ИИ)."),
+                        + " su, напарник получит запрос на участие (Живой бой в реальном времени либо ИИ-союзник с просмотром боя)."),
                 Misc.getGrayColor());
 
         if (CoopSessionIntelFeed.isDialogSpectatorRejoinAvailable()) {

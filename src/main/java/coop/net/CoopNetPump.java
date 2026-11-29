@@ -627,10 +627,6 @@ public class CoopNetPump implements EveryFrameScript {
      */
     private final coop.ui.CoopDialogController markDialogs =
             new coop.ui.CoopDialogController("mark", this::nowMillis);
-    /** Phase 22: opt-in tactical map dialog shown while the partner is in combat. */
-    private final coop.ui.CoopDialogController tacticalMapDialogs =
-            new coop.ui.CoopDialogController("tacticalMap", this::nowMillis);
-    private coop.ui.CoopTacticalMapDialogPlugin activeTacticalMapDialog;
     /** Interactive partner battle reinforcement prompt (up to coop.allyJoinRange su). */
     /** Item 2.5: the post-battle wreck-recovery prompt, ranked just under the marker dialog. */
     private final coop.ui.CoopDialogController allyRecoveryDialogs =
@@ -1149,9 +1145,9 @@ public class CoopNetPump implements EveryFrameScript {
                                                long nowMillis) {
                 // Drop-in deployment, before the live-combat role gate: a partner that accepted a
                 // pre-battle invitation has to exist in THIS simulation whether or not it also
-                // armed live piloting (tactical and AI reinforcement never arm it). Vanilla's
-                // battle.join() does not deploy an allied mirror fleet, so without this the fight
-                // runs with the owner's ships only and the authority finds nothing to seat.
+                // armed live piloting (an AI-ally observer arms the stream but is never seated).
+                // Vanilla's battle.join() does not deploy an allied mirror fleet, so without this
+                // the fight runs with the owner's ships only and the authority finds nothing to seat.
                 ensurePartnerMirrorsSpawned(engine, nowMillis);
                 if (liveCombatSession.role() != coop.combat.live.CoopLiveCombatSession.Role.AUTHORITY) {
                     if (!liveCombatSession.isAuthorityArmed()) {
@@ -1282,8 +1278,6 @@ public class CoopNetPump implements EveryFrameScript {
         // Phase 20.6: the intel page is constructed by XStream on load and holds no state, so the
         // static handle is how it reaches this pump's feed. Newest pump wins, exactly like the save
         // checkpoint above — a game load replaces the previous session's feed.
-        this.intelFeed.setTacticalMapHook(battleBridge::isRemoteBattleActive,
-                () -> requestTacticalMapDialog());
         this.intelFeed.setCommsHooks(this::requestChatDialog,
                 (java.util.function.Consumer<String>) this::requestTradeDialog);
         this.intelFeed.setDialogSpectatorHook(this::isDialogSpectatorRejoinAvailable,
@@ -1543,7 +1537,7 @@ public class CoopNetPump implements EveryFrameScript {
      */
     public java.util.List<coop.ui.CoopDialogController> coopDialogsForBridge() {
         return java.util.List.of(reconnectDialogs, desyncDialogs, lobbyDialogs, connectingDialogs,
-                markDialogs, allyRecoveryDialogs, allyJoinDialogs, tacticalMapDialogs, chatDialogs,
+                markDialogs, allyRecoveryDialogs, allyJoinDialogs, chatDialogs,
                 tradeDialogs,
                 dialogSpectatorDialogs);
     }
@@ -4127,7 +4121,6 @@ public class CoopNetPump implements EveryFrameScript {
         // anything to do only on the handful of frames after the marker key was pressed.
         tickMarkDialog();
         tickAllyReinforce();
-        tickTacticalMapDialog();
         tickCommsDialogs();
         tickDialogSpectator();
         t = profiler.split(SECTION_LOBBY, t);
@@ -5243,7 +5236,6 @@ public class CoopNetPump implements EveryFrameScript {
         // Phase 20.6: drop every live reading but keep the event log, so the page still explains what
         // happened after the session it described is gone.
         intelFeed.endSession();
-        closeTacticalMapDialog();
         if (changed) {
             CoopLog.warn(CoopNetPump.class, "Coop peer disconnected; session reset, awaiting reconnect as "
                     + service.role());
@@ -5584,7 +5576,7 @@ public class CoopNetPump implements EveryFrameScript {
                  COMBAT_INIT, COMBAT_SPAWN, COMBAT_STATE, COMBAT_INPUT, COMBAT_ARMOR_DELTA,
                  COMBAT_PROJ_SPAWN, COMBAT_PROJ_HIT, COMBAT_MISSILE_STATE, COMBAT_BEAMS, COMBAT_EVENT,
                  INTERACTION_CLAIM, INTERACTION_ACCEPT, INTERACTION_REJECT, INTERACTION_RELEASE,
-                 DIALOG_BEGIN, BATTLE_ORDER, BATTLE_ORDER_ACK,
+                 DIALOG_BEGIN,
                  PLAYER_SAVE_SYNC,
                  LOBBY_HELLO, LOBBY_CHALLENGE, LOBBY_ACCEPT, LOBBY_REJECT, LOBBY_STATUS,
                  HANDSHAKE_MANIFEST, HANDSHAKE_RESULT,
@@ -5928,10 +5920,11 @@ public class CoopNetPump implements EveryFrameScript {
     private static final int MAX_COMBAT_DEFERRED_INBOUND = 2048;
 
     /**
-     * Phase 22: combat-frame inbound whitelist drain. Dispatches {@code BATTLE_ORDER}, {@code PING}
-     * and {@code PONG} while inside a battle, and parks all other inbound campaign messages onto
-     * {@link #deferredInbound} with their original connection-generation stamp intact (bounded so a
-     * long battle cannot accumulate an unbounded backlog).
+     * Phase 22: combat-frame inbound whitelist drain. Dispatches the live-combat stream, a mid-battle
+     * {@code ALLY_JOIN_REPLY}, {@code PING} and {@code PONG} while inside a battle, and parks all
+     * other inbound campaign messages onto {@link #deferredInbound} with their original
+     * connection-generation stamp intact (bounded so a long battle cannot accumulate an unbounded
+     * backlog).
      */
     /** How often the live-combat receive counters are written to the log while an arena is armed. */
     private static final long LIVE_COMBAT_STATS_INTERVAL_MILLIS = 10_000L;
@@ -5966,9 +5959,7 @@ public class CoopNetPump implements EveryFrameScript {
         while ((entry = service.pollInboundEntry()) != null) {
             CoopMessages.Message msg = entry.message();
             CoopMessages.Type type = msg.type();
-            if (type == CoopMessages.Type.BATTLE_ORDER) {
-                battleBridge.handleCombatOrder(engine, msg);
-            } else if (type == CoopMessages.Type.ALLY_JOIN_REPLY) {
+            if (type == CoopMessages.Type.ALLY_JOIN_REPLY) {
                 handleMidBattleAllyJoinReply(engine, msg);
             } else if (type == CoopMessages.Type.STATE_DATAGRAM) {
                 String wrapped = CoopMessages.parseStateDatagram(msg);
@@ -6406,7 +6397,7 @@ public class CoopNetPump implements EveryFrameScript {
             case ENC_SET -> handleEncounterSet(message);
             case LIGHT_SET, LIGHT_REQUEST, LIGHT_RESULT -> handleLight(message);
             case STORM_SET, STORM_GRID, STORM_CONTROL -> handleStorm(message);
-            case BATTLE_BEGIN, BATTLE_STATUS, BATTLE_END, BATTLE_ORDER, BATTLE_ORDER_ACK,
+            case BATTLE_BEGIN, BATTLE_STATUS, BATTLE_END,
                  ENGAGE_GUEST, DIALOG_BEGIN ->
                     handleBattleMessage(message);
             case BATTLE_RESULT -> handleBattleResult(message);
@@ -7762,11 +7753,10 @@ public class CoopNetPump implements EveryFrameScript {
         try {
             SectorAPI sector = Global.getSector();
             CampaignUIAPI ui = sector == null ? null : sector.getCampaignUI();
-            // The coop views the player opens to WATCH or TALK do not pause the shared world: the
-            // tactical map is a window onto a battle that is still running on the other side, and
-            // chat is a chat. Both are interaction dialogs, so they are subtracted from the menu
-            // term rather than added anywhere.
-            boolean coopViewOpen = tacticalMapDialogs.isShown() || chatDialogs.isShown()
+            // The coop views the player opens to WATCH or TALK do not pause the shared world: chat is
+            // a chat, and the intel page is a reading screen. Both are interaction dialogs, so they
+            // are subtracted from the menu term rather than added anywhere.
+            boolean coopViewOpen = chatDialogs.isShown()
                     || CoopIntelPages.visibleNow(System.currentTimeMillis());
             boolean dialogOrMenu = ui != null && isBlockingDialogOrMenuOpen(ui) && !coopViewOpen;
             // The campaign map is a core tab but not a pause: vanilla keeps time running behind it,
@@ -11406,11 +11396,9 @@ public class CoopNetPump implements EveryFrameScript {
                     "Кооп: входим в бой с " + offer.fighterName() + " — скоро откроется живое управление кораблём!"),
                     com.fs.starfarer.api.util.Misc.getPositiveHighlightColor(),
                     coop.ui.CoopFeed.Severity.IMPORTANT);
-            case JOIN_TACTICAL -> coop.ui.CoopFeed.post(
-                    "Co-op: joining " + offer.fighterName() + "'s battle — Tactical Map will open when combat starts.",
-                    null, coop.ui.CoopFeed.Severity.IMPORTANT);
-            case JOIN_AI -> coop.ui.CoopFeed.post(
-                    "Co-op: joining " + offer.fighterName() + "'s battle with AI officers.",
+            case JOIN_AI -> coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                    "Co-op: joining " + offer.fighterName() + "'s battle as an AI ally — you will watch as an observer.",
+                    "Кооп: входим в бой с " + offer.fighterName() + " как ИИ-союзник — ты будешь смотреть бой наблюдателем."),
                     null, coop.ui.CoopFeed.Severity.IMPORTANT);
             case DECLINE -> coop.ui.CoopFeed.post(
                     "Co-op: declined battle reinforcement.",
@@ -11507,6 +11495,10 @@ public class CoopNetPump implements EveryFrameScript {
             if (reply.choice() == coop.combat.CoopAllyReinforceCoordinator.JoinChoice.JOIN_LIVE_COMBAT) {
                 // R5-2 M2: arm this guest without dropping one that joined before it.
                 liveCombatSession.armAuthorityForClient(partnerId,
+                        sessionState.guestDisplayName(partnerId));
+            } else if (reply.choice() == coop.combat.CoopAllyReinforceCoordinator.JoinChoice.JOIN_AI) {
+                // JOIN_AI: the fleet joins as an AI ally and the guest watches from a seat-less arena.
+                liveCombatSession.armObserverForClient(partnerId,
                         sessionState.guestDisplayName(partnerId));
             }
             int ships = mirrorShipCount(mirror);
@@ -11756,6 +11748,20 @@ public class CoopNetPump implements EveryFrameScript {
                                 coop.ui.CoopUiLang.tr(
                                         partnerName + " joined live combat!",
                                         partnerName + " подключился к живому бою!"));
+                    }
+                } catch (RuntimeException | LinkageError ignored) {
+                }
+            } else if (reply.choice() == coop.combat.CoopAllyReinforceCoordinator.JoinChoice.JOIN_AI) {
+                // Mid-battle JOIN_AI: the fleet arrives on the ally side and the guest gets an
+                // observer arena from the next frame's late INIT (seat 0, observer=true).
+                liveCombatSession.armObserverForClient(partnerId, partnerName);
+                try {
+                    if (engine.getCombatUI() != null) {
+                        engine.getCombatUI().addMessage(0,
+                                com.fs.starfarer.api.util.Misc.getPositiveHighlightColor(),
+                                coop.ui.CoopUiLang.tr(
+                                        partnerName + " is watching the battle as an observer.",
+                                        partnerName + " смотрит бой наблюдателем."));
                     }
                 } catch (RuntimeException | LinkageError ignored) {
                 }
@@ -12549,109 +12555,7 @@ public class CoopNetPump implements EveryFrameScript {
         markDialogs.tick();
     }
 
-    /**
-     * Phase 22: opens the opt-in tactical map dialog while a partner battle is active.
-     *
-     * <p>Returns whether the request actually reached the dialog arbiter. The one-shot "open the map
-     * when combat starts" latch is consumed by the caller only on {@code true} — it used to be
-     * consumed first, so a request refused by the arbiter (an ally-join prompt or a higher-ranked
-     * dialog on screen) burned the latch and the tactical joiner never got a map at all.
-     */
-    private boolean requestTacticalMapDialog() {
-        if (!battleBridge.isRemoteBattleActive()) {
-            CoopLog.info(CoopNetPump.class,
-                    "Co-op tactical map not opened: no partner battle is running");
-            return false;
-        }
-        if (!tacticalMapMayRequest()) {
-            CoopLog.info(CoopNetPump.class,
-                    "Co-op tactical map not opened: another coop dialog owns the screen"
-                            + " (allyJoin=" + allyJoinDialogs.isRequested()
-                            + " reconnect=" + reconnectDialogs.isRequested()
-                            + " desync=" + desyncDialogs.isRequested()
-                            + " lobby=" + lobbyDialogs.isRequested() + ")");
-            return false;
-        }
-        coop.ui.CoopTacticalMapDialogPlugin plugin = new coop.ui.CoopTacticalMapDialogPlugin(
-                battleBridge::remoteStatus,
-                battleBridge::sendBattleOrder,
-                this::onTacticalMapDialogClosed);
-        activeTacticalMapDialog = plugin;
-        battleBridge.setOrderAckListener(plugin::onOrderAck);
-        tacticalMapDialogs.request(plugin);
-        return true;
-    }
-
-    private void onTacticalMapDialogClosed() {
-        activeTacticalMapDialog = null;
-        battleBridge.setOrderAckListener(null);
-        if (tacticalMapDialogs.isRequested()) {
-            tacticalMapDialogs.close();
-        }
-    }
-
-    private void closeTacticalMapDialog() {
-        tacticalMapDialogs.close();
-        activeTacticalMapDialog = null;
-        battleBridge.setOrderAckListener(null);
-    }
-
-    private boolean tacticalMapMayRequest() {
-        return coop.ui.CoopDialogArbiter.mayRequest(coop.ui.CoopDialogArbiter.TACTICAL_MAP,
-                reconnectDialogs.isRequested() ? coop.ui.CoopDialogArbiter.RECONNECT : null,
-                desyncDialogs.isRequested() ? coop.ui.CoopDialogArbiter.DESYNC : null,
-                lobbyDialogs.isRequested() ? coop.ui.CoopDialogArbiter.LOBBY : null,
-                connectingDialogs.isRequested() ? coop.ui.CoopDialogArbiter.CONNECTING : null,
-                markDialogs.isRequested() ? coop.ui.CoopDialogArbiter.MARK : null,
-                allyRecoveryDialogs.isRequested() ? coop.ui.CoopDialogArbiter.ALLY_RECOVERY : null,
-                // The invitation prompt outranks the map: answering it is what put the player into
-                // this battle, and a tactical map opened over it cannot be dismissed back to it.
-                allyJoinDialogs.isRequested() ? coop.ui.CoopDialogArbiter.ALLY_JOIN : null);
-    }
-
-    /**
-     * The one-shot tactical-map latch, spent only on a request that actually landed. Returns whether
-     * the auto-open fired this frame; package-private because the latch's one-shot semantics are
-     * exactly what a refund test needs to drive.
-     */
-    boolean tickTacticalMapAutoOpen() {
-        if (!battleBridge.isRemoteBattleActive() || tacticalMapDialogs.isRequested()
-                || !allyReinforce.isAutoOpenTacticalMapPending()) {
-            return false;
-        }
-        if (!requestTacticalMapDialog()) {
-            // Refused this frame (another dialog owns the screen). Keep the latch: the next frame
-            // where the arbiter allows it is the frame the tactical joiner gets its map.
-            return false;
-        }
-        allyReinforce.consumeAutoOpenTacticalMap();
-        CoopLog.info(CoopNetPump.class,
-                "Co-op tactical map auto-opened for a tactical-join reply; the latch is spent");
-        return true;
-    }
-
-    private void tickTacticalMapDialog() {
-        tickTacticalMapAutoOpen();
-        if (tacticalMapDialogs.isRequested()
-                && (!battleBridge.isRemoteBattleActive() || !tacticalMapMayRequest())) {
-            closeTacticalMapDialog();
-            return;
-        }
-        tacticalMapDialogs.tick();
-    }
-
     // ---- test seams -------------------------------------------------------------------------------
-    // The one-shot map latch lives on the coordinator, "is a partner battle running" lives on the
-    // bridge, and the offer the player answered is written by the invitation dialog. None of the
-    // three can be driven headlessly through the real UI, and all three are load bearing here.
-
-    coop.combat.CoopAllyReinforceCoordinator allyReinforceForTest() {
-        return allyReinforce;
-    }
-
-    coop.combat.CoopBattleBridge battleBridgeForTest() {
-        return battleBridge;
-    }
 
     void noteLastAllyJoinOfferForTest(String offerId) {
         lastAllyJoinOfferId = offerId == null ? "" : offerId;
@@ -12659,6 +12563,10 @@ public class CoopNetPump implements EveryFrameScript {
 
     java.util.Set<String> liveCombatClientsForTest() {
         return liveCombatSession.clients();
+    }
+
+    java.util.Set<String> liveCombatObserversForTest() {
+        return liveCombatSession.observers();
     }
 
     private boolean allyJoinMayRequest() {
@@ -12827,8 +12735,7 @@ public class CoopNetPump implements EveryFrameScript {
                 connectingDialogs.isRequested() ? coop.ui.CoopDialogArbiter.CONNECTING : null,
                 markDialogs.isRequested() ? coop.ui.CoopDialogArbiter.MARK : null,
                 allyRecoveryDialogs.isRequested() ? coop.ui.CoopDialogArbiter.ALLY_RECOVERY : null,
-                allyJoinDialogs.isRequested() ? coop.ui.CoopDialogArbiter.ALLY_JOIN : null,
-                tacticalMapDialogs.isRequested() ? coop.ui.CoopDialogArbiter.TACTICAL_MAP : null);
+                allyJoinDialogs.isRequested() ? coop.ui.CoopDialogArbiter.ALLY_JOIN : null);
     }
 
     private void sendLocalChatMessage(String text) {
@@ -13164,7 +13071,8 @@ public class CoopNetPump implements EveryFrameScript {
                         if (liveCombatSession.isClientArenaActive()
                                 && init.battleId().equals(liveCombatSession.battleId())) {
                             int seat = init.initialPilotNetId();
-                            if (seat > 0 && liveCombatSession.pilotedShipNetId() <= 0) {
+                            if (seat > 0 && !liveCombatSession.isObserverClient()
+                                    && liveCombatSession.pilotedShipNetId() <= 0) {
                                 liveCombatSession.setPilotedShipNetId(seat);
                                 CoopLog.info(CoopNetPump.class,
                                         "Coop live combat: took a late pilot seat netId=" + seat
@@ -13195,7 +13103,15 @@ public class CoopNetPump implements EveryFrameScript {
                             liveCombatClient.resetState();
                         }
                         liveCombatSession.acceptClientInit(init, message.senderId());
-                        if (init.initialPilotNetId() > 0) {
+                        if (init.observer()) {
+                            coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                                            "Observer: entering " + init.authorityName()
+                                                    + "'s battle to watch. Your fleet fights under AI command.",
+                                            "Наблюдатель: входим в бой " + init.authorityName()
+                                                    + ", чтобы смотреть. Твоим флотом командует ИИ."),
+                                    com.fs.starfarer.api.util.Misc.getPositiveHighlightColor(),
+                                    coop.ui.CoopFeed.Severity.IMPORTANT);
+                        } else if (init.initialPilotNetId() > 0) {
                             coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
                                             "Entering live real-time co-op battle with " + init.authorityName() + "!",
                                             "Входим в живой кооп-бой с " + init.authorityName() + "!"),
@@ -13340,9 +13256,6 @@ public class CoopNetPump implements EveryFrameScript {
             if (dialogSpectatorDialogs.isRequested()) {
                 dialogSpectatorDialogs.close();
             }
-            if (tacticalMapDialogs.isRequested()) {
-                tacticalMapDialogs.close();
-            }
             if (allyJoinDialogs.isRequested()) {
                 allyJoinDialogs.close();
             }
@@ -13365,6 +13278,30 @@ public class CoopNetPump implements EveryFrameScript {
 
             CampaignFleetAPI dummyAllies = Global.getFactory().createEmptyFleet("player", "Co-op Live", true);
             CampaignFleetAPI dummyEnemies = Global.getFactory().createEmptyFleet("pirates", "Opposing", true);
+            // A fleet with no commander has no command-point pool, and the arena then opened with
+            // 0 CP instead of the vanilla 5. The commander must be the player's own person so the
+            // pool comes from their skills; a throwaway person is the fallback for a campaign that
+            // has no player person yet (and gets an explicit 5 there, because vanilla would derive
+            // it from that person's stats).
+            try {
+                com.fs.starfarer.api.characters.PersonAPI commander = sector.getPlayerPerson();
+                if (commander == null) {
+                    commander = Global.getFactory().createPerson();
+                    commander.getStats().getCommandPoints().setBaseValue(5f);
+                    CoopLog.info(CoopNetPump.class,
+                            "Coop live combat arena: no player person; using a throwaway commander with 5 CP");
+                }
+                dummyAllies.setCommander(commander);
+                float cp = dummyAllies.getCommanderStats() == null ? -1f
+                        : dummyAllies.getCommanderStats().getCommandPoints().getModifiedValue();
+                CoopLog.info(CoopNetPump.class,
+                        "Coop live combat arena: dummy ally fleet commander="
+                                + (commander == null ? "<none>" : commander.getNameString())
+                                + " commandPoints=" + cp);
+            } catch (RuntimeException | LinkageError ex) {
+                CoopLog.warn(CoopNetPump.class,
+                        "Coop could not assign a commander to the live combat arena fleet", ex);
+            }
             // BattleCreationPluginImpl.createMap() reads playerFleet.getContainingLocation() to build
             // the arena backdrop. Assign the location reference WITHOUT calling loc.addEntity(...) so
             // these temporary fleets never appear on the campaign map or inside saves.
@@ -13491,7 +13428,6 @@ public class CoopNetPump implements EveryFrameScript {
                 markDialogs.isRequested() ? coop.ui.CoopDialogArbiter.MARK : null,
                 allyRecoveryDialogs.isRequested() ? coop.ui.CoopDialogArbiter.ALLY_RECOVERY : null,
                 allyJoinDialogs.isRequested() ? coop.ui.CoopDialogArbiter.ALLY_JOIN : null,
-                tacticalMapDialogs.isRequested() ? coop.ui.CoopDialogArbiter.TACTICAL_MAP : null,
                 chatDialogs.isRequested() ? coop.ui.CoopDialogArbiter.CHAT : null,
                 tradeDialogs.isRequested() ? coop.ui.CoopDialogArbiter.TRADE : null);
     }

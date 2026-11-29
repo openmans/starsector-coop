@@ -31,8 +31,8 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -41,7 +41,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * <ul>
  *   <li>every refusal of an accepted invitation answers the guest with an {@code ALLY_JOIN_RESULT}
  *       instead of returning in silence, and the success path says how many ships are in the fight;</li>
- *   <li>the one-shot tactical-map latch is spent only by a request that actually landed;</li>
+ *   <li>a {@code JOIN_AI} reply arms the guest as an arena observer;</li>
  *   <li>the authority combat frame puts the partner's mirror hulls into its own engine, at most
  *       once a second, and stops as soon as nothing is missing.</li>
  * </ul>
@@ -120,7 +120,7 @@ class CoopAllyJoinResultPumpTest {
     }
 
     @Test
-    void anAcceptedJoinIsAnsweredJoinedWithTheShipCount() {
+    void anAcceptedAiJoinIsAnsweredJoinedAndArmsTheGuestAsAnObserver() {
         CoopNetPump pump = pump(hostWithGuests(1));
         BattleAPI battle = battle();
         installSector(battle);
@@ -128,7 +128,7 @@ class CoopAllyJoinResultPumpTest {
         locationFleets.add(mirror.proxy);
 
         pump.handleAllyJoinReply(replyFrom("guest-a", OFFER,
-                CoopAllyReinforceCoordinator.JoinChoice.JOIN_TACTICAL));
+                CoopAllyReinforceCoordinator.JoinChoice.JOIN_AI));
 
         CoopAllyReinforceCoordinator.JoinResult result = onlyResult();
         assertEquals(CoopAllyReinforceCoordinator.JoinOutcome.JOINED, result.outcome());
@@ -137,8 +137,11 @@ class CoopAllyJoinResultPumpTest {
         assertEquals(1, mirror.joins);
         assertEquals(java.util.Set.of("a-1", "a-2", "a-3"),
                 CoopBattleBridge.partnerMirrorMemberIds("guest-a"));
-        // JOIN_TACTICAL must never arm live combat: the ships exist for the tactical map instead.
-        assertFalse(pump.liveCombatClientsForTest().contains("guest-a"));
+        // JOIN_AI: the fleet fights as an AI ally and the guest watches from a seat-less arena.
+        assertTrue(pump.liveCombatClientsForTest().contains("guest-a"),
+                "the observer must be on the live roster or it will never get an INIT");
+        assertTrue(pump.liveCombatObserversForTest().contains("guest-a"),
+                "the observer must be marked so the authority never seats it");
     }
 
     @Test
@@ -196,51 +199,6 @@ class CoopAllyJoinResultPumpTest {
 
         assertTrue(feed.isEmpty(),
                 "a verdict on a battle that is over must not rewrite this one: " + feed);
-    }
-
-    // ---- the one-shot tactical-map latch -----------------------------------------------------------
-
-    @Test
-    void theLatchSurvivesWhenThereIsNoBattleToShow() {
-        CoopNetPump pump = pump(guestSession());
-        pump.allyReinforceForTest().noteLocalChoice(
-                CoopAllyReinforceCoordinator.JoinChoice.JOIN_TACTICAL);
-
-        assertFalse(pump.tickTacticalMapAutoOpen(),
-                "no partner battle is running, so no map can be opened");
-        assertTrue(pump.allyReinforceForTest().isAutoOpenTacticalMapPending(),
-                "and the one-shot latch is NOT spent by the refusal");
-    }
-
-    @Test
-    void theLatchSurvivesWhileAnotherDialogOwnsTheScreen() {
-        CoopNetPump pump = pump(guestSession());
-        pump.allyReinforceForTest().noteLocalChoice(
-                CoopAllyReinforceCoordinator.JoinChoice.JOIN_TACTICAL);
-        // A partner battle is streaming, and the invitation prompt is still on screen.
-        pump.battleBridgeForTest().handle(CoopMessages.battleBegin("session-a", 1L, 1000L,
-                "battle-1", "host-player", "Corvus", "Pirates", "",
-                CoopMessages.BattleKind.PLAYER));
-        pump.handleAllyJoinOffer(offerMessage("guest-player"));
-
-        assertFalse(pump.tickTacticalMapAutoOpen(), "the map yields to the invitation prompt");
-        assertTrue(pump.allyReinforceForTest().isAutoOpenTacticalMapPending(),
-                "a refused open must never burn the latch");
-    }
-
-    @Test
-    void theLatchIsSpentExactlyOnceWhenTheRequestLands() {
-        CoopNetPump pump = pump(guestSession());
-        pump.allyReinforceForTest().noteLocalChoice(
-                CoopAllyReinforceCoordinator.JoinChoice.JOIN_TACTICAL);
-        pump.battleBridgeForTest().handle(CoopMessages.battleBegin("session-a", 1L, 1000L,
-                "battle-1", "host-player", "Corvus", "Pirates", "",
-                CoopMessages.BattleKind.PLAYER));
-
-        assertTrue(pump.tickTacticalMapAutoOpen(), "the map is requested on the first clear frame");
-        assertFalse(pump.allyReinforceForTest().isAutoOpenTacticalMapPending(),
-                "the latch is one-shot and is spent by a landed request");
-        assertFalse(pump.tickTacticalMapAutoOpen());
     }
 
     // ---- the authority combat frame puts the mirror in the engine ----------------------------------

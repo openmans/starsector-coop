@@ -21,6 +21,7 @@ import com.fs.starfarer.api.combat.ShipHullSpecAPI;
 import com.fs.starfarer.api.combat.ShipSystemAPI;
 import com.fs.starfarer.api.combat.ShipVariantAPI;
 import com.fs.starfarer.api.combat.ShipwideAIFlags;
+import com.fs.starfarer.api.combat.ViewportAPI;
 import com.fs.starfarer.api.combat.WeaponAPI;
 import com.fs.starfarer.api.combat.WeaponGroupAPI;
 import com.fs.starfarer.api.fleet.FleetMemberAPI;
@@ -47,6 +48,7 @@ import coop.util.CoopLog;
 import org.lwjgl.util.vector.Vector2f;
 
 import java.awt.Color;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -66,6 +68,8 @@ public final class CoopLiveCombatClient {
     private static final long INPUT_INTERVAL_MILLIS = 16L; // ~60 Hz live input stream
     private static final String PUPPET_IMMUNITY_ID = "coop_live_puppet_immunity";
     private static final String HUD_STATUS_KEY = "coop_live_combat_status";
+    /** Observer camera: zoomed out enough to read the whole fight without a pilot ship to follow. */
+    private static final float OBSERVER_VIEW_MULT = 0.6f;
 
     private static final class ShipInterpTarget {
         float x, y, vx, vy, facing, angVel;
@@ -225,8 +229,14 @@ public final class CoopLiveCombatClient {
             }
 
             // 8. Ensure camera/HUD stays attached to our piloted ship and suppress local physics fire
-            ShipAPI piloted = shipsByNetId.get(session.pilotedShipNetId());
-            if (piloted != null && engine.getPlayerShip() != piloted) {
+            boolean observer = session.isObserverClient();
+            ShipAPI piloted = observer ? null : shipsByNetId.get(session.pilotedShipNetId());
+            if (observer) {
+                // No pilot seat exists, so vanilla has no ship to follow. Drive the viewport
+                // ourselves and keep it on the centre of the fight: an observer watches, and the
+                // whole arena stays readable.
+                applyObserverCamera(engine);
+            } else if (piloted != null && engine.getPlayerShip() != piloted) {
                 try {
                     engine.setPlayerShipExternal(piloted);
                 } catch (RuntimeException | LinkageError ignored) {
@@ -234,30 +244,33 @@ public final class CoopLiveCombatClient {
             }
             suppressLocalAutonomy();
 
-            // 9. Capture live piloting input and send over UDP (~60 Hz)
-            CoopCombatInputCapture.CaptureResult cap = inputCapture.capture(
-                    engine, session.battleId(), piloted, session.pilotedShipNetId(), events, nowMillis);
-            if (cap.shipSwitchDelta() != 0) {
-                transport.sendTcp(CoopMessages.Type.COMBAT_EVENT,
-                        CoopCombatNetCodec.encodeEvent(new CombatEvent(
-                                session.battleId(), CoopCombatNetCodec.EVT_PILOT_SWITCH,
-                                cap.shipSwitchDelta(), 1, 0f, 0f, 0f, 0f, 0f, "")));
-            }
-            if (cap.pauseTogglePressed()) {
-                boolean wantPause = !engine.isPaused();
-                transport.sendTcp(CoopMessages.Type.COMBAT_EVENT,
-                        CoopCombatNetCodec.encodeEvent(new CombatEvent(
-                                session.battleId(), CoopCombatNetCodec.EVT_PAUSE,
-                                wantPause ? 1 : 0, 0, 0f, 0f, 0f, 0f, 0f, localDisplayName)));
-            }
-            // No piloted ship yet (the arena can start before the partner's fleets stream in) means
-            // there is nothing to steer: sending empty 60 Hz packets used to refresh the authority's
-            // "partner is alive" clock, which kept CoopRemotePilotShipAI from falling back to the
-            // vanilla AI - so nobody controlled the ship at all.
-            if (piloted != null && nowMillis >= nextInputAtMillis) {
-                nextInputAtMillis = nowMillis + INPUT_INTERVAL_MILLIS;
-                transport.sendUdp(CoopMessages.Type.COMBAT_INPUT,
-                        CoopCombatNetCodec.encodeInput(cap.input()), nowMillis);
+            // 9. Capture live piloting input and send over UDP (~60 Hz). An observer sends none:
+            // its fleet is flown by the AI on the authority's side, and its arena is a camera.
+            if (!observer) {
+                CoopCombatInputCapture.CaptureResult cap = inputCapture.capture(
+                        engine, session.battleId(), piloted, session.pilotedShipNetId(), events, nowMillis);
+                if (cap.shipSwitchDelta() != 0) {
+                    transport.sendTcp(CoopMessages.Type.COMBAT_EVENT,
+                            CoopCombatNetCodec.encodeEvent(new CombatEvent(
+                                    session.battleId(), CoopCombatNetCodec.EVT_PILOT_SWITCH,
+                                    cap.shipSwitchDelta(), 1, 0f, 0f, 0f, 0f, 0f, "")));
+                }
+                if (cap.pauseTogglePressed()) {
+                    boolean wantPause = !engine.isPaused();
+                    transport.sendTcp(CoopMessages.Type.COMBAT_EVENT,
+                            CoopCombatNetCodec.encodeEvent(new CombatEvent(
+                                    session.battleId(), CoopCombatNetCodec.EVT_PAUSE,
+                                    wantPause ? 1 : 0, 0, 0f, 0f, 0f, 0f, 0f, localDisplayName)));
+                }
+                // No piloted ship yet (the arena can start before the partner's fleets stream in)
+                // means there is nothing to steer: sending empty 60 Hz packets used to refresh the
+                // authority's "partner is alive" clock, which kept CoopRemotePilotShipAI from falling
+                // back to the vanilla AI - so nobody controlled the ship at all.
+                if (piloted != null && nowMillis >= nextInputAtMillis) {
+                    nextInputAtMillis = nowMillis + INPUT_INTERVAL_MILLIS;
+                    transport.sendUdp(CoopMessages.Type.COMBAT_INPUT,
+                            CoopCombatNetCodec.encodeInput(cap.input()), nowMillis);
+                }
             }
 
             // 10. Crisp native status banner at bottom-left of Combat HUD
@@ -328,13 +341,21 @@ public final class CoopLiveCombatClient {
         CoopLog.info(CoopLiveCombatClient.class, "Coop puppet arena initialised: removed "
                 + removedMarkers + " marker ship(s); awaiting streamed spawns");
         // Say what the mode is before the player concludes it is broken: this arena is a pilot's
-        // seat, not a command chair, and vanilla's command points never exist here.
+        // seat, not a command chair, and vanilla's command points never exist here. An observer is
+        // not a broken pilot seat either - it is the mode the authority asked for.
         try {
-            String notice = coop.ui.CoopUiLang.tr(
-                    "Live co-op battle: you fly your own ship. There are no command points here -"
-                            + " the battle is commanded on the other side.",
-                    "Живой кооп-бой: вы пилотируете свой корабль. Очков командывания здесь нет —"
-                            + " боем командует другая сторона.");
+            String notice;
+            if (session.isObserverClient()) {
+                notice = coop.ui.CoopUiLang.tr(
+                        "Observer: you are watching the battle. Your fleet is fighting under AI command.",
+                        "Наблюдатель: ты смотришь бой. Твоим флотом командует ИИ.");
+            } else {
+                notice = coop.ui.CoopUiLang.tr(
+                        "Live co-op battle: you fly your own ship. There are no command points here -"
+                                + " the battle is commanded on the other side.",
+                        "Живой кооп-бой: вы пилотируете свой корабль. Очков командывания здесь нет —"
+                                + " боем командует другая сторона.");
+            }
             coop.ui.CoopHudNotice.show(notice);
             coop.ui.CoopFeed.post(notice, null, coop.ui.CoopFeed.Severity.IMPORTANT);
         } catch (RuntimeException | LinkageError ex) {
@@ -369,6 +390,11 @@ public final class CoopLiveCombatClient {
      */
     private void noteNoSeatOnce(long nowMillis) {
         if (noSeatLogged || !arenaInitialized) {
+            return;
+        }
+        // An observer is a seat-less arena by design: there is no seat to miss, so the "observer -
+        // no seat" warning would report the expected mode as a fault.
+        if (session.isObserverClient()) {
             return;
         }
         // "No seat" means "no ship of ours in this arena", not "the seat id is zero": a seat that
@@ -858,6 +884,11 @@ public final class CoopLiveCombatClient {
             case CoopCombatNetCodec.EVT_SHIP_RETREATED, CoopCombatNetCodec.EVT_SHIP_REMOVED ->
                     removePuppetShip(engine, ev.argInt1());
             case CoopCombatNetCodec.EVT_PILOT_SWITCH -> {
+                // An observer has no cockpit: a switch addressed here would hand it a ship it must
+                // not fly. Unaddressed (every pre-R5 1:1 frame) still means "the partner".
+                if (session.isObserverClient()) {
+                    break;
+                }
                 // R5-2 M2: a switch addressed to another pilot is not ours to apply. Unaddressed
                 // (every pre-R5 1:1 frame) still means "the partner", as it always did.
                 if (!session.targetsLocalPlayer(ev.playerId())) {
@@ -955,6 +986,15 @@ public final class CoopLiveCombatClient {
 
     private void renderHudStatus(CombatEngineAPI engine, ShipAPI piloted) {
         try {
+            if (session.isObserverClient()) {
+                String watching = CoopUiLang.tr(
+                        "Observer: watching the battle",
+                        "Наблюдатель: ты смотришь бой");
+                engine.maintainStatusForPlayerShip(HUD_STATUS_KEY, null,
+                        CoopUiLang.tr("Co-op Live Combat", "Кооперативный бой"),
+                        watching, false);
+                return;
+            }
             String shipLabel = piloted != null && piloted.getName() != null && !piloted.getName().isBlank()
                     ? piloted.getName() : CoopUiLang.tr("Observer", "Наблюдатель");
             String status = CoopUiLang.tr(
@@ -969,6 +1009,57 @@ public final class CoopLiveCombatClient {
                     status, false);
         } catch (RuntimeException | LinkageError ignored) {
         }
+    }
+
+    /**
+     * Observer camera: vanilla follows {@code getPlayerShip()}, which is null here, so the viewport
+     * is put under external control and centred on the middle of the streamed ships every frame. With
+     * no ships yet the map centre is used, so the arena does not open looking at a corner.
+     */
+    private void applyObserverCamera(CombatEngineAPI engine) {
+        try {
+            ViewportAPI vp = engine.getViewport();
+            if (vp == null) {
+                return;
+            }
+            vp.setExternalControl(true);
+            vp.setEverythingNearViewport(true);
+            vp.setCenter(centerOf(shipsByNetId.values(),
+                    engine.getMapWidth() * 0.5f, engine.getMapHeight() * 0.5f));
+            vp.setViewMult(OBSERVER_VIEW_MULT);
+        } catch (RuntimeException | LinkageError ignored) {
+            // A viewport that refuses external control only costs the observer the follow camera.
+        }
+    }
+
+    /**
+     * Middle of the live puppet ships, falling back to the map centre when nothing has streamed in
+     * yet. Package-private and pure so the observer camera can be checked without an engine.
+     */
+    static Vector2f centerOf(Collection<ShipAPI> ships, float fallbackX, float fallbackY) {
+        if (ships == null) {
+            return new Vector2f(fallbackX, fallbackY);
+        }
+        float sumX = 0f;
+        float sumY = 0f;
+        int count = 0;
+        for (ShipAPI ship : ships) {
+            if (ship == null) {
+                continue;
+            }
+            try {
+                if (!ship.isAlive() || ship.isHulk() || ship.getLocation() == null) {
+                    continue;
+                }
+                sumX += ship.getLocation().x;
+                sumY += ship.getLocation().y;
+                count++;
+            } catch (RuntimeException | LinkageError ignored) {
+                // A proxy or a ship mid-removal is not a reason to lose the camera.
+            }
+        }
+        return count == 0 ? new Vector2f(fallbackX, fallbackY)
+                : new Vector2f(sumX / count, sumY / count);
     }
 
     private static float lerpAngle(float from, float to, float t) {

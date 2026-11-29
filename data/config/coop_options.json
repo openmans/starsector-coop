@@ -127,7 +127,7 @@
 
 	# true (default) is the shipped behaviour: the world stops while a guest browses the vanilla
 	# auto-pause screens - fleet, character, refit, cargo, intel, outposts. The campaign map is never a
-	# pause, and neither are the coop's own Tactical Map and chat dialogs. Set false and the world
+	# stop, and neither is the coop chat dialog. Set false and the world
 	# keeps running while your partner reads.
 	# This does NOT touch the two pauses that are correctness rather than comfort: an open
 	# interaction dialog (market trades are settled against the state at open time) and combat.
@@ -144,7 +144,8 @@
 	"coop.allowMidSessionJoin":true,
 
 	# Maximum distance in space units (700..10000 su, default 3000) at which a partner in the same
-	# star system is prompted to join a player's battle as an ally (tactical map or AI)
+	# star system is prompted to join a player's battle as an ally (AI-flown fleet with an
+	# observer view)
 	# without increasing the vanilla 500/700 su join radius for enemy NPCs.
 	# integer 700..10000 | applies: immediately | Phase 22 / 33
 	"coop.allyJoinRange":3000,

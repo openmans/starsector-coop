@@ -20,8 +20,9 @@ import java.util.function.LongSupplier;
  * real-time {@link PilotInput} stream.
  *
  * <p>Translates raw pilot commands into Starsector's native {@link ShipCommand} queue and world
- * {@code mouseTarget}, so turning, thrusters, strafing, turret tracking, shields, phase cloak,
- * ship systems, venting, and fighter recall all execute with 100% authentic Starsector physics.
+ * {@code mouseTarget}, so turning, thrusters, strafing, Shift-follow-the-cursor, turret tracking,
+ * shields, phase cloak, ship systems, venting, and fighter recall all execute with 100% authentic
+ * Starsector physics.
  *
  * <p><b>Safety fallback:</b> if no input packet arrives for {@link #INPUT_TIMEOUT_MILLIS} (e.g.
  * network drop or client exit), this AI automatically hands control back to Starsector's default
@@ -158,6 +159,22 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
             ship.getMouseTarget().set(input.mouseX(), input.mouseY());
         }
         int mask = input.commandMask();
+        // Shift-follow: vanilla turns the hull toward the cursor and accelerates once it is roughly
+        // pointed there. The world-space mouse target is already set above, so turrets keep tracking
+        // the same point while the hull swings around.
+        if ((mask & CoopCombatNetCodec.CMD_FOLLOW_CURSOR) != 0) {
+            int follow = cursorFollowMask(ship.getFacing(),
+                    ship.getLocation().x, ship.getLocation().y, input.mouseX(), input.mouseY());
+            if ((follow & CoopCombatNetCodec.CMD_TURN_LEFT) != 0) {
+                ship.giveCommand(ShipCommand.TURN_LEFT, null, 0);
+            }
+            if ((follow & CoopCombatNetCodec.CMD_TURN_RIGHT) != 0) {
+                ship.giveCommand(ShipCommand.TURN_RIGHT, null, 0);
+            }
+            if ((follow & CoopCombatNetCodec.CMD_ACCEL) != 0) {
+                ship.giveCommand(ShipCommand.ACCELERATE, null, 0);
+            }
+        }
         if ((mask & CoopCombatNetCodec.CMD_ACCEL) != 0) {
             ship.giveCommand(ShipCommand.ACCELERATE, null, 0);
         }
@@ -251,6 +268,37 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
         if ((mask & CoopCombatNetCodec.CMD_USE_SELECTED) != 0) {
             ship.giveCommand(ShipCommand.USE_SELECTED_GROUP, ship.getMouseTarget(), 0);
         }
+    }
+
+    /**
+     * The command subset one Shift-follow frame needs. Pure and package-private so the geometry is
+     * testable without a ship: the mouse point is already in world coordinates, and the angle is
+     * relative to the hull's facing, normalised to [-180, 180].
+     *
+     * <ul>
+     *   <li>|angle| &gt; 5° — turn toward the target (left for positive, right for negative);</li>
+     *   <li>|angle| &lt; 45° — accelerate: the bow is close enough to the cursor to commit.</li>
+     * </ul>
+     */
+    static int cursorFollowMask(float facingDeg, float shipX, float shipY,
+                                float mouseX, float mouseY) {
+        float targetDeg = (float) Math.toDegrees(Math.atan2(mouseY - shipY, mouseX - shipX));
+        float delta = normalizeAngleDelta(targetDeg - facingDeg);
+        int mask = 0;
+        if (delta > 5f) {
+            mask |= CoopCombatNetCodec.CMD_TURN_LEFT;
+        } else if (delta < -5f) {
+            mask |= CoopCombatNetCodec.CMD_TURN_RIGHT;
+        }
+        if (Math.abs(delta) < 45f) {
+            mask |= CoopCombatNetCodec.CMD_ACCEL;
+        }
+        return mask;
+    }
+
+    /** Wraps an angle difference into [-180, 180). */
+    static float normalizeAngleDelta(float degrees) {
+        return ((degrees + 540f) % 360f) - 180f;
     }
 
     private static boolean isShieldOrPhaseActive(ShipAPI ship) {

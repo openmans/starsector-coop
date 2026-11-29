@@ -122,8 +122,7 @@ public class CoopSessionIntel extends BaseIntelPlugin {
     /** Rendered instead of the page when anything at all goes wrong building it. */
     static final String UNAVAILABLE_LINE = "Coop session details are unavailable.";
 
-    /** Phase 22: button id for opening the opt-in tactical map during a partner battle. */
-    static final String BUTTON_TACTICAL_MAP = "coop_open_tactical_map";
+    /** Reopens the partner-dialog spectator window after it was dismissed. */
     static final String BUTTON_REJOIN_DIALOG = "coop_rejoin_dialog";
     static final String BUTTON_OPEN_CHAT = "coop_open_chat";
     static final String BUTTON_OPEN_TRADE = "coop_open_trade";
@@ -453,10 +452,6 @@ public class CoopSessionIntel extends BaseIntelPlugin {
             }
             info.addButton(btnText, BUTTON_REJOIN_DIALOG, 300f, 26f, 8f);
         }
-        if (CoopSessionIntelFeed.isTacticalMapAvailable()) {
-            info.addButton(CoopUiLang.tr("Open Tactical Map", "Открыть тактическую карту"),
-                    BUTTON_TACTICAL_MAP, 240f, 26f, 8f);
-        }
         if (CoopSessionIntelFeed.isChatAvailable()) {
             info.addButton(CoopUiLang.tr("Open Co-op Chat", "Открыть чат коопа"),
                     BUTTON_OPEN_CHAT, 240f, 26f, 6f);
@@ -637,8 +632,6 @@ public class CoopSessionIntel extends BaseIntelPlugin {
             }
         } else if (BUTTON_REJOIN_DIALOG.equals(buttonId)) {
             CoopSessionIntelFeed.requestReopenDialogSpectator();
-        } else if (BUTTON_TACTICAL_MAP.equals(buttonId)) {
-            CoopSessionIntelFeed.requestOpenTacticalMap();
         } else if (BUTTON_OPEN_CHAT.equals(buttonId)) {
             CoopSessionIntelFeed.requestOpenChat();
         } else if (BUTTON_OPEN_TRADE.equals(buttonId)) {

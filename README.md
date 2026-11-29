@@ -15,7 +15,7 @@ Your ships, cargo, credits, officers, and skills stay yours.
 
 > [!IMPORTANT]
 > **0.2.31 ships a standalone one-click Windows launcher (`Starsector Coop Launcher.exe`),
-> native joint battles (live piloting, the Tactical Map, or an AI ally), and live Partner Comm
+> native joint battles (live piloting, or an AI ally with an observer view), and live Partner Comm
 > Link / Trade** for **Starsector 0.98.5a-RC9**. Every player must run the same release on
 > 0.98.5a-RC9 and back up their saves before upgrading. The Wingman Project is neither needed
 > nor supported; joint battles are built into the mod.
@@ -25,8 +25,8 @@ Your ships, cargo, credits, officers, and skills stay yours.
 | Part of the campaign | How it works |
 | --- | --- |
 | Sector and exploration | See your partner's fleet and the same NPC fleets. Survey progress, explored ruins, and salvaged wrecks are shared. |
-| Campaign time | Any player can toggle global pause (when `coop.allowGuestPause` is on) and fast-forward together. Interaction dialogs pause the campaign; battles do not - `coop.liveWorldInCombat` (default `true`) keeps the world running at 1x so a partner can keep playing or join the fight. `coop.pauseOnGuestScreens` (default `true`) pauses for vanilla guest screens; the campaign map, the Tactical Map, and chat never pause. |
-| Battles | Transparent reinforcement within `coop.allyJoinRange` (default `3000 su`): partners get a live join prompt to fly their own ship in the same battle, command their fleet on the **Tactical Map**, or send their fleet as **AI officers**. |
+| Campaign time | Any player can toggle global pause (when `coop.allowGuestPause` is on) and fast-forward together. Interaction dialogs pause the campaign; battles do not - `coop.liveWorldInCombat` (default `true`) keeps the world running at 1x so a partner can keep playing or join the fight. `coop.pauseOnGuestScreens` (default `true`) pauses for vanilla guest screens; the campaign map and chat never pause. |
+| Battles | Transparent reinforcement within `coop.allyJoinRange` (default `3000 su`): partners get a live join prompt to fly their own ship in the same battle, or to send their fleet as **AI allies** while they watch the fight as observers. |
 | Markets and storage | Buy from shared open, black, and military markets. Use the same storage locker (with automatic chunking for large ship lockers). Take turns docking at a market. |
 | Colonies, bounties, and reputation | Govern the same colonies under one faction (with synced administrators and configurable `coop.incomeSplit`). Host person/system bounties, commission payouts and whitelisted storyline flags replicate to guests. |
 | Player transfers & comms | Click a partner's fleet for live **Comm Link**, trade credits/cargo/ships atomically via the direct Trade UI (`Intel → Coop Session → Trade with Partner` or Comm Link), chat in-game (`F8` / `coop.chatKey`), or use shared storage and jettisoned pods. |
@@ -41,9 +41,8 @@ Joint battles are **native**: since 0.2.6 the mod flies both players in the same
 so no extra mod is needed on either PC.
 
 - When one side fights, the other gets a **live join prompt** if their fleet is within
-  `coop.allyJoinRange` (default `3000 su`). They can command their own ships on the **Tactical Map**
-  (`ENGAGE / ESCORT / DEFEND / CAPTURE / WAYPOINT / RETREAT / CANCEL`), send their fleet in as
-  **AI officers**, or fly their own ship live in the shared battle.
+  `coop.allyJoinRange` (default `3000 su`). They can send their fleet in as **AI officers** and
+  watch the fight as an **observer**, or fly their own ship live in the shared battle.
 - Damage is real: a ship lost in a shared battle is lost in the campaign for its owner, and the
   result is reconciled into the shared campaign by the same path as a solo battle.
 - Manual piloting needs no other mod: a partner who joins the live battle flies one of their own

@@ -52,8 +52,8 @@ import java.util.function.LongSupplier;
  * client is in the way. The spectator now gets a {@code CampaignUIAPI.addMessage} banner on
  * {@code BATTLE_BEGIN} and another on {@code BATTLE_END}, and is held by the shared combat pause
  * exactly as before. The {@code BATTLE_STATUS} stream, codec and kill feed are deliberately kept —
- * they are cheap, they work, and they are the raw material for the Phase 22 tactical-map observer;
- * the spectator just logs them at debug level now.
+ * they are cheap, they work, and they supply the battle-end survivor line; the spectator just logs
+ * them at debug level now.
  *
  * <h2>Chosen detection seams (and why)</h2>
  * <ul>
@@ -117,7 +117,7 @@ import java.util.function.LongSupplier;
  */
 public final class CoopBattleBridge {
 
-    /** 5 Hz: Phase 22 tactical-map cadence (inside the 100-200 ms spec window). */
+    /** 5 Hz: BATTLE_STATUS cadence (inside the 100-200 ms spec window). */
     static final long STATUS_INTERVAL_MILLIS = 200L;
     /**
      * Hard cap on ships in one {@code BATTLE_STATUS}. A 200-ship line-item body is ~14 KB, well under
@@ -261,8 +261,6 @@ public final class CoopBattleBridge {
     private BattleFleetListener battleFleetSink;
     /** Phase 22: combat-frame inbound drain callback wired by CoopNetPump. */
     private Consumer<CombatEngineAPI> combatInboundDrainer;
-    /** Phase 22: partner-side listener notified when a BATTLE_ORDER_ACK lands. */
-    private Consumer<CoopBattleOrder.Ack> orderAckListener;
 
     /**
      * Lifecycle of the host {@code coopFleetId}s a battle involves, so the rest of the mod can act on
@@ -316,56 +314,6 @@ public final class CoopBattleBridge {
     /** Phase 22: registers the pump's combat-frame inbound whitelist drainer. */
     public void setCombatInboundDrainer(Consumer<CombatEngineAPI> drainer) {
         this.combatInboundDrainer = drainer;
-    }
-
-    /** Phase 22: registers a UI listener for incoming {@code BATTLE_ORDER_ACK} replies. */
-    public void setOrderAckListener(Consumer<CoopBattleOrder.Ack> listener) {
-        this.orderAckListener = listener;
-    }
-
-    /** Phase 22: latest remote battle snapshot for the tactical map panel, or null. */
-    public CoopBattleStatus remoteStatus() {
-        return remoteStatus;
-    }
-
-    /** Phase 22: partner sends a tactical order for one of its joined allied ships. */
-    public void sendBattleOrder(CoopBattleOrder.Order order) {
-        if (order == null || !isSessionActive() || !service.isConnected()) {
-            return;
-        }
-        service.send(CoopMessages.battleOrder(
-                session.sessionId(), service.nextSeq(), clock.getAsLong(),
-                order.orderId(), order.battleId(), order.shipId(), order.kind().name(),
-                order.targetId(), order.targetX(), order.targetY(), order.directRetreat()));
-        service.flushOutbound();
-    }
-
-    /** Phase 22: fighting engine applies a partner's tactical order and answers with an ack. */
-    public void handleCombatOrder(CombatEngineAPI engine, CoopMessages.Message message) {
-        if (!localBattleActive || engine == null || message == null) {
-            return;
-        }
-        try {
-            CoopMessages.Payload payload = CoopMessages.payload(message);
-            CoopBattleOrder.Order order = new CoopBattleOrder.Order(
-                    payload.requiredString("orderId"),
-                    payload.requiredString("battleId"),
-                    payload.requiredString("shipId"),
-                    CoopBattleOrder.parseKind(payload.requiredString("kind")),
-                    payload.optionalString("targetId", ""),
-                    parseFloatOrZero(payload.optionalString("targetX", "0")),
-                    parseFloatOrZero(payload.optionalString("targetY", "0")),
-                    Boolean.parseBoolean(payload.optionalString("directRetreat", "false")));
-            java.util.Set<String> owned = collectAlliedShipIds(engine, message.senderId());
-            CoopBattleOrder.Ack ack = CoopBattleOrder.apply(engine, localBattleId, order, owned);
-            service.send(CoopMessages.battleOrderAck(
-                    session.sessionId(), service.nextSeq(), clock.getAsLong(),
-                    ack.orderId(), ack.battleId(), ack.shipId(),
-                    ack.accepted(), ack.activeAssignment(), ack.reason()));
-            service.flushOutbound();
-        } catch (RuntimeException | LinkageError ex) {
-            CoopLog.warn(CoopBattleBridge.class, "Failed to handle BATTLE_ORDER", ex);
-        }
     }
 
     /**
@@ -535,14 +483,6 @@ public final class CoopBattleBridge {
         return ids;
     }
 
-    private static float parseFloatOrZero(String raw) {
-        try {
-            return Float.parseFloat(raw.trim());
-        } catch (RuntimeException ex) {
-            return 0f;
-        }
-    }
-
     // ---- drop-in deployment: the mirror has to exist in THIS engine -------------------------------
 
     /**
@@ -648,10 +588,10 @@ public final class CoopBattleBridge {
      * Who to deploy a mirror for on an authority combat frame.
      *
      * <p>The session roster is the answer whenever it has anybody in it (armed live-combat clients —
-     * the 1:1 partner included). A pre-battle join that never armed live combat (tactical or AI
-     * reinforcement) has an empty roster but a recorded mirror, so the recorded owners are the
-     * answer then; and with nothing recorded at all the anonymous 1:1 slot is asked, which is what
-     * resolves to "the partner's mirror" for a pre-R5 session.
+     * the 1:1 partner included). A pre-battle join that never armed live combat at all has an empty
+     * roster but a recorded mirror, so the recorded owners are the answer then; and with nothing
+     * recorded at all the anonymous 1:1 slot is asked, which is what resolves to "the partner's
+     * mirror" for a pre-R5 session.
      */
     public static List<String> mirrorDeployTargets(java.util.Set<String> sessionClients) {
         java.util.Set<String> targets = new LinkedHashSet<>();
@@ -989,7 +929,7 @@ public final class CoopBattleBridge {
             }
             sawCombatFrame = true;
             // Phase 22: reset the transport's per-frame inbound budget (latent long-battle bug)
-            // and drain whitelisted combat messages (BATTLE_ORDER, PING, PONG).
+            // and drain the live-combat stream, a mid-battle join reply, PING and PONG.
             service.beginFrame();
             Consumer<CombatEngineAPI> drainer = combatInboundDrainer;
             if (drainer != null) {
@@ -1109,7 +1049,7 @@ public final class CoopBattleBridge {
                 + " BATTLE_STATUS in " + (nowMillis - localBattleBeganAtMillis) + " ms"
                 + " (campaignBattle=" + campaign + " ships=" + ships
                 + " lastStatusSent=" + lastStatusSentAtMillis
-                + "); the partner's tactical map has nothing to draw");
+                + "); the partner's status stream is silent");
     }
 
     private void maybeExpireRemoteBattle(long nowMillis) {
@@ -1186,8 +1126,6 @@ public final class CoopBattleBridge {
             case BATTLE_BEGIN -> handleBattleBegin(message);
             case BATTLE_STATUS -> handleBattleStatus(message);
             case BATTLE_END -> handleBattleEnd(message);
-            case BATTLE_ORDER_ACK -> handleBattleOrderAck(message);
-            case BATTLE_ORDER -> rejectOrderOutsideBattle(message);
             case ENGAGE_GUEST -> handleEngageGuest(message);
             case DIALOG_BEGIN -> handleDialogBegin(message);
             default -> {
@@ -1241,8 +1179,9 @@ public final class CoopBattleBridge {
     }
 
     /**
-     * The stream is kept for the Phase 22 tactical-map observer but has no UI any more, so it lands as
-     * a change-detected debug line. Never per snapshot: 2.5 Hz of unchanged lines is noise.
+     * The stream is kept for the battle survivor line and the debug log, but has no tactical UI any
+     * more, so it lands as a change-detected debug line. Never per snapshot: 2.5 Hz of unchanged
+     * lines is noise.
      */
     private void logStatusIfChanged(CoopBattleStatus status) {
         String digest = statusDigest(status);
@@ -1294,56 +1233,6 @@ public final class CoopBattleBridge {
         notifyBattleConcluded(concluded, false);
         CoopLog.info(CoopBattleBridge.class, "Coop BATTLE_END received battleId=" + battleId
                 + " outcome=" + outcome + " npcFleetIds=" + joinIds(concluded));
-    }
-
-    /**
-     * An order that arrives while this side has no battle running used to be dropped in silence: the
-     * joiner's panel sat on "KIND..." forever because no ack was ever produced. Answer it instead -
-     * the sender can then say why the order did nothing.
-     */
-    private void rejectOrderOutsideBattle(CoopMessages.Message message) {
-        try {
-            CoopMessages.Payload payload = CoopMessages.payload(message);
-            String orderId = payload.requiredString("orderId");
-            String battleId = payload.requiredString("battleId");
-            String shipId = payload.requiredString("shipId");
-            CoopLog.info(CoopBattleBridge.class, "Coop BATTLE_ORDER arrived with no active battle ship="
-                    + shipId + " battle=" + battleId);
-            if (service.isConnected()) {
-                service.send(CoopMessages.battleOrderAck(
-                        session.sessionId(), service.nextSeq(), clock.getAsLong(),
-                        orderId, battleId, shipId, false, "",
-                        "the battle is not running on this side"));
-                service.flushOutbound();
-            }
-        } catch (RuntimeException | LinkageError ex) {
-            CoopLog.warn(CoopBattleBridge.class, "Failed to answer BATTLE_ORDER outside a battle", ex);
-        }
-    }
-
-    private void handleBattleOrderAck(CoopMessages.Message message) {
-        // The partner's engine is demonstrably running its battle: an ack is only produced from
-        // inside a combat frame. Refresh the silence clock so a fight that is merely not streaming
-        // (a pause menu, a slow frame) is never mistaken for a dead one.
-        remoteBattleSignalAtMillis = clock.getAsLong();
-        CoopMessages.Payload payload = CoopMessages.payload(message);
-        CoopBattleOrder.Ack ack = new CoopBattleOrder.Ack(
-                payload.requiredString("orderId"),
-                payload.requiredString("battleId"),
-                payload.requiredString("shipId"),
-                Boolean.parseBoolean(payload.requiredString("accepted")),
-                payload.optionalString("activeAssignment", ""),
-                payload.optionalString("reason", ""));
-        if (!ack.accepted()) {
-            // The joiner's only feedback for an order that did not take was silence; the reason is
-            // already on the wire (the ship was not theirs, the battle moved on, the AI refused).
-            CoopLog.info(CoopBattleBridge.class, "Coop BATTLE_ORDER rejected ship=" + ack.shipId()
-                    + " reason=" + ack.reason() + " activeAssignment=" + ack.activeAssignment());
-        }
-        Consumer<CoopBattleOrder.Ack> listener = orderAckListener;
-        if (listener != null) {
-            listener.accept(ack);
-        }
     }
 
     private void handleEngageGuest(CoopMessages.Message message) {
@@ -1785,8 +1674,9 @@ public final class CoopBattleBridge {
                     continue;
                 }
                 org.lwjgl.util.vector.Vector2f loc = obj.getLocation();
+                String type = obj.getType() == null ? "obj" : obj.getType();
                 out.add(new CoopBattleStatus.ObjectiveRecord(
-                        CoopBattleOrder.objectiveKey(obj, idx++),
+                        type + "#" + idx++,
                         obj.getType(),
                         obj.getDisplayName(),
                         obj.getOwner(),

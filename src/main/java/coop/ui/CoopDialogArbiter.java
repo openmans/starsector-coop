@@ -17,6 +17,10 @@ package coop.ui;
  *   for on purpose and the only one that is safe to simply not show.</li>
  *   <li>{@link #ALLY_RECOVERY} — the post-battle wreck-recovery prompt, which is bounded by the
  *   wrecks of one battle and expires with them.</li>
+ *   <li>{@link #ALLY_JOIN} — the partner battle-reinforcement invitation.</li>
+ *   <li>{@link #CHAT} — the co-op chat window.</li>
+ *   <li>{@link #TRADE} — the direct player-to-player trade window.</li>
+ *   <li>{@link #DIALOG_SPECTATOR} — the partner dialog spectator window.</li>
  * </ol>
  *
  * <p>Higher in that list wins: a lower-priority controller must not <em>request</em> while a
@@ -30,7 +34,6 @@ public enum CoopDialogArbiter {
     MARK,
     ALLY_RECOVERY,
     ALLY_JOIN,
-    TACTICAL_MAP,
     CHAT,
     TRADE,
     DIALOG_SPECTATOR;

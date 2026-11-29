@@ -614,12 +614,13 @@ public final class CoopLiveCombatAuthority {
         if (clients.size() <= 1 && (clients.isEmpty() || clients.contains(partner))) {
             String only = partner.isEmpty() && !clients.isEmpty()
                     ? clients.iterator().next() : partner;
-            int seatNetId = seatNetIdOf(only);
-            // Only a usable seat counts as "initialised". A first-frame INIT with seat 0 is still
-            // sent — that is the pre-R5 1:1 frame, unchanged — but it must not retire the client:
-            // when its hull is deployed a second later (the drop-in path), sendLateInits has to be
-            // able to hand it the real seat.
-            if (!only.isEmpty() && seatNetId > 0) {
+            boolean observer = !only.isEmpty() && session.isObserverPlayer(only);
+            int seatNetId = observer ? 0 : seatNetIdOf(only);
+            // Only a usable seat (or a deliberate observer) counts as "initialised". A first-frame
+            // INIT with seat 0 is still sent — that is the pre-R5 1:1 frame, unchanged — but it must
+            // not retire the client: when its hull is deployed a second later (the drop-in path),
+            // sendLateInits has to be able to hand it the real seat.
+            if (!only.isEmpty() && (seatNetId > 0 || observer)) {
                 clientsWithInit.add(only);
             }
             CombatInit init = new CombatInit(
@@ -629,19 +630,22 @@ public final class CoopLiveCombatAuthority {
                     authorityName,
                     partner,
                     seatNetId,
-                    initObjectives);
+                    initObjectives,
+                    observer);
             transport.sendTcp(CoopMessages.Type.COMBAT_INIT, CoopCombatNetCodec.encodeInit(init));
             CoopLog.info(CoopLiveCombatAuthority.class,
                     "Coop live combat: COMBAT_INIT battle=" + battleId
                             + " seatNetId=" + seatNetId
                             + " recipient=" + (only.isEmpty() ? "<broadcast>" : only)
-                            + (seatNetId > 0 ? "" : " (no seat yet; another INIT follows once a hull"
+                            + (observer ? " (observer: no seat will be assigned)"
+                            : seatNetId > 0 ? "" : " (no seat yet; another INIT follows once a hull"
                             + " of that client exists)"));
             return;
         }
         for (String client : clients) {
-            int seatNetId = seatNetIdOf(client);
-            if (seatNetId > 0) {
+            boolean observer = session.isObserverPlayer(client);
+            int seatNetId = observer ? 0 : seatNetIdOf(client);
+            if (seatNetId > 0 || observer) {
                 clientsWithInit.add(client);
             }
             CombatInit init = new CombatInit(
@@ -651,12 +655,14 @@ public final class CoopLiveCombatAuthority {
                     authorityName,
                     client,
                     seatNetId,
-                    initObjectives);
+                    initObjectives,
+                    observer);
             transport.sendTcp(client, CoopMessages.Type.COMBAT_INIT, CoopCombatNetCodec.encodeInit(init));
             CoopLog.info(CoopLiveCombatAuthority.class,
                     "Coop live combat: COMBAT_INIT battle=" + battleId
                             + " seatNetId=" + seatNetId + " recipient=" + client
-                            + (seatNetId > 0 ? "" : " (no seat yet; will be re-sent)"));
+                            + (observer ? " (observer: no seat will be assigned)"
+                            : seatNetId > 0 ? "" : " (no seat yet; will be re-sent)"));
         }
     }
 
@@ -688,8 +694,11 @@ public final class CoopLiveCombatAuthority {
             return;
         }
         for (String client : late) {
-            int seatNetId = seatNetIdOf(client);
-            if (seatNetId <= 0) {
+            boolean observer = session.isObserverPlayer(client);
+            int seatNetId = observer ? 0 : seatNetIdOf(client);
+            // An observer joined to watch: it needs its arena now, seat or not. A would-be pilot
+            // still waits for a real hull, because a seat-less INIT must not open a broken cockpit.
+            if (!observer && seatNetId <= 0) {
                 if (lateInitWaitingLogged.add(client)) {
                     CoopLog.info(CoopLiveCombatAuthority.class,
                             "Coop live combat: holding COMBAT_INIT for pilot " + client
@@ -707,7 +716,8 @@ public final class CoopLiveCombatAuthority {
                     authorityName,
                     client,
                     seatNetId,
-                    initObjectives);
+                    initObjectives,
+                    observer);
             if (isSoleClient(client)) {
                 transport.sendTcp(CoopMessages.Type.COMBAT_INIT, CoopCombatNetCodec.encodeInit(init));
             } else {
@@ -715,12 +725,16 @@ public final class CoopLiveCombatAuthority {
                         CoopCombatNetCodec.encodeInit(init));
             }
             CoopLog.info(CoopLiveCombatAuthority.class,
-                    "Coop live combat: sent a late COMBAT_INIT to pilot " + client
-                            + " (seat netId=" + seatNetId + ") battle=" + battleId);
+                    "Coop live combat: sent a late COMBAT_INIT to "
+                            + (observer ? "observer " : "pilot ") + client
+                            + " (seat netId=" + seatNetId + (observer ? ", observer" : "") + ") battle=" + battleId);
         }
     }
 
     private int seatNetIdOf(String playerId) {
+        if (session.isObserverPlayer(playerId)) {
+            return 0;
+        }
         PilotSeat seat = seatsByPlayer.get(playerId);
         return seat == null ? 0 : seat.netId;
     }
@@ -732,6 +746,11 @@ public final class CoopLiveCombatAuthority {
      */
     private void pickInitialPilotShips(long nowMillis) {
         for (String playerId : session.clients()) {
+            // An observer's fleet fights under the vanilla AI: seating it would put a remote AI on
+            // one of the observer's own hulls and answer a key the observer is not pressing.
+            if (session.isObserverPlayer(playerId)) {
+                continue;
+            }
             PilotSeat seat = seatsByPlayer.get(playerId);
             if (seat != null && seat.ship.isAlive() && !seat.ship.isHulk()) {
                 continue;
@@ -768,6 +787,10 @@ public final class CoopLiveCombatAuthority {
 
     private void attachRemotePilot(String playerId, ShipAPI ship, int netId) {
         String id = playerId == null ? "" : playerId.trim();
+        // Observers have no seat by definition; this is the backstop for any path that tries.
+        if (session.isObserverPlayer(id)) {
+            return;
+        }
         // A ship the local pilot is sitting in is never a client's to fly. Without this the
         // "remote ship" heuristic could hand the fight owner's own flagship to CoopRemotePilotShipAI
         // and the owner lost control of it mid-battle.
@@ -858,6 +881,11 @@ public final class CoopLiveCombatAuthority {
         Set<String> clients = session.clients();
         releaseSeatsForDepartedClients(clients);
         for (String playerId : clients) {
+            // Observers are never seated and never sent a pilot switch: their camera follows the
+            // fighting side's stream, and their hulls stay on the ally task manager.
+            if (session.isObserverPlayer(playerId)) {
+                continue;
+            }
             PilotSeat seat = seatsByPlayer.get(playerId);
             // Re-attach if this client's input resumed after an earlier timeout fallback.
             if (seat != null && seat.ship.isAlive() && !seat.ship.isHulk()) {
@@ -953,6 +981,10 @@ public final class CoopLiveCombatAuthority {
     private void handlePilotSwitch(String battleId, String requestedBy, int deltaOrTarget, int mode) {
         String playerId = requestedBy == null || requestedBy.isBlank()
                 ? session.partnerPlayerId() : requestedBy.trim();
+        // An observer has no cockpit to switch away from; a stray request is not a seat change.
+        if (session.isObserverPlayer(playerId)) {
+            return;
+        }
         Set<String> clients = session.clients();
         if (!clients.isEmpty() && !clients.contains(playerId)) {
             return;

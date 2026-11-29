@@ -6015,6 +6015,18 @@ public final class CoopCampaignReplicator
                     ? CoopWorldEntitySpawn.Orbit.NONE
                     : new CoopWorldEntitySpawn.Orbit(CoopEntityIds.keyOf(focus), built.getCircularOrbitAngle(),
                             built.getCircularOrbitRadius(), built.getCircularOrbitPeriod());
+            if (orbit.isPresent()) {
+                CoopLog.info(CoopCampaignReplicator.class, "Coop reported construction "
+                        + coopEntityId + " type=" + built.getCustomEntityType()
+                        + " focus=" + orbit.focusId() + " angle=" + orbit.angle()
+                        + " radius=" + orbit.radius() + " period=" + orbit.period());
+            } else {
+                CoopLog.info(CoopCampaignReplicator.class, "Coop reported construction "
+                        + coopEntityId + " type=" + built.getCustomEntityType()
+                        + " with NO orbit (focus=" + (focus == null ? "null" : focus.getId())
+                        + "); the peer will pin it at " + built.getLocation().x + ","
+                        + built.getLocation().y);
+            }
             FactionAPI faction = built.getFaction();
             CoopWorldEntitySpawn spawn = new CoopWorldEntitySpawn(
                     coopEntityId,
@@ -6143,6 +6155,13 @@ public final class CoopCampaignReplicator
             entity.setDiscoveryXP(null);
         }
         applySpawnOrbit(sector, entity, spawn);
+        CoopLog.info(CoopCampaignReplicator.class, "Coop spawn " + spawn.coopEntityId()
+                + " placed at " + spawn.x() + "," + spawn.y() + " orbit="
+                + (spawn.orbit().isPresent()
+                        ? (spawn.orbit().focusId() + " angle=" + spawn.orbit().angle()
+                                + " radius=" + spawn.orbit().radius()
+                                + " period=" + spawn.orbit().period())
+                        : "none (fixed)"));
         entity.getMemoryWithoutUpdate().set(CoopWorldEntitySpawn.COOP_ENTITY_TAG, spawn.coopEntityId());
         removeConsumedStableLocation(sector, spawn);
         if (entity instanceof CustomCampaignEntityAPI custom && custom.getCargo() != null) {

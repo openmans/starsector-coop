@@ -4,7 +4,7 @@ Two to four people, two to four copies of Starsector 0.98.5a-RC9, one campaign. 
 from a shared seed and everyone flies around in it at the same time, on one calendar. The host's game
 is the authority: it runs the NPC fleets, the markets, the economy and the colonies, and every
 guest's game mirrors them. Joint battles are native: partners can fly their own ships in the same
-real-time fight, command their fleet on the Tactical Map, or send it in as an AI ally. Author:
+real-time fight, or send their fleet in as an AI ally and watch the battle as an observer. Author:
 AyoKeito.
 
 Everyone needs the same `coop-0.2.40.zip` from the [latest release](https://github.com/openmans/starsector-coop/releases/latest).
@@ -56,7 +56,7 @@ same native Host / Join dialog.
 campaign on both sides. Battles do not: with `coop.liveWorldInCombat=true` (the default) the world
 keeps running at 1x while someone fights, so a partner can keep playing, trade, or join the battle;
 set it to `false` to pause the campaign during combat instead. Vanilla guest screens pause while
-open when `coop.pauseOnGuestScreens=true` (the default); the campaign map, the Tactical Map and chat
+open when `coop.pauseOnGuestScreens=true` (the default); the campaign map and chat
 never pause. The status line names who is holding the clock. Fast-forward is shared and both clocks
 speed up together.
 
@@ -102,9 +102,8 @@ command. A partner whose fleet is within `coop.allyJoinRange` (default `3000 su`
 `700..10000`) gets a live join prompt and can:
 
 - fly their own ship inside the same real-time battle;
-- command their contributed ships on the **Tactical Map**
-  (`ENGAGE / ESCORT / DEFEND / CAPTURE / WAYPOINT / RETREAT / CANCEL`);
-- send their fleet as an **AI ally** against a side it is already hostile to.
+- send their fleet as an **AI ally** against a side it is already hostile to, and watch the fight
+  from the **observer** view (camera only, no ship control).
 
 Losses are real: a ship destroyed in a shared battle is gone from its owner's fleet, and surviving
 hull and CR are written back to the real ships. Post-battle, the owner can recover their destroyed
