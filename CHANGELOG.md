@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.40 (R4: quiet desync detection, Russian player docs; R5: relay holds 2-3 guests)
+
+- **Quiet world desync is detected.** Every 30 s both sides send a deterministic fingerprint of the
+  parts of the world that must match - campaign day/hour, player colonies with their industries,
+  faction reputation, and the NPC fleet counts in the current system (nothing personal: credits,
+  cargo, your own fleet are excluded on purpose). A mismatch names the component that differs, writes
+  one feed line, a WARN and a `COOP-DOCTOR code=COOP-DESYNC` marker; nothing is repaired. Reports are
+  throttled to one per two minutes and stop after three in a row.
+- **Russian player documentation**: `docs/player/ru/` carries CONNECT, INSTALL, LIMITATIONS, LISTING
+  and REPORTING, each pointing at its English original as authoritative, linked from README and
+  LISTING.
+- **The relay holds a host and 2-3 guests** (`coop.maxGuests`): the host opens one `RELAY_REGISTER`
+  socket per guest slot, the room keeps a pool of host sockets and each `RELAY_JOIN` takes its own,
+  so no frame tagging was needed. One guest leaving tears down only its pair; `maxGuests=1` keeps the
+  old two-field handshake byte for byte.
+- Documentation truth pass on the findings of the translation: CONNECT no longer claims plaintext is
+  the only encryption (AES-256-GCM exists) and lists `TR` in `coop.hudCorner`; versions in LISTING
+  and INSTALL bumped; the Wingman removal reads 0.2.33 everywhere.
+- Tests: 4 870 total, 0 failures.
+
 ## 0.2.39 (R4: a status line that tells you how the session is, and help where you need it)
 
 - **Session status line in the HUD**, under the role line, on the same 100 ms tick and with no extra

@@ -1,5 +1,6 @@
 package coop.net;
 
+import coop.desync.CoopWorldFingerprint;
 import coop.handshake.CoopHandshakeManifest;
 import coop.session.CoopPlayerInfo;
 
@@ -405,7 +406,19 @@ public final class CoopMessages {
          * campaign the host has left. The guest answers by loading its own save for that campaign,
          * which is the only file that carries its fleet.
          */
-        SESSION_LOAD
+        SESSION_LOAD,
+        /**
+         * R4-2: bidirectional, once every 30 s, each side's digest of the campaign facts both engines
+         * are supposed to share - see {@link coop.desync.CoopWorldFingerprint} for exactly what is
+         * hashed and why local state is not.
+         *
+         * <p>Informational and periodic: losing one costs a sample, not a fact, and the next one
+         * arrives 30 s later. That is why it is <b>not</b> on {@link #isReliableOneShot} and why it
+         * does not survive the drop edge - a fingerprint sampled before a reconnect describes a
+         * connection that no longer exists, and comparing it after the resume would report the
+         * resume's own rebroadcast window as a desync.
+         */
+        WORLD_FINGERPRINT
     }
 
     /**
@@ -500,6 +513,9 @@ public final class CoopMessages {
                   // Phase 33: the announcement half of the ally pair. The result that follows carries
                   // the facts and is reliable; this one costs a HUD line if it is lost.
                   ALLY_BATTLE_JOIN,
+                  // R4-2: a periodic sample, superseded by the next one in 30 s. Replaying a stale
+                  // sample after a resume would describe a world that has already moved on.
+                  WORLD_FINGERPRINT,
                   PING, PONG, UDP_PROBE, PATH_PROBE -> false;
         };
     }
@@ -3017,6 +3033,41 @@ public final class CoopMessages {
                 payload.requiredString("campaignId"),
                 payload.optionalString("characterName", ""),
                 payload.optionalString("saveDirName", ""));
+    }
+
+    /**
+     * R4-2: one side's world fingerprint and the location key it counted NPC fleets in. Both are
+     * opaque to the transport; the receiver compares them component by component.
+     *
+     * <p>No {@code sessionId} inside the payload: the envelope already carries it, and a second copy
+     * is a second thing that can disagree with the one the receiver gated on.
+     */
+    public static Message worldFingerprint(String sessionId, long seq, long sentAtMillis,
+                                           CoopWorldFingerprint.Fingerprint fingerprint,
+                                           String systemId) {
+        Objects.requireNonNull(fingerprint, "fingerprint");
+        return new Message(Type.WORLD_FINGERPRINT, requireText(sessionId, "sessionId"), seq, sentAtMillis,
+                "{\"hash\":\"" + escapeJson(requireText(fingerprint.hash(), "hash")) + "\","
+                        + "\"day\":\"" + escapeJson(requireText(fingerprint.day(), "day")) + "\","
+                        + "\"colonies\":\"" + escapeJson(requireText(fingerprint.colonies(), "colonies")) + "\","
+                        + "\"rep\":\"" + escapeJson(requireText(fingerprint.reputation(), "rep")) + "\","
+                        + "\"npc\":\"" + escapeJson(requireText(fingerprint.npc(), "npc")) + "\","
+                        + "\"systemId\":\"" + escapeJson(systemId == null ? "" : systemId) + "\"}");
+    }
+
+    /** Decoded {@link Type#WORLD_FINGERPRINT}. */
+    public record WorldFingerprint(CoopWorldFingerprint.Fingerprint fingerprint, String systemId) {
+    }
+
+    public static WorldFingerprint parseWorldFingerprint(Message message) {
+        Payload payload = payload(message);
+        CoopWorldFingerprint.Fingerprint fingerprint = new CoopWorldFingerprint.Fingerprint(
+                payload.requiredString("hash"),
+                payload.requiredString("day"),
+                payload.requiredString("colonies"),
+                payload.requiredString("rep"),
+                payload.requiredString("npc"));
+        return new WorldFingerprint(fingerprint, payload.optionalString("systemId", ""));
     }
 
     public static Message playerSaveSync(String sessionId, long seq, long sentAtMillis,

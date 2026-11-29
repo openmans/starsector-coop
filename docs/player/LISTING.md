@@ -1,4 +1,4 @@
-# Starsector Coop V1 (0.2.31)
+# Starsector Coop V1 (0.2.40)
 
 Two to four people, two to four copies of Starsector 0.98.5a-RC9, one campaign. The sector is generated once
 from a shared seed and everyone flies around in it at the same time, on one calendar. The host's game
@@ -7,8 +7,10 @@ guest's game mirrors them. Joint battles are native: partners can fly their own 
 real-time fight, command their fleet on the Tactical Map, or send it in as an AI ally. Author:
 AyoKeito.
 
-Everyone needs the same `coop-0.2.31.zip` from the [latest release](https://github.com/openmans/starsector-coop/releases/latest).
+Everyone needs the same `coop-0.2.40.zip` from the [latest release](https://github.com/openmans/starsector-coop/releases/latest).
 Keep copies of every save before updating.
+
+Русский перевод: [docs/player/ru/](ru/)
 
 ## Requirements
 

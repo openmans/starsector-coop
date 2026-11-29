@@ -56,7 +56,7 @@ For one-click setup on Windows, run **`Starsector Coop Launcher.exe`** from the
 [latest release](https://github.com/openmans/starsector-coop/releases/latest) — it downloads and
 unpacks the archive automatically.
 
-To install manually, download `coop-0.2.31.zip` from the
+To install manually, download `coop-0.2.40.zip` from the
 [latest release](https://github.com/openmans/starsector-coop/releases/latest).
 Both players need this packaged ZIP, which contains the launcher, game jars and data.
 

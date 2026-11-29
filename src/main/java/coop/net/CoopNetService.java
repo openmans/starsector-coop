@@ -901,16 +901,26 @@ public class CoopNetService {
                             + " directly instead.");
                 }
                 try {
-                    SocketChannel bridged = openRelayChannelLocked(
-                            CoopRelayProtocol.formatRegister(room, token));
-                    attachChannelLocked(freeSlotLocked(), bridged);
+                    // R5-1: a relay room holds the host plus every guest slot this session accepts.
+                    // Each slot is its own RELAY_REGISTER connection, so the relay never has to
+                    // tag frames: slot N's bytes go to whichever guest joined slot N, exactly as a
+                    // directly accepted peer connection would. With maxGuests=1 this is the old
+                    // single connection and the old two-field handshake line.
+                    int capacity = peerCapacity();
+                    for (int slot = 0; slot < capacity; slot++) {
+                        SocketChannel bridged = openRelayChannelLocked(
+                                CoopRelayProtocol.formatRegister(room, token, capacity));
+                        attachChannelLocked(freeSlotLocked(), bridged);
+                    }
                     relayActive = true;
                     // UDP cannot traverse the relay, so the state stream has to ride TCP; opening
                     // no datagram channel at all is what makes the link-quality fallback take it
                     // there instead of waiting for a silence threshold.
                     CoopLog.info(CoopNetService.class, "Coop host registered on relay "
                             + relay.host() + ":" + relay.port() + " room=" + room
-                            + " (TCP only; state stream uses the TCP fallback)");
+                            + " (" + capacity + " guest slot"
+                            + (capacity == 1 ? "" : "s")
+                            + "; TCP only, state stream uses the TCP fallback)");
                     return;
                 } catch (Exception ex) {
                     shutdownLocked();

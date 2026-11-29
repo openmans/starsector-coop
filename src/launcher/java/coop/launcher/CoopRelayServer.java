@@ -2,37 +2,76 @@ package coop.launcher;
 
 import coop.net.CoopRelayProtocol;
 
-import java.io.BufferedReader;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Lightweight standalone CGNAT TCP relay server (Item 5) runnable directly from
  * {@code coop-launcher.jar --relay <port>} for players behind double NAT / CGNAT who cannot forward
  * ports or use VPN.
  *
- * <p>Pairs a {@code RELAY_REGISTER <room> <token>} host socket with a matching
- * {@code RELAY_JOIN <room> <token>} guest socket and transparently pumps raw TCP bytes in both
- * directions (including encrypted {@code ENC1:} frames without ever inspecting plaintext).
+ * <p>R5-1: a room carries a host plus up to {@link CoopRelayProtocol#MAX_GUESTS_PER_ROOM} guests,
+ * not one pair. The host opens one {@code RELAY_REGISTER} connection per guest slot
+ * ({@code RELAY_REGISTER <room> <token> <capacity>}); the relay keeps those unpaired connections in
+ * the room and pairs every {@code RELAY_JOIN} with a different one. Each pair is then pumped as a
+ * private raw TCP stream, including encrypted {@code ENC1:} frames the relay never inspects — no
+ * frame tags are needed because the streams never share a socket.
+ *
+ * <p>The room lives as long as one of the host's connections does. When a guest leaves, only its
+ * own pair is torn down; the other guests' pairs keep running. A host that reopens a slot (for
+ * instance after a guest disconnected) simply registers another connection: if the room is at
+ * capacity the oldest still-unpaired host socket is dropped to make room, which also heals a room
+ * left behind by a host that restarted.
  */
 public final class CoopRelayServer implements Closeable {
 
-    private record PendingHost(Socket socket, String token) {
+    /**
+     * One room: the host's unpaired register connections, the host sockets currently bridged to a
+     * guest, and the announced slot capacity. Guarded by {@link #roomsLock}.
+     */
+    private static final class Room {
+        final String code;
+        String token = "";
+        int capacity = 1;
+        final Deque<Socket> pendingHosts = new ArrayDeque<>();
+        final Set<Socket> pairedHosts =
+                Collections.newSetFromMap(new IdentityHashMap<>());
+
+        Room(String code) {
+            this.code = code;
+        }
+
+        boolean isIdle() {
+            return pendingHosts.isEmpty() && pairedHosts.isEmpty();
+        }
+    }
+
+    private record Claim(Room room, Socket host, String error) {
+        static Claim error(String reason) {
+            return new Claim(null, null, reason);
+        }
     }
 
     private final ServerSocket serverSocket;
-    private final Map<String, PendingHost> waitingRooms = new ConcurrentHashMap<>();
+    /** Guards {@link #rooms}: every add/remove/claim and the idle-room cleanup runs under it. */
+    private final Object roomsLock = new Object();
+    private final Map<String, Room> rooms = new HashMap<>();
     private final ExecutorService workers = Executors.newCachedThreadPool(r -> {
         Thread t = new Thread(r, "coop-relay-worker");
         t.setDaemon(true);
@@ -83,40 +122,114 @@ public final class CoopRelayServer implements Closeable {
             }
             socket.setSoTimeout(0);
             if (CoopRelayProtocol.CMD_REGISTER.equals(cmd.verb())) {
-                PendingHost previous = waitingRooms.put(cmd.roomCode(), new PendingHost(socket, cmd.token()));
-                if (previous != null) {
-                    closeQuietly(previous.socket());
-                }
-                writeUtf8(out, CoopRelayProtocol.formatOk());
+                registerHost(socket, out, cmd);
                 return;
             }
             if (CoopRelayProtocol.CMD_JOIN.equals(cmd.verb())) {
-                PendingHost host = waitingRooms.remove(cmd.roomCode());
-                if (host == null || host.socket().isClosed()) {
-                    writeUtf8(out, CoopRelayProtocol.formatError("room-not-found"));
-                    closeQuietly(socket);
-                    return;
-                }
-                if (!host.token().isEmpty() && !host.token().equals(cmd.token())) {
-                    waitingRooms.putIfAbsent(cmd.roomCode(), host);
-                    writeUtf8(out, CoopRelayProtocol.formatError("bad-token"));
+                Claim claim = claimHost(cmd);
+                if (claim.error() != null) {
+                    writeUtf8(out, CoopRelayProtocol.formatError(claim.error()));
                     closeQuietly(socket);
                     return;
                 }
                 writeUtf8(out, CoopRelayProtocol.formatOk());
-                bridge(host.socket(), socket);
+                bridge(claim.room(), claim.host(), socket);
             }
         } catch (IOException ex) {
             closeQuietly(socket);
         }
     }
 
-    private void bridge(Socket a, Socket b) {
-        workers.submit(() -> pump(a, b));
-        workers.submit(() -> pump(b, a));
+    /**
+     * Adds one host connection to a room's pool. Registering no longer replaces the previous host
+     * socket: every slot of a multi-guest room registers its own connection, and a host that
+     * reopens a slot registers another one. At capacity the oldest unpaired socket is dropped,
+     * which is also how a room left behind by a restarted host is healed.
+     */
+    private void registerHost(Socket socket, OutputStream out, CoopRelayProtocol.Command cmd)
+            throws IOException {
+        String error = null;
+        synchronized (roomsLock) {
+            Room room = rooms.get(cmd.roomCode());
+            if (room == null) {
+                room = new Room(cmd.roomCode());
+                rooms.put(room.code, room);
+            } else if (!room.token.isEmpty() && !room.token.equals(cmd.token())) {
+                error = "bad-token";
+            }
+            if (error == null) {
+                if (room.token.isEmpty()) {
+                    room.token = cmd.token();
+                }
+                room.capacity = Math.max(room.capacity,
+                        Math.min(CoopRelayProtocol.MAX_GUESTS_PER_ROOM, cmd.capacity()));
+                while (room.pendingHosts.size() + room.pairedHosts.size() >= room.capacity) {
+                    Socket oldest = room.pendingHosts.peekFirst();
+                    if (oldest == null) {
+                        error = "room-full";
+                        break;
+                    }
+                    room.pendingHosts.pollFirst();
+                    closeQuietly(oldest);
+                }
+            }
+            if (error == null) {
+                room.pendingHosts.addLast(socket);
+                // Written before the lock is released, so a JOIN racing this registration cannot
+                // claim the socket and pump guest bytes into a host that has not yet read its
+                // RELAY_OK line (which would be consumed as the handshake reply).
+                writeUtf8(out, CoopRelayProtocol.formatOk());
+                return;
+            }
+        }
+        writeUtf8(out, CoopRelayProtocol.formatError(error));
+        closeQuietly(socket);
     }
 
-    private static void pump(Socket from, Socket to) {
+    /** Pops one unpaired host connection for this guest, in the order the host opened them. */
+    private Claim claimHost(CoopRelayProtocol.Command cmd) {
+        synchronized (roomsLock) {
+            Room room = rooms.get(cmd.roomCode());
+            if (room == null) {
+                return Claim.error("room-not-found");
+            }
+            if (!room.token.isEmpty() && !room.token.equals(cmd.token())) {
+                return Claim.error("bad-token");
+            }
+            while (!room.pendingHosts.isEmpty()) {
+                Socket host = room.pendingHosts.pollFirst();
+                if (host == null || host.isClosed()) {
+                    closeQuietly(host);
+                    continue;
+                }
+                room.pairedHosts.add(host);
+                return new Claim(room, host, null);
+            }
+            // The room exists but every slot it was promised is already in use. A slot freed by a
+            // leaving guest has no host connection until the host re-registers it, so this is also
+            // the answer for "2 of 3 guests connected, host registered only 2 sockets".
+            return Claim.error("room-full");
+        }
+    }
+
+    private void bridge(Room room, Socket host, Socket guest) {
+        AtomicBoolean released = new AtomicBoolean();
+        Runnable release = () -> {
+            if (!released.compareAndSet(false, true)) {
+                return;
+            }
+            synchronized (roomsLock) {
+                room.pairedHosts.remove(host);
+                if (room.isIdle()) {
+                    rooms.remove(room.code, room);
+                }
+            }
+        };
+        workers.submit(() -> pump(host, guest, release));
+        workers.submit(() -> pump(guest, host, release));
+    }
+
+    private static void pump(Socket from, Socket to, Runnable onEnd) {
         byte[] buf = new byte[8192];
         try {
             InputStream in = from.getInputStream();
@@ -131,6 +244,7 @@ public final class CoopRelayServer implements Closeable {
         } finally {
             closeQuietly(from);
             closeQuietly(to);
+            onEnd.run();
         }
     }
 
@@ -170,10 +284,17 @@ public final class CoopRelayServer implements Closeable {
     public void close() throws IOException {
         running = false;
         serverSocket.close();
-        for (PendingHost pending : waitingRooms.values()) {
-            closeQuietly(pending.socket());
+        synchronized (roomsLock) {
+            for (Room room : rooms.values()) {
+                for (Socket pending : room.pendingHosts) {
+                    closeQuietly(pending);
+                }
+                for (Socket paired : room.pairedHosts) {
+                    closeQuietly(paired);
+                }
+            }
+            rooms.clear();
         }
-        waitingRooms.clear();
         workers.shutdownNow();
     }
 }

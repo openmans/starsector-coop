@@ -88,7 +88,8 @@ class CoopMessageTypePolicyTest {
             CoopMessages.Type.COMBAT_PROJ_HIT, CoopMessages.Type.COMBAT_MISSILE_STATE,
             CoopMessages.Type.COMBAT_BEAMS, CoopMessages.Type.COMBAT_EVENT,
             CoopMessages.Type.PLAYER_SAVE_SYNC,
-            CoopMessages.Type.SESSION_LOAD);
+            CoopMessages.Type.SESSION_LOAD,
+            CoopMessages.Type.WORLD_FINGERPRINT);
 
     // ---- table: CoopNetService.coalesceKey(Message) ------------------------------------------
     // Whitelist of whole-state snapshots that may supersede a queued copy of themselves; every
@@ -262,7 +263,9 @@ class CoopMessageTypePolicyTest {
             CoopMessages.Type.STORM_GRID, CoopMessages.Type.STORM_CONTROL,
             CoopMessages.Type.STREAM_ADD,
             CoopMessages.Type.BATTLE_STATUS,
-            CoopMessages.Type.DIALOG_SYNC);
+            CoopMessages.Type.DIALOG_SYNC,
+            // R4-2: a once-per-30 s sample, logged at DEBUG like the other periodic streams.
+            CoopMessages.Type.WORLD_FINGERPRINT);
 
     private static CoopMessages.Message message(CoopMessages.Type type) {
         return new CoopMessages.Message(type, "session-a", 1L, 0L, "{}");

@@ -4,10 +4,16 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.BufferedReader;
+import java.io.Closeable;
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -75,6 +81,68 @@ class CoopRelayTransportTest {
         }
     }
 
+    /**
+     * R5-1: one relay room, the host plus every guest slot it configured, and a guest leaving does
+     * not disturb the rest. The fake relay pairs each RELAY_JOIN with a different host connection,
+     * which is exactly what the launcher's CoopRelayServer does.
+     */
+    @Test
+    void twoGuestsShareOneRelayRoomAndOneLeavingLeavesTheOtherConnected() throws Exception {
+        String capacityProperty = CoopNetStartupConfig.MAX_GUESTS_PROPERTY;
+        String previousCapacity = System.getProperty(capacityProperty);
+        FakeRelay relay = new FakeRelay();
+        CoopNetService host = new CoopNetService();
+        CoopNetService guestA = new CoopNetService();
+        CoopNetService guestB = new CoopNetService();
+        try {
+            System.setProperty(capacityProperty, "2");
+            configure(relay.port());
+            host.setLocalSenderId("host-1");
+            host.startHost(7799);
+
+            assertTrue(waitUntil(() -> relay.handshakes().size() == 2, 5000L),
+                    "the host must register one relay connection per guest slot: "
+                            + relay.handshakes());
+            assertEquals(2, host.peerCapacity());
+            assertEquals(List.of(
+                            CoopRelayProtocol.CMD_REGISTER + " room-1 tok-1 2",
+                            CoopRelayProtocol.CMD_REGISTER + " room-1 tok-1 2"),
+                    relay.handshakes());
+            assertTrue(host.peerForTest(0).channelLive());
+            assertTrue(host.peerForTest(1).channelLive(),
+                    "both registered slots must be attachable, not just the first");
+
+            guestA.setLocalSenderId("guest-a");
+            guestA.connect("some-lan-host", 7777);
+            guestB.setLocalSenderId("guest-b");
+            guestB.connect("some-lan-host", 7777);
+
+            assertTrue(waitUntil(() -> relay.handshakes().size() == 4, 5000L),
+                    "both guests must complete their own RELAY_JOIN: " + relay.handshakes());
+            assertTrue(waitUntil(() -> relay.joinCount() == 2, 5000L));
+            assertTrue(waitUntil(guestA::isConnected, 5000L));
+            assertTrue(waitUntil(guestB::isConnected, 5000L));
+
+            guestA.shutdown();
+            assertTrue(waitUntil(() -> {
+                host.pollInbound(); // what the game pump does every frame
+                return liveHostChannels(host) == 1;
+            }, 5000L), "the host should keep exactly the surviving guest's channel");
+            assertTrue(guestB.isConnected(), "guest B must still be connected after guest A left");
+            assertEquals(1, liveHostChannels(host));
+        } finally {
+            guestA.shutdown();
+            guestB.shutdown();
+            host.shutdown();
+            relay.close();
+            if (previousCapacity == null) {
+                System.clearProperty(capacityProperty);
+            } else {
+                System.setProperty(capacityProperty, previousCapacity);
+            }
+        }
+    }
+
     @Test
     void aHostWithRelayAddressButNoRoomOrTokenRefusesToStartInsteadOfListeningDirectly() {
         System.setProperty(ADDRESS, "127.0.0.1:7799");
@@ -134,6 +202,178 @@ class CoopRelayTransportTest {
             Thread.sleep(20L);
         }
         assertFalse(handshakes.isEmpty(), "the relay never saw a handshake line");
+    }
+
+    private static boolean waitUntil(java.util.function.BooleanSupplier condition, long timeoutMillis)
+            throws InterruptedException {
+        long deadline = System.currentTimeMillis() + timeoutMillis;
+        while (System.currentTimeMillis() < deadline) {
+            if (condition.getAsBoolean()) {
+                return true;
+            }
+            Thread.sleep(20L);
+        }
+        return condition.getAsBoolean();
+    }
+
+    private static int liveHostChannels(CoopNetService host) {
+        int live = 0;
+        for (int slot = 0; slot < host.peerCapacity(); slot++) {
+            if (host.peerForTest(slot).channelLive()) {
+                live++;
+            }
+        }
+        return live;
+    }
+
+    /**
+     * A hand-rolled multi-room relay for the transport tests: it records every handshake, holds
+     * unpaired REGISTER sockets, pairs each JOIN with a different one, and pumps raw bytes. That is
+     * the minimum needed to prove the client half - the real launcher server has its own test.
+     */
+    private static final class FakeRelay implements Closeable {
+
+        private final ServerSocket server;
+        private final List<String> handshakes = new CopyOnWriteArrayList<>();
+        private final Deque<Socket> waitingHosts = new ArrayDeque<>();
+        private final List<Socket> accepted = new CopyOnWriteArrayList<>();
+        private volatile boolean running = true;
+
+        FakeRelay() throws IOException {
+            server = new ServerSocket(0);
+            Thread acceptor = new Thread(this::acceptLoop, "fake-coop-relay");
+            acceptor.setDaemon(true);
+            acceptor.start();
+        }
+
+        int port() {
+            return server.getLocalPort();
+        }
+
+        List<String> handshakes() {
+            return handshakes;
+        }
+
+        long joinCount() {
+            return handshakes.stream().filter(line -> line.startsWith(CoopRelayProtocol.CMD_JOIN))
+                    .count();
+        }
+
+        private void acceptLoop() {
+            while (running) {
+                try {
+                    Socket socket = server.accept();
+                    accepted.add(socket);
+                    Thread worker = new Thread(() -> handle(socket), "fake-coop-relay-conn");
+                    worker.setDaemon(true);
+                    worker.start();
+                } catch (IOException ex) {
+                    return;
+                }
+            }
+        }
+
+        private void handle(Socket socket) {
+            try {
+                socket.setSoTimeout(5000);
+                String line = readHandshakeLine(socket);
+                if (line == null) {
+                    closeQuietly(socket);
+                    return;
+                }
+                handshakes.add(line);
+                CoopRelayProtocol.Command command = CoopRelayProtocol.parseCommand(line);
+                OutputStream out = socket.getOutputStream();
+                if (command != null && CoopRelayProtocol.CMD_REGISTER.equals(command.verb())) {
+                    synchronized (waitingHosts) {
+                        waitingHosts.addLast(socket);
+                    }
+                    writeUtf8(out, CoopRelayProtocol.formatOk());
+                    socket.setSoTimeout(0);
+                    return;
+                }
+                Socket host;
+                synchronized (waitingHosts) {
+                    host = waitingHosts.pollFirst();
+                }
+                if (host == null) {
+                    writeUtf8(out, CoopRelayProtocol.formatError("room-full"));
+                    closeQuietly(socket);
+                    return;
+                }
+                socket.setSoTimeout(0);
+                writeUtf8(out, CoopRelayProtocol.formatOk());
+                pump(host, socket);
+                pump(socket, host);
+            } catch (IOException ex) {
+                closeQuietly(socket);
+            }
+        }
+
+        private static void pump(Socket from, Socket to) {
+            Thread worker = new Thread(() -> {
+                byte[] buffer = new byte[8192];
+                try {
+                    InputStream in = from.getInputStream();
+                    OutputStream out = to.getOutputStream();
+                    int n;
+                    while ((n = in.read(buffer)) > 0) {
+                        out.write(buffer, 0, n);
+                        out.flush();
+                    }
+                } catch (IOException ignored) {
+                    // peer closed
+                } finally {
+                    closeQuietly(from);
+                    closeQuietly(to);
+                }
+            }, "fake-coop-relay-pump");
+            worker.setDaemon(true);
+            worker.start();
+        }
+
+        private static String readHandshakeLine(Socket socket) throws IOException {
+            InputStream in = socket.getInputStream();
+            StringBuilder sb = new StringBuilder(64);
+            int b;
+            while ((b = in.read()) >= 0) {
+                if (b == '\n') {
+                    break;
+                }
+                if (b != '\r') {
+                    sb.append((char) b);
+                    if (sb.length() > 256) {
+                        break;
+                    }
+                }
+            }
+            return sb.toString();
+        }
+
+        private static void writeUtf8(OutputStream out, String text) throws IOException {
+            out.write(text.getBytes(StandardCharsets.UTF_8));
+            out.flush();
+        }
+
+        private static void closeQuietly(Socket socket) {
+            try {
+                if (socket != null) {
+                    socket.close();
+                }
+            } catch (IOException ignored) {
+                // ignore
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            running = false;
+            server.close();
+            for (Socket socket : accepted) {
+                closeQuietly(socket);
+            }
+            accepted.clear();
+        }
     }
 
     /** Accepts one socket, records its handshake line, and answers RELAY_OK. */

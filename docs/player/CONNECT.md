@@ -68,8 +68,10 @@ started.
 A mesh VPN gives both PCs an extra IP address on a private network that spans the Internet. The mod
 opens ordinary sockets, so that address is just another network card to it. No game settings change.
 
-It is also the only encryption in the picture. Co-op traffic is plaintext JSON; a VPN wraps the whole
-session in its own encryption.
+A VPN is not the only encryption in the picture: the mod itself can seal every TCP frame and UDP
+datagram with AES-256-GCM (`coop.encryption=aes-gcm` plus a shared `coop.password`, see INSTALL
+section 9), and it refuses a peer that is not sealed. Plaintext TCP/UDP remains the default for
+zero-config sessions, and a VPN is still the simplest way to hide the addresses themselves.
 
 Each tier below is written as `-D` properties on the `vmparams` line. In the launcher they are the
 Port field in **Edit connection** on the host, the Host address and Port fields in the guest's
@@ -300,7 +302,7 @@ already owns the clock and forcing a pause underneath it caused the frozen-dialo
 
 ### The status line
 
-One line in a corner of the campaign screen (top right by default; `-Dcoop.hudCorner=TL|BR|BL`
+One line in a corner of the campaign screen (top right by default; `-Dcoop.hudCorner=TR|TL|BR|BL`
 moves it, `-Dcoop.hud.disable=true` removes it). Segments are separated by a dot and only appear
 when they mean something. A second line joins it for five seconds whenever either of you presses the
 log marker key, reading `marked host#3: the note` on the side that pressed it and

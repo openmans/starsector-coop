@@ -28,6 +28,10 @@ import coop.combat.CoopBattleResultReconciler;
 import coop.combat.CoopNpcThreatWatcher;
 import coop.config.CoopOptionsRegistry;
 import coop.debug.CoopLightMessageHold;
+import coop.desync.CoopWorldFingerprint;
+import coop.desync.CoopWorldFingerprintMonitor;
+import coop.desync.CoopWorldFingerprintReport;
+import coop.desync.CoopWorldSnapshot;
 import coop.fleet.CoopFleetMirror;
 import coop.fleet.CoopFleetMirrorRegistry;
 import coop.fleet.CoopFleetSnapshot;
@@ -694,6 +698,20 @@ public class CoopNetPump implements EveryFrameScript {
     private long nextStatsSampleAtMillis;
     private long nextStatsBroadcastAtMillis;
     private long nextStatsNetWorthAtMillis;
+
+    // ---- R4-2 world fingerprint -------------------------------------------------------------------
+    /**
+     * How often each side samples the shared campaign and sends {@code WORLD_FINGERPRINT}. Long
+     * enough that NPC population churn is the only noisy input, short enough that a missing colony
+     * is found in the same play session.
+     */
+    private static final long WORLD_FINGERPRINT_INTERVAL_MILLIS =
+            coop.desync.CoopWorldSnapshot.CAPTURE_INTERVAL_MILLIS;
+    private long nextWorldFingerprintAtMillis;
+    /** The session the monitor's three-strike latch belongs to; a new session starts clean. */
+    private String worldFingerprintSessionId;
+    private final coop.desync.CoopWorldFingerprintMonitor worldFingerprintMonitor =
+            new coop.desync.CoopWorldFingerprintMonitor();
     /** Day count carried out of the save, so a reload does not freeze the monotonic gauge. */
     private float statsDayOffset;
     /** {@code getTimestamp()} at the first sample after a load; 0 means "not taken yet". */
@@ -1242,6 +1260,9 @@ public class CoopNetPump implements EveryFrameScript {
         // forced one behind the lobby release (releaseLobbyNow), and letting the periodic timer also
         // fire on the first frame would put two identical payloads on the wire back to back.
         this.nextStatsBroadcastAtMillis = now + STATS_BROADCAST_INTERVAL_MILLIS;
+        // R4-2: first sample as soon as the lobby releases, so a drift that predates the session is
+        // named in the first minute rather than after two 30 s intervals.
+        this.nextWorldFingerprintAtMillis = now;
         // net-fix-1: the outbound twin of dispatchInbound's grace whitelist, installed on the
         // transport itself. Last, so every field the two predicates read is assigned. Semantic
         // traffic written onto an unproven socket during a grace window is not delivered - the
@@ -2251,6 +2272,121 @@ public class CoopNetPump implements EveryFrameScript {
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopNetPump.class, "Failed to apply SESSION_STATS", ex);
         }
+    }
+
+    // ---- R4-2 world fingerprint -------------------------------------------------------------------
+
+    /**
+     * Both roles, once every {@link #WORLD_FINGERPRINT_INTERVAL_MILLIS}: sample the shared campaign,
+     * send the digest, and let the peer compare it with its own. This side does its comparing on the
+     * <em>receive</em> side only, so two peers on opposite 30 s phases still produce exactly one
+     * comparison per received sample rather than two.
+     *
+     * <p>A new session id resets the monitor: the three-strike latch and the two-minute throttle are
+     * per-session facts, and carrying them into a fresh session would suppress the first divergence
+     * of a campaign that has only just loaded.
+     */
+    private void tickWorldFingerprint(long now) {
+        String sessionId = sessionState.sessionId();
+        if (!Objects.equals(worldFingerprintSessionId, sessionId)) {
+            worldFingerprintSessionId = sessionId;
+            worldFingerprintMonitor.reset();
+            nextWorldFingerprintAtMillis = now;
+        }
+        if (sessionId == null || !isSessionPlayable() || !service.isConnected()
+                || !peerProvenForOutbound()) {
+            return;
+        }
+        if (now < nextWorldFingerprintAtMillis) {
+            return;
+        }
+        nextWorldFingerprintAtMillis = now + WORLD_FINGERPRINT_INTERVAL_MILLIS;
+        try {
+            CoopWorldSnapshot.Capture capture = CoopWorldSnapshot.capture(sectorOrNull());
+            if (capture == null) {
+                return;
+            }
+            CoopMessages.Message message = CoopMessages.worldFingerprint(sessionId,
+                    service.nextSeq(), now, capture.fingerprint(), capture.systemId());
+            service.send(message);
+            log("outbound", message);
+        } catch (RuntimeException | LinkageError ex) {
+            // A diagnostic must never be the reason a campaign frame fails.
+            CoopLog.warn(CoopNetPump.class, "Coop could not send WORLD_FINGERPRINT", ex);
+        }
+    }
+
+    /**
+     * Compares the peer's sample with a fresh local one and reports the first difference, subject to
+     * {@link CoopWorldFingerprintMonitor}'s throttle.
+     *
+     * <p>The local capture is taken here rather than reused from the last outbound sample: the two
+     * peers' 30 s phases are independent, so the peer's sample may be almost a full interval old. A
+     * fresh read narrows the NPC-count skew to the network hop.
+     */
+    private void handleWorldFingerprint(CoopMessages.Message message) {
+        if (!isSessionPlayable()) {
+            return;
+        }
+        try {
+            CoopMessages.WorldFingerprint received = CoopMessages.parseWorldFingerprint(message);
+            CoopWorldSnapshot.Capture local = CoopWorldSnapshot.capture(sectorOrNull());
+            if (local == null) {
+                return;
+            }
+            CoopWorldFingerprintMonitor.Decision decision = worldFingerprintMonitor.observe(
+                    local.fingerprint(), local.systemId(),
+                    received.fingerprint(), received.systemId(),
+                    clockMillis.getAsLong());
+            if (!decision.reported()) {
+                return;
+            }
+            reportWorldDivergence(decision);
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop could not compare WORLD_FINGERPRINT", ex);
+        }
+    }
+
+    /**
+     * The one report a divergence produces: WARN, then the marker line, then the feed line. No dialog
+     * and no repair - the detector's whole contract is to make a silently diverged world visible
+     * without touching either copy of it.
+     */
+    private void reportWorldDivergence(CoopWorldFingerprintMonitor.Decision decision) {
+        String component = decision.component();
+        CoopLog.warn(CoopNetPump.class, CoopWorldFingerprintReport.warnLine(component,
+                decision.localHash(), decision.remoteHash()));
+        CoopLog.warn(CoopNetPump.class, CoopWorldFingerprintReport.markerLine(
+                desyncCorrelationId(), service.role(), sessionState.localName(),
+                sessionState.remoteName(), component, decision.localHash(), decision.remoteHash()));
+        postFeed(FEED_DESYNC, clockMillis.getAsLong(), CoopWorldFingerprintReport.feedLine(
+                CoopUiLang.isRussian(), component, decision.localHash(), decision.remoteHash()),
+                FEED_WARN_COLOR);
+    }
+
+    /** Test seam: the monitor behind the three-strike and throttle rules. */
+    CoopWorldFingerprintMonitor worldFingerprintMonitorForTest() {
+        return worldFingerprintMonitor;
+    }
+
+    /** Test seam: when the next outbound sample is due. */
+    long nextWorldFingerprintAtMillisForTest() {
+        return nextWorldFingerprintAtMillis;
+    }
+
+    /** Test seam: forces the next sample due, so a pump test does not have to advance 30 s. */
+    void forceWorldFingerprintNowForTest() {
+        nextWorldFingerprintAtMillis = 0L;
+    }
+
+    /**
+     * Test seam: the monitor decision for one pair of live captures, without a socket. Kept here
+     * because the pump owns the per-session monitor; the comparison itself is pure.
+     */
+    CoopWorldFingerprintMonitor.Decision observeWorldFingerprintForTest(
+            CoopWorldFingerprint.Fingerprint local, String localSystemId,
+            CoopWorldFingerprint.Fingerprint remote, String remoteSystemId, long now) {
+        return worldFingerprintMonitor.observe(local, localSystemId, remote, remoteSystemId, now);
     }
 
     /**
@@ -3901,6 +4037,9 @@ public class CoopNetPump implements EveryFrameScript {
         // Phase 21: after the lobby, so the release that starts the session is already visible and
         // isSessionPlayable() is true on the very frame the first sample is taken.
         tickSessionStats(clockMillis.getAsLong());
+        // R4-2: right behind the stats tick, which is the other once-per-30 s periodic producer. It
+        // samples the same kind of campaign state and only writes when the worlds actually diverged.
+        tickWorldFingerprint(clockMillis.getAsLong());
         // Phase 28 M2: after the drain (a snapshot that landed this frame is already applied) and
         // before syncSharedPause, which is the one consumer that reads the policy this frame.
         tickOptionsPolicy();
@@ -5353,6 +5492,10 @@ public class CoopNetPump implements EveryFrameScript {
                  SEED_LOCK_REQUEST, SEED_LOCK_ACK, SEED_LOCK_REJECT,
                  SESSION_RESUME_REQUEST, SESSION_RESUME_ACCEPT, SESSION_RESUME_REJECT,
                  READY_STATE, FLEET_ROSTER_REQUEST, LINK_STATUS,
+                 // R4-2: a pre-drop sample describes the world at the old socket's last frame.
+                 // Applying it after the resume would compare it with a world that has just been
+                 // rebroadcast, which is exactly the transient this detector must not call a desync.
+                 WORLD_FINGERPRINT,
                  PING, PONG, UDP_PROBE, PATH_PROBE -> false;
         };
     }
@@ -5467,6 +5610,9 @@ public class CoopNetPump implements EveryFrameScript {
         // out the 5 Hz cadence; the guest snapshot is cheap and re-establishes the save material.
         nextTimeSnapshotAtMillis = 0L;
         nextGuestSnapshotAtMillis = 0L;
+        // R4-2: the returning peer's first comparison should not wait out the 30 s cadence; the
+        // resume rebroadcast is the moment both sides are closest to identical.
+        nextWorldFingerprintAtMillis = 0L;
         // Phase 32 (red-team P0-1): the storage-unlock baseline and the commission first-poll are
         // once-per-session and the replicator is NOT torn down by a reconnect grace
         // (campaignReplicatorShouldBeActive keeps it alive), so nothing re-armed them. Both kept
@@ -6212,6 +6358,7 @@ public class CoopNetPump implements EveryFrameScript {
             case READY_STATE -> handleReadyState(message);
             case SESSION_STATS -> handleSessionStats(message);
             case SHIP_LOST -> handleShipLost(message);
+            case WORLD_FINGERPRINT -> handleWorldFingerprint(message);
             case OPTIONS_SNAPSHOT -> handleOptionsSnapshot(message);
             case OPTIONS_APPLIED -> handleOptionsApplied(message);
             case LOBBY_STATUS -> handleLobbyStatus(message);
@@ -13740,6 +13887,9 @@ public class CoopNetPump implements EveryFrameScript {
                 || type == CoopMessages.Type.STORM_CONTROL
                 || type == CoopMessages.Type.STREAM_ADD
                 || type == CoopMessages.Type.BATTLE_STATUS
-                || type == CoopMessages.Type.DIALOG_SYNC;
+                || type == CoopMessages.Type.DIALOG_SYNC
+                // R4-2: periodic background chatter every 30 s; INFO would put two lines a minute in
+                // every session log for a comparison that normally has nothing to say.
+                || type == CoopMessages.Type.WORLD_FINGERPRINT;
     }
 }

@@ -203,6 +203,17 @@ class CoopExtendedFeaturesTest {
         CoopRelayProtocol.Command join = CoopRelayProtocol.parseCommand(
                 CoopRelayProtocol.formatJoin("ROOM-42", "tok123"));
         assertEquals(new CoopRelayProtocol.Command("RELAY_JOIN", "ROOM-42", "tok123"), join);
+
+        // R5-1: a multi-guest registration carries its slot count; one slot keeps the old line.
+        CoopRelayProtocol.Command multi = CoopRelayProtocol.parseCommand(
+                CoopRelayProtocol.formatRegister("ROOM-42", "tok123", 3));
+        assertEquals(new CoopRelayProtocol.Command("RELAY_REGISTER", "ROOM-42", "tok123", 3), multi);
+        assertEquals(CoopRelayProtocol.CMD_REGISTER + " ROOM-42 tok123\n",
+                CoopRelayProtocol.formatRegister("ROOM-42", "tok123", 1),
+                "a single-slot host must stay byte-compatible with the pre-R5-1 handshake");
+        assertEquals(3, CoopRelayProtocol.parseCommand(
+                CoopRelayProtocol.formatRegister("ROOM-42", "tok123", 9)).capacity(),
+                "capacity is clamped to the protocol's room limit");
     }
 
 }
