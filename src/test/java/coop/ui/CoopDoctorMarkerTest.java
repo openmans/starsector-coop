@@ -192,6 +192,25 @@ class CoopDoctorMarkerTest {
     }
 
     @Test
+    void aCryptoMismatchMarkerNamesItsOwnCodeAndTheEvidence() {
+        String line = CoopDoctorMarker.formatCryptoMismatch(
+                "session-4471", CoopConnectionRole.HOST, "Artur",
+                "peer slot 0 at 192.0.2.4", 3);
+
+        assertFalse(line.contains("\n"));
+        assertTrue(line.startsWith("[COOP-DOCTOR] code=COOP-CRYPTO sessionId=session-4471"), line);
+        assertTrue(line.contains(" role=HOST "), line);
+        assertTrue(line.contains(" remote=\"peer slot 0 at 192.0.2.4\""), line);
+        assertTrue(line.contains(" frames=3 "), line);
+        assertTrue(line.contains("coop.password/coop.encryption mismatch"), line);
+    }
+
+    @Test
+    void logCryptoMismatchDoesNotThrowWithoutARunningGame() {
+        CoopDoctorMarker.logCryptoMismatch(null, CoopConnectionRole.NONE, null, "", 3);
+    }
+
+    @Test
     void logDoesNotThrowWithoutARunningGame() {
         CoopDesyncReason reason = CoopDesyncReason.classify("anything", CoopDesyncReason.Source.OTHER);
         CoopDoctorMarker.log(reason, "session-1", CoopConnectionRole.GUEST, "a", "b");

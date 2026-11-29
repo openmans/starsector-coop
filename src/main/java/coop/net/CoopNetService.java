@@ -214,6 +214,26 @@ public class CoopNetService {
      */
     static final long HANDSHAKE_DEADLINE_MILLIS = 15_000L;
     /**
+     * Consecutive frames from one peer that arrive with a seal this side cannot open, before the
+     * transport says out loud what it suspects: a different {@code coop.password} or
+     * {@code coop.encryption} on the two PCs. Three is the smallest number that cannot be a single
+     * corrupted frame. The counter survives a reconnect, so a guest whose lobby hello fails on every
+     * attempt still reaches it — which is the shape this failure actually has: the host answers
+     * nothing, the 15 s handshake deadline drops the socket, and the guest's retry brings the next
+     * hello.
+     *
+     * <p>Counted per peer and reset by any frame that does open (see {@code CoopPeerLink}); the
+     * warning is emitted once per peer and launch, and the pump reads the flag to put the same
+     * sentence in the lobby and the campaign feed.
+     */
+    static final int ENCRYPTION_MISMATCH_FRAMES = 3;
+    /**
+     * Prefix every refusal caused by an unusable relay configuration starts with. The pump uses it
+     * to show the text verbatim instead of the general "could not open the port" explanation, which
+     * is certainly wrong for a launch that never tried to open a port.
+     */
+    public static final String RELAY_CONFIG_ERROR_PREFIX = "Coop relay configuration error: ";
+    /**
      * Failed password proofs from one source before its cooldown starts (red-team A3). A wrong guess
      * drops the connection, which frees the slot, which is why the connection-attempt throttle never
      * saw guessing as abuse: every guess looked like a first attempt.
@@ -413,6 +433,22 @@ public class CoopNetService {
     /** Datagrams that failed to open (wrong key / encryption mismatch); counted apart from garbage. */
     private long droppedUndecryptableDatagrams;
     private boolean undecryptableDatagramWarned;
+    /**
+     * Set once {@link #ENCRYPTION_MISMATCH_FRAMES} consecutive frames from one peer would not open.
+     * Volatile because the pump reads it outside {@link #lifecycleLock}; everything else here that
+     * crosses that boundary is either immutable or a snapshot.
+     */
+    private volatile boolean encryptionMismatchSuspected;
+    /** The peer the suspicion is about, for the log/doctor line; empty until it is set. */
+    private volatile String encryptionMismatchPeer = "";
+    /** Consecutive failures that raised {@link #encryptionMismatchSuspected}. */
+    private volatile int encryptionMismatchFrames;
+    /**
+     * True when this session's only wire is the relay bridge. UDP cannot traverse the relay at all,
+     * so the pump must not wait out the ordinary 10 s UDP-silence rule before moving the state
+     * stream onto TCP; {@link #relayTransportActive()} is what it reads.
+     */
+    private volatile boolean relayActive;
 
     /** Composed datagrams the pump rerouted onto TCP for exceeding {@link #MAX_DATAGRAM_BYTES}. */
     private long escalatedToTcp;
@@ -804,27 +840,30 @@ public class CoopNetService {
                 String room = relayRoom();
                 String token = relayToken();
                 if (room.isEmpty() || token.isEmpty()) {
-                    CoopLog.warn(CoopNetService.class, "Coop " + CoopOptionsRegistry.RELAY_ADDRESS
-                            + " is set but " + CoopOptionsRegistry.RELAY_ROOM + " or "
-                            + CoopOptionsRegistry.RELAY_TOKEN
-                            + " is blank; hosting on the local port instead of the relay");
-                } else {
-                    try {
-                        SocketChannel bridged = openRelayChannelLocked(
-                                CoopRelayProtocol.formatRegister(room, token));
-                        attachChannelLocked(freeSlotLocked(), bridged);
-                        // UDP cannot traverse the relay, so the state stream has to ride TCP; opening
-                        // no datagram channel at all is what makes the link-quality fallback take it
-                        // there instead of waiting for a silence threshold.
-                        CoopLog.info(CoopNetService.class, "Coop host registered on relay "
-                                + relay.host() + ":" + relay.port() + " room=" + room
-                                + " (TCP only; state stream uses the TCP fallback)");
-                        return;
-                    } catch (Exception ex) {
-                        shutdownLocked();
-                        throw new IllegalStateException("Unable to register on the coop relay at "
-                                + relay.host() + ":" + relay.port(), ex);
-                    }
+                    shutdownLocked();
+                    throw new IllegalStateException(RELAY_CONFIG_ERROR_PREFIX
+                            + CoopOptionsRegistry.RELAY_ADDRESS + " is set to " + relay.host()
+                            + ":" + relay.port() + " but " + CoopOptionsRegistry.RELAY_ROOM + " and "
+                            + CoopOptionsRegistry.RELAY_TOKEN + " are not both set. Fill in both, or"
+                            + " clear " + CoopOptionsRegistry.RELAY_ADDRESS + "; refusing to host"
+                            + " directly instead.");
+                }
+                try {
+                    SocketChannel bridged = openRelayChannelLocked(
+                            CoopRelayProtocol.formatRegister(room, token));
+                    attachChannelLocked(freeSlotLocked(), bridged);
+                    relayActive = true;
+                    // UDP cannot traverse the relay, so the state stream has to ride TCP; opening
+                    // no datagram channel at all is what makes the link-quality fallback take it
+                    // there instead of waiting for a silence threshold.
+                    CoopLog.info(CoopNetService.class, "Coop host registered on relay "
+                            + relay.host() + ":" + relay.port() + " room=" + room
+                            + " (TCP only; state stream uses the TCP fallback)");
+                    return;
+                } catch (Exception ex) {
+                    shutdownLocked();
+                    throw new IllegalStateException("Unable to register on the coop relay at "
+                            + relay.host() + ":" + relay.port(), ex);
                 }
             }
             try {
@@ -861,11 +900,21 @@ public class CoopNetService {
             CoopRelayProtocol.Endpoint relay = relayEndpoint();
             String relayRoom = relayRoom();
             String relayToken = relayToken();
-            if (relay != null && !relayRoom.isEmpty() && !relayToken.isEmpty()) {
+            if (relay != null) {
+                if (relayRoom.isEmpty() || relayToken.isEmpty()) {
+                    shutdownLocked();
+                    throw new IllegalStateException(RELAY_CONFIG_ERROR_PREFIX
+                            + CoopOptionsRegistry.RELAY_ADDRESS + " is set to " + relay.host()
+                            + ":" + relay.port() + " but " + CoopOptionsRegistry.RELAY_ROOM + " and "
+                            + CoopOptionsRegistry.RELAY_TOKEN + " are not both set. Fill in both, or"
+                            + " clear " + CoopOptionsRegistry.RELAY_ADDRESS + "; refusing to connect"
+                            + " directly instead.");
+                }
                 try {
                     SocketChannel bridged = openRelayChannelLocked(
                             CoopRelayProtocol.formatJoin(relayRoom, relayToken));
                     attachChannelLocked(freeSlotLocked(), bridged);
+                    relayActive = true;
                     CoopLog.info(CoopNetService.class, "Coop guest joined relay " + relay.host()
                             + ":" + relay.port() + " room=" + relayRoom
                             + " (TCP only; state stream uses the TCP fallback)");
@@ -1838,8 +1887,9 @@ public class CoopNetService {
         }
         CoopRelayProtocol.Endpoint endpoint = CoopRelayProtocol.parseAddress(raw);
         if (endpoint == null) {
-            CoopLog.warn(CoopNetService.class, "Coop " + CoopOptionsRegistry.RELAY_ADDRESS + "=\""
-                    + raw + "\" is not host:port; the relay stays off");
+            throw new IllegalStateException(RELAY_CONFIG_ERROR_PREFIX + CoopOptionsRegistry.RELAY_ADDRESS
+                    + "=\"" + raw + "\" is not host:port. Fix it or clear it; refusing to fall back"
+                    + " to a direct connection.");
         }
         return endpoint;
     }
@@ -1944,6 +1994,34 @@ public class CoopNetService {
     /** Whether this transport seals its frames; the doctor and the HUD read it. */
     public boolean transportEncrypted() {
         return transportCodec.encrypted();
+    }
+
+    /**
+     * True when the session's only wire is the relay bridge, so UDP is not merely blocked but
+     * impossible. The pump reads this to pin the state stream onto TCP from the first frame instead
+     * of waiting out the ordinary 10 s UDP-silence rule.
+     */
+    public boolean relayTransportActive() {
+        return relayActive;
+    }
+
+    /**
+     * Whether {@link #ENCRYPTION_MISMATCH_FRAMES} consecutive frames from one peer failed to open.
+     * This is a suspicion, not a verdict: a stranger spraying garbage at an open port produces the
+     * same evidence as a partner with the wrong password. The lobby and the feed word it as such.
+     */
+    public boolean encryptionMismatchSuspected() {
+        return encryptionMismatchSuspected;
+    }
+
+    /** The peer the suspicion is about ("peer slot 0 at 192.0.2.4"), or {@code ""} before one is set. */
+    public String encryptionMismatchPeer() {
+        return encryptionMismatchPeer;
+    }
+
+    /** Consecutive undecryptable frames that raised {@link #encryptionMismatchSuspected}. */
+    public int encryptionMismatchFrames() {
+        return encryptionMismatchFrames;
     }
 
     /**
@@ -2057,6 +2135,7 @@ public class CoopNetService {
             // stripped seal or a peer with a different coop.encryption. Counted apart from
             // droppedMalformed so the doctor can tell "garbage" from "misconfigured".
             droppedUndecryptableDatagrams++;
+            noteUndecryptableFrameLocked(pinnedPeerForSourceLocked(source), "datagram", ex);
             if (!undecryptableDatagramWarned) {
                 undecryptableDatagramWarned = true;
                 CoopLog.warn(CoopNetService.class, "Coop UDP dropping a datagram that does not open"
@@ -2075,6 +2154,8 @@ public class CoopNetService {
             }
             return;
         }
+        // The seal opened, so this peer's run of undecryptable frames is over.
+        peer.noteDecodedFrame();
 
         CoopMessages.DatagramHeader header;
         try {
@@ -2149,6 +2230,25 @@ public class CoopNetService {
             }
         }
         return unpinned;
+    }
+
+    /**
+     * The peer a datagram's source address is already pinned to, or null. Deliberately stricter than
+     * {@link #peerForSourceLocked}: the unpinned fallback is right for <em>accepting</em> traffic from
+     * a link that has not finished proving itself, but it is not evidence about which peer sent an
+     * unopenable datagram. Without the pin, any stranger that can reach an open UDP port could
+     * advance — or reset — the peer's consecutive-failure counter.
+     */
+    private CoopPeerLink pinnedPeerForSourceLocked(SocketAddress source) {
+        if (source == null) {
+            return null;
+        }
+        for (CoopPeerLink peer : peers) {
+            if (peer.pinnedPeerAddress() != null && peer.acceptsSource(source)) {
+                return peer;
+            }
+        }
+        return null;
     }
 
     /**
@@ -2681,6 +2781,12 @@ public class CoopNetService {
         if (role != CoopConnectionRole.GUEST || guestConnectStopped || freeSlotLocked() == null) {
             return;
         }
+        // A relay guest's wire is the bridged socket. Redialling connectHost after the relay drops
+        // would be exactly the silent direct fallback the relay configuration exists to replace, so
+        // the ordinary TCP connect loop never runs for it.
+        if (relayActive) {
+            return;
+        }
 
         if (pendingConnectChannel != null) {
             try {
@@ -3013,14 +3119,26 @@ public class CoopNetService {
             return;
         }
         CoopMessages.Message message;
+        String opened;
         try {
             // The seal is opened before the message parser sees anything: a plaintext frame on an
-            // encrypted transport (or the reverse) throws here and takes the ordinary bad-frame path.
-            message = CoopMessages.decode(transportCodec.open(frame));
+            // encrypted transport (or the reverse) throws here. That is a different failure from a
+            // frame whose envelope is garbage, and it is counted separately so the mismatch rule can
+            // see a run of wrong-key frames.
+            opened = transportCodec.open(frame);
+        } catch (RuntimeException ex) {
+            noteUndecryptableFrameLocked(peer, "TCP frame", ex);
+            noteBadFrameLocked(peer, "an invalid frame", ex);
+            return;
+        }
+        try {
+            message = CoopMessages.decode(opened);
         } catch (RuntimeException ex) {
             noteBadFrameLocked(peer, "an invalid frame", ex);
             return;
         }
+        // A frame from this peer opened; whatever run of wrong-key frames preceded it is over.
+        peer.noteDecodedFrame();
         peer.learnSenderId(message.senderId());
         if (message.type() == CoopMessages.Type.SESSION_LEAVE) {
             // Remembered here rather than in the pump because the transport is what has to explain the
@@ -3075,6 +3193,40 @@ public class CoopNetService {
                     + strikes + " undecodable frames on peer slot " + peer.slot());
             closeLinkLocked(peer);
         }
+    }
+
+    /**
+     * Counts one frame this side could not open and, at {@link #ENCRYPTION_MISMATCH_FRAMES}
+     * consecutive failures from the same peer, says out loud what that usually means.
+     *
+     * <p>Pre-session only. Once a session is proved, the codec is the same object that sealed the
+     * peer's accepted traffic, so a frame that will not open is corruption or a stranger — not a
+     * configuration mismatch, and calling it one would send a player chasing a setting that is fine.
+     * The counter itself is per peer and survives reconnects; see {@link CoopPeerLink}.
+     *
+     * @param peer  the peer the frame came from, or null when the source is not pinned to one
+     * @param where "TCP frame" or "datagram", for the log line
+     */
+    private void noteUndecryptableFrameLocked(CoopPeerLink peer, String where, RuntimeException ex) {
+        if (peer == null || expectedSessionToken != null) {
+            return;
+        }
+        peer.noteUndecryptableFrame();
+        int frames = peer.undecryptableFrames();
+        if (frames < ENCRYPTION_MISMATCH_FRAMES || !peer.noteEncryptionMismatchWarned()) {
+            return;
+        }
+        String described = "peer slot " + peer.slot()
+                + (peer.pinnedPeerAddress() == null
+                        ? "" : " at " + peer.pinnedPeerAddress().getHostAddress());
+        encryptionMismatchPeer = described;
+        encryptionMismatchFrames = frames;
+        encryptionMismatchSuspected = true;
+        CoopLog.warn(CoopNetService.class, "Coop transport encryption mismatch suspected: "
+                + frames + " consecutive " + where + "(s) from " + described
+                + " did not open. Check that coop.password and coop.encryption are identical on"
+                + " both PCs (doctor code COOP-CRYPTO); the session cannot start until they are.",
+                ex);
     }
 
     private static boolean looksLikePreGameLobbyJson(String frame) {
@@ -3431,6 +3583,10 @@ public class CoopNetService {
         connected = false;
         pendingConnectChannel = null;
         udpChannel = null;
+        relayActive = false;
+        encryptionMismatchSuspected = false;
+        encryptionMismatchPeer = "";
+        encryptionMismatchFrames = 0;
         expectedSessionToken = null;
         localSenderId = null;
         localDatagramSenderId = "";

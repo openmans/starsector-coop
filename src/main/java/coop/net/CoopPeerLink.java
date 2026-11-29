@@ -200,6 +200,21 @@ public final class CoopPeerLink {
      */
     private int invalidFrames;
 
+    /**
+     * Consecutive frames from this peer that arrived sealed but would not open — a missing seal, a
+     * failed authentication tag, or a plaintext frame on the encrypted side. That is what a
+     * {@code coop.password} / {@code coop.encryption} mismatch looks like from the receiving end,
+     * and it is deliberately counted per <em>peer</em>: unlike {@link #invalidFrames} it survives
+     * {@link #attach}, because a peer that reconnects every fifteen seconds with the same wrong key
+     * must still reach the threshold.
+     *
+     * <p>Any frame that does open clears it: the count is "consecutive", not "total per session",
+     * so a single stray datagram on an otherwise readable link can never raise the warning.
+     */
+    private int undecryptableFrames;
+    /** One explicit mismatch warning per peer and launch; the counter keeps running past it. */
+    private boolean encryptionMismatchWarned;
+
     CoopPeerLink(int slot, int frameCapacityBytes) {
         this.slot = slot;
         this.inboundFrame = new byte[frameCapacityBytes];
@@ -242,7 +257,9 @@ public final class CoopPeerLink {
      * Binds a freshly connected channel to this slot and resets everything that described the
      * previous one. Frame assembly, the garbage counter and the silence clock all restart: a
      * connection accepted seconds after the previous one died must not inherit its half-frame, its
-     * strike count, or its eligibility for half-open replacement.
+     * strike count, or its eligibility for half-open replacement. The one deliberate exception is
+     * {@link #undecryptableFrames}: a peer that keeps reconnecting with the same wrong key must
+     * still reach the mismatch threshold, so that counter belongs to the peer, not the socket.
      *
      * @param clearValidatedUdpAddress host-side re-validation. The host does not shut the transport
      *                                 down when a guest merely reconnects, so without this the
@@ -720,6 +737,35 @@ public final class CoopPeerLink {
         return invalidFrames;
     }
 
+    /**
+     * Counts one frame that arrived with a seal this side could not open. Called only before the
+     * session is proved; see {@link CoopNetService#ENCRYPTION_MISMATCH_FRAMES}.
+     */
+    void noteUndecryptableFrame() {
+        if (undecryptableFrames < Integer.MAX_VALUE) {
+            undecryptableFrames++;
+        }
+    }
+
+    /** Consecutive undecryptable frames from this peer; zero once one opens again. */
+    int undecryptableFrames() {
+        return undecryptableFrames;
+    }
+
+    /** A frame from this peer opened: the run of failures is over. */
+    void noteDecodedFrame() {
+        undecryptableFrames = 0;
+    }
+
+    /** @return true the first time for this peer, so the mismatch WARN is written once. */
+    boolean noteEncryptionMismatchWarned() {
+        if (encryptionMismatchWarned) {
+            return false;
+        }
+        encryptionMismatchWarned = true;
+        return true;
+    }
+
     // ---- outbound TCP queue -----------------------------------------------------------------------
 
     LinkedList<CoopMessages.Message> outbound() {
@@ -999,6 +1045,8 @@ public final class CoopPeerLink {
         oversizedFrameWarned = false;
         unackedCapWarned = false;
         invalidFrames = 0;
+        undecryptableFrames = 0;
+        encryptionMismatchWarned = false;
         // Reported rather than cleared outright: shutdown is the "session ends forever" case, and it
         // is still the sender's money sitting in that queue (credit red-team P1-4).
         discardOutbound("shutdown");

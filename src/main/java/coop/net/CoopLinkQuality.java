@@ -153,6 +153,17 @@ public final class CoopLinkQuality {
     private boolean fallbackActive;
     private long fallbackClearSinceMillis;
     private String fallbackReason = "";
+    /**
+     * True when UDP is not merely blocked but unavailable by construction — the session runs over
+     * the relay, which carries TCP only. Set by the pump from the transport's relay flag, and checked
+     * first in {@link #evaluateFallback(long, Boolean)} so the state stream is on TCP from the first
+     * frame instead of waiting out {@link #FALLBACK_UDP_SILENCE_MILLIS}.
+     *
+     * <p>Deliberately not cleared by {@link #reset(long)}: that is a measurement edge, and the wire
+     * the session is on does not change at it. The pump sets the flag on every arming edge, in both
+     * directions, so a later direct session cannot inherit it from a relay one.
+     */
+    private boolean udpPathUnavailable;
 
     private boolean degraded;
     private long degradedSinceMillis;
@@ -545,9 +556,14 @@ public final class CoopLinkQuality {
      *       within {@link #FALLBACK_TCP_ALIVE_MILLIS}. The TCP clause is the whole point — a peer in
      *       combat or writing a save stops pumping and goes silent on <em>both</em> transports, and
      *       that must not read as a blocked path; or</li>
-     *   <li><b>remote</b>: the peer's latest {@code LINK_STATUS} says it is receiving no UDP.</li>
+     *   <li><b>remote</b>: the peer's latest {@code LINK_STATUS} says it is receiving no UDP; or</li>
+     *   <li><b>transport</b>: UDP is impossible on this session's wire — see
+     *       {@link #setUdpPathUnavailable(boolean)}. A relay session is on TCP from its first frame,
+     *       not ten seconds into it, because ten seconds of silence is not evidence when there was
+     *       never a path to be silent.</li>
      * </ol>
      * Leave it only after both have been clear for {@link #FALLBACK_RECOVERY_MILLIS} continuously.
+     * The transport condition, when set, is never clear: it is what the session <em>is</em>.
      * Probing UDP during the fallback costs nothing extra: the M1 idle keepalive already emits a
      * {@code UDP_PROBE} every 5 s precisely because the datagram queue is idle, so the plan's "keep
      * probing UDP every 30 s" is subsumed by machinery that is already running.
@@ -557,6 +573,18 @@ public final class CoopLinkQuality {
      * @return whether the state stream should be on TCP after this evaluation
      */
     public boolean evaluateFallback(long nowMillis, Boolean peerUdpInboundOk) {
+        if (udpPathUnavailable) {
+            // Not a measurement: the relay carries TCP only. This has to win over every recovery
+            // path, because there is no UDP silence to wait out and no UDP arrival that could ever
+            // clear it while the session stays on the relay.
+            fallbackClearSinceMillis = 0L;
+            if (!fallbackActive) {
+                fallbackActive = true;
+                fallbackReason = "the session runs through the coop relay, which carries TCP only"
+                        + " (UDP cannot traverse it)";
+            }
+            return true;
+        }
         boolean localBlocked = udpSilenceMillis(nowMillis) >= FALLBACK_UDP_SILENCE_MILLIS
                 && tcpSilenceMillis(nowMillis) < FALLBACK_TCP_ALIVE_MILLIS;
         boolean peerBlocked = peerUdpInboundOk != null && !peerUdpInboundOk;
@@ -589,6 +617,19 @@ public final class CoopLinkQuality {
     /** Whether the state stream is currently wrapped in TCP. */
     public boolean fallbackActive() {
         return fallbackActive;
+    }
+
+    /**
+     * Tells the rule whether UDP exists at all on this session's wire. The pump sets {@code true}
+     * for a relay session and {@code false} for every other, on each arming edge.
+     */
+    public void setUdpPathUnavailable(boolean unavailable) {
+        this.udpPathUnavailable = unavailable;
+    }
+
+    /** Whether the fallback is pinned on by the transport rather than by measured silence. */
+    public boolean udpPathUnavailable() {
+        return udpPathUnavailable;
     }
 
     /** Human-readable cause of the most recent fallback transition; for the INFO log line. */

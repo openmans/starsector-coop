@@ -260,6 +260,40 @@ class CoopLinkQualityTest {
     }
 
     @Test
+    void aRelaySessionIsOnTcpFromItsFirstFrameWithoutWaitingForUdpSilence() {
+        CoopLinkQuality link = armed(0L);
+        link.setUdpPathUnavailable(true);
+
+        assertTrue(link.udpPathUnavailable());
+        assertTrue(link.evaluateFallback(0L, null),
+                "there is no UDP path to wait out; the first evaluation must already say TCP");
+        assertEquals(CoopLinkQuality.TRANSPORT_TCP_FALLBACK, link.transport());
+        assertTrue(link.fallbackReason().contains("relay"), link.fallbackReason());
+
+        // Nothing can clear it while the session is still on the relay: the ordinary five-second
+        // recovery window must not apply to a condition that is the wire itself.
+        link.noteUdpInbound(1_000L);
+        link.noteInboundTcp(1_000L);
+        assertTrue(link.evaluateFallback(60_000L, Boolean.TRUE));
+
+        // Leaving the relay is the only thing that does — and then the ordinary recovery window
+        // applies again rather than clearing on the same evaluation.
+        link.setUdpPathUnavailable(false);
+        assertTrue(link.evaluateFallback(61_000L, Boolean.TRUE));
+        assertTrue(link.evaluateFallback(65_500L, Boolean.TRUE), "only 4.5 s clear");
+        assertFalse(link.evaluateFallback(66_100L, Boolean.TRUE));
+    }
+
+    @Test
+    void aDirectSessionIsNotPinnedToTcpByTheRelayFlag() {
+        CoopLinkQuality link = armed(0L);
+        link.setUdpPathUnavailable(false);
+
+        assertFalse(link.evaluateFallback(1_000L, null));
+        assertEquals(CoopLinkQuality.TRANSPORT_UDP, link.transport());
+    }
+
+    @Test
     void leavingFallbackNeedsFiveContinuousSecondsOfClearEvidence() {
         CoopLinkQuality link = armed(0L);
         link.noteUdpInbound(1_000L);

@@ -24,6 +24,7 @@ import coop.session.CoopSessionState;
 import coop.time.CoopTimeLock;
 import coop.ui.CoopCampaignNotice;
 import coop.ui.CoopHudState;
+import coop.ui.CoopUiLang;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -1943,6 +1944,105 @@ class CoopNetPumpTest {
                 CoopMessages.Type.FLEET_SNAPSHOT, 1L, 0L, "body"));
         assertEquals(0, service.datagrams.size(), "nothing may go out over the blocked path");
         assertEquals(1, countOf(service, CoopMessages.Type.STATE_DATAGRAM));
+    }
+
+    @Test
+    void aRelaySessionWrapsTheStateStreamInTcpFromItsFirstFrame() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST) {
+            @Override
+            public boolean relayTransportActive() {
+                return true;
+            }
+        };
+        AtomicLong now = new AtomicLong(1_000L);
+        CoopNetPump pump = livePump(service, activeHostSession(), now::get);
+        pump.advance(0f);
+
+        assertTrue(pump.stateStreamFallbackActive(),
+                "the relay carries no UDP, so the first frame must already be on TCP");
+        assertEquals(CoopHudState.TRANSPORT_TCP_FALLBACK, pump.hudState(false).transport());
+
+        pump.sendStateDatagram(CoopMessages.datagram(CoopMessages.wireToken("session-a"), "host",
+                CoopMessages.Type.FLEET_SNAPSHOT, 1L, 0L, "body"));
+
+        assertEquals(0, service.datagrams.size(), "nothing may go out over a path that does not exist");
+        assertEquals(1, countOf(service, CoopMessages.Type.STATE_DATAGRAM));
+    }
+
+    @Test
+    void encryptionMismatchWritesTheFeedLineLobbyLineAndDoctorMarker() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST) {
+            @Override
+            public boolean encryptionMismatchSuspected() {
+                return true;
+            }
+
+            @Override
+            public String encryptionMismatchPeer() {
+                return "peer slot 0 at 127.0.0.1";
+            }
+
+            @Override
+            public int encryptionMismatchFrames() {
+                return CoopNetService.ENCRYPTION_MISMATCH_FRAMES;
+            }
+        };
+        RecordingCampaignUi ui = new RecordingCampaignUi(null);
+        Global.setSector(new RecordingSector(false, ui).proxy());
+        CoopNetPump pump = livePump(service, activeHostSession(), () -> 1_000L);
+        LogCapture marker = LogCapture.attach(CoopDoctorMarker.class);
+        try {
+            pump.advance(0f);
+            pump.advance(0f);
+
+            assertEquals(1, ui.messages.stream().filter(m -> m.contains("coop.password")).count(),
+                    "one feed line, once: " + ui.messages);
+            assertTrue(ui.messages.stream().anyMatch(m -> m.contains("coop.encryption")),
+                    ui.messages.toString());
+            assertTrue(pump.lobbyVerdictLines().stream()
+                            .anyMatch(line -> line.contains("coop.password")),
+                    "the lobby has to say it too: " + pump.lobbyVerdictLines());
+            assertEquals(1, marker.matching("[COOP-DOCTOR] code=COOP-CRYPTO").size(),
+                    marker.messages().toString());
+            assertTrue(marker.matching("frames=3").size() == 1,
+                    "the marker names the evidence: " + marker.messages());
+        } finally {
+            marker.detach();
+        }
+    }
+
+    @Test
+    void encryptionMismatchMessagesFollowTheUiLanguage() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST) {
+            @Override
+            public boolean encryptionMismatchSuspected() {
+                return true;
+            }
+
+            @Override
+            public String encryptionMismatchPeer() {
+                return "peer slot 0 at 127.0.0.1";
+            }
+
+            @Override
+            public int encryptionMismatchFrames() {
+                return CoopNetService.ENCRYPTION_MISMATCH_FRAMES;
+            }
+        };
+        RecordingCampaignUi ui = new RecordingCampaignUi(null);
+        Global.setSector(new RecordingSector(false, ui).proxy());
+        CoopUiLang.setRussian(true);
+        try {
+            CoopNetPump pump = livePump(service, activeGuestSession(), () -> 1_000L);
+            pump.advance(0f);
+
+            assertTrue(ui.messages.stream().anyMatch(m -> m.contains("не расшифровываются")),
+                    ui.messages.toString());
+            assertTrue(pump.lobbyVerdictLines().stream().anyMatch(line -> line.contains("Шифрование")),
+                    pump.lobbyVerdictLines().toString());
+        } finally {
+            CoopUiLang.resetForTests();
+        }
     }
 
     @Test

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.35 (network refusals that say what they mean)
+
+- **An encryption mismatch is now visible.** Frames that fail to open are counted per peer; three in
+  a row before the session is proven raise a `COOP-CRYPTO` doctor marker, one feed banner and a line
+  in the lobby verdict ("the partner's frames cannot be decrypted - check that coop.password and
+  coop.encryption match on both PCs", RU+EN). Any frame that opens clears the counter. This replaces
+  the old behaviour: 15 s of silence, a reconnect, and no reason anywhere.
+- **A half-configured relay refuses to start** instead of silently going direct: `coop.relayAddress`
+  without both `coop.relayRoom` and `coop.relayToken` is now a startup error (host and guest alike),
+  as is a malformed `host:port`. A guest in relay mode can no longer fall back to a direct connect
+  behind your back, and the error is reported as a relay problem rather than "port busy".
+- **Relayed sessions are on TCP from the first frame.** The state stream used to wait 10 s of UDP
+  silence before falling back; a relay cannot carry UDP at all, so the fallback is armed as soon as
+  RELAY_REGISTER/JOIN succeeds and the "UDP blocked" banner is not raised for a relay session.
+- Tests: 13 new (4 740 total, 0 failures).
+
 ## 0.2.34 (kick, a lobby that matches the session, and a name you chose)
 
 - **The host can kick a guest.** Intel -> Coop Session -> **Players** lists every connected guest

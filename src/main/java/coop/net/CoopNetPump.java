@@ -59,6 +59,7 @@ import coop.time.CoopSharedPauseCoordinator;
 import coop.time.CoopTimeLock;
 import coop.ui.CoopCampaignNotice;
 import coop.ui.CoopHudState;
+import coop.ui.CoopUiLang;
 import coop.util.CoopDebug;
 import coop.util.CoopFrameProfiler;
 import coop.util.CoopLog;
@@ -155,6 +156,8 @@ public class CoopNetPump implements EveryFrameScript {
     /** R2: a guest the host removed, seen from either side. */
     private static final String FEED_KICKED = "kicked";
     private static final String FEED_DESYNC = "desync";
+    /** R2b: consecutive frames from the partner that would not decrypt. Once per session. */
+    private static final String FEED_ENCRYPTION_MISMATCH = "encryptionMismatch";
     private static final String FEED_OPTIONS = "options";
     private static final java.awt.Color FEED_WARN_COLOR = new java.awt.Color(255, 220, 120);
     private static final java.awt.Color FEED_BAD_COLOR = new java.awt.Color(255, 170, 90);
@@ -264,6 +267,12 @@ public class CoopNetPump implements EveryFrameScript {
     private boolean gameVersionRefusalRaised;
     private boolean memoryConfigWarningLogged;
     private boolean lobbyHelloSent;
+    /**
+     * R2b: the encryption-mismatch feed line and doctor marker have been written for this launch.
+     * The transport's flag is latched for the launch too, but the pump also needs a one-shot guard
+     * across the frames between the flag being set and the box it rides on being re-armed.
+     */
+    private boolean encryptionMismatchReported;
     private boolean handshakeManifestSent;
     private boolean seedLockRequestSent;
     private boolean channelWasConnected;
@@ -3344,6 +3353,36 @@ public class CoopNetPump implements EveryFrameScript {
 
     // ---- shared view --------------------------------------------------------------------------------
 
+    /**
+     * R2b: one marker and one feed line when the transport has seen a peer's frames fail to open
+     * three times in a row. Polled every frame because the flag is set by the transport's own poll,
+     * which runs on several paths; the boolean makes it once per launch.
+     *
+     * <p>The lobby carries the same sentence as a verdict line (see {@link #lobbyVerdictLines()}),
+     * because a player sitting in the lobby may never open the campaign feed. Both are worded as a
+     * suspicion, never as a fact: spoofed garbage produces the same evidence as a wrong password.
+     */
+    private void maybeReportEncryptionMismatch() {
+        if (encryptionMismatchReported || !service.encryptionMismatchSuspected()) {
+            return;
+        }
+        encryptionMismatchReported = true;
+        long now = clockMillis.getAsLong();
+        String peer = service.encryptionMismatchPeer();
+        int frames = service.encryptionMismatchFrames();
+        try {
+            coop.ui.CoopDoctorMarker.logCryptoMismatch(sessionState.sessionId(), service.role(),
+                    sessionState.localName(), peer, frames);
+        } catch (Throwable ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop could not write the crypto doctor marker", ex);
+        }
+        postFeed(FEED_ENCRYPTION_MISMATCH, now, coop.ui.CoopUiLang.tr(
+                "Co-op: the partner's frames cannot be decrypted - check that coop.password and"
+                        + " coop.encryption match on both PCs.",
+                "Кооп: кадры партнёра не расшифровываются — проверьте, что coop.password и"
+                        + " coop.encryption совпадают на обоих ПК."), FEED_BAD_COLOR);
+    }
+
     private coop.ui.CoopLobbyView lobbyView() {
         long now = clockMillis.getAsLong();
         String localId = sessionState.localPlayerId();
@@ -3366,8 +3405,17 @@ public class CoopNetPump implements EveryFrameScript {
     }
 
     /** The Phase 20 connection-doctor verdict as dialog text rather than log lines. */
-    private java.util.List<String> lobbyVerdictLines() {
+    java.util.List<String> lobbyVerdictLines() {
         java.util.List<String> lines = new java.util.ArrayList<>();
+        if (service.encryptionMismatchSuspected()) {
+            // First, not last: when this line applies it is the reason the lobby has not moved, and
+            // the RTT/tier lines below it are measurements of a link that is not carrying the lobby.
+            lines.add(coop.ui.CoopUiLang.tr(
+                    "Encryption: the partner's frames cannot be decrypted - check that coop.password"
+                            + " and coop.encryption match on both PCs.",
+                    "Шифрование: кадры партнёра не расшифровываются — проверьте, что coop.password и"
+                            + " coop.encryption совпадают на обоих ПК."));
+        }
         coop.ui.CoopSessionIntelModel model = coop.ui.CoopSessionIntelFeed.currentModel();
         coop.ui.CoopSessionIntelModel.Reachability reach = model.reachability();
         if (reach != null && !reach.tierText().isEmpty()) {
@@ -3743,6 +3791,9 @@ public class CoopNetPump implements EveryFrameScript {
         t = profiler.split(SECTION_FLUSH_OUTBOUND_PRE, t);
         detectPeerDisconnect();
         drainDroppedPeerIds();
+        // R2b: right after the poll inside detectPeerDisconnect, so the flag the transport set on
+        // this frame's undecryptable frames reaches the lobby/feed on the same frame.
+        maybeReportEncryptionMismatch();
         // Before the inbound drain: the session edge resets the link measurements, and a LINK_STATUS
         // that lands on the same frame the session goes live must survive that reset.
         syncLinkSupervisionArming();
@@ -4134,11 +4185,44 @@ public class CoopNetPump implements EveryFrameScript {
      * while the partner's connect loop retried forever against a closed port.
      */
     private void reportStartupFailure(CoopNetStartupConfig config, RuntimeException ex) {
-        String what = config.role() == CoopConnectionRole.HOST
-                ? "could not open the co-op host port " + config.port()
-                : "could not start the co-op connection to " + config.host() + ":" + config.port();
         String detail = ex.getMessage() == null ? ex.toString() : ex.getMessage();
+        boolean relayConfig = detail.startsWith(CoopNetService.RELAY_CONFIG_ERROR_PREFIX);
+        boolean relayDial = detail.startsWith("Unable to join the coop relay")
+                || detail.startsWith("Unable to register on the coop relay")
+                || detail.startsWith("relay refused the handshake");
+        String what;
+        if (relayConfig) {
+            what = "relay configuration is unusable: " + detail;
+        } else if (relayDial) {
+            what = "could not reach the coop relay: " + detail;
+        } else if (config.role() == CoopConnectionRole.HOST) {
+            what = "could not open the co-op host port " + config.port();
+        } else {
+            what = "could not start the co-op connection to " + config.host() + ":" + config.port();
+        }
         CoopLog.error(CoopNetPump.class, "Coop " + what + "; no session will start", ex);
+        // R2b: a relay configuration that is set but unusable refuses before any socket exists, so
+        // the port/holder explanation below is certainly wrong for it. Say exactly what is wrong
+        // and what to edit instead of sending the player after a phantom port conflict.
+        if (relayConfig) {
+            raiseDesyncDialog(CoopUiLang.tr(
+                            detail + " No session was started.",
+                            "Ошибка конфигурации релея: " + detail.substring(
+                                    CoopNetService.RELAY_CONFIG_ERROR_PREFIX.length())
+                                    + " Сессия не запущена."),
+                    coop.ui.CoopDesyncReason.Source.OTHER, desyncCorrelationId());
+            return;
+        }
+        if (relayDial) {
+            // A relay dial that failed has nothing to do with a local port being held; say only
+            // what happened and that the session did not start.
+            raiseDesyncDialog(CoopUiLang.tr(
+                            "Co-op relay connection failed: " + detail + " No session was started.",
+                            "Не удалось подключиться к релею коопа: " + detail
+                                    + " Сессия не запущена."),
+                    coop.ui.CoopDesyncReason.Source.OTHER, desyncCorrelationId());
+            return;
+        }
         raiseDesyncDialog(what + " (" + detail + "). Another program - often a game instance that has"
                         + " not finished shutting down - may already hold it. Free the port or pick"
                         + " another, then relaunch.",
@@ -4161,6 +4245,9 @@ public class CoopNetPump implements EveryFrameScript {
         lobbyHelloSent = false;
         handshakeManifestSent = false;
         seedLockRequestSent = false;
+        // R2b: a new launch/session gets its own chance to report; the transport clears its flag in
+        // the same shutdownLocked() that every session start runs first.
+        encryptionMismatchReported = false;
         resetDialogSpectator();
     }
 
@@ -13027,6 +13114,9 @@ public class CoopNetPump implements EveryFrameScript {
 
         if (now >= nextLinkEvalAtMillis) {
             nextLinkEvalAtMillis = now + LINK_EVAL_INTERVAL_MILLIS;
+            // The wire can change under an armed session only on a relay redial, which replaces the
+            // slot without a gameplay edge; re-reading the transport keeps the rule honest.
+            linkQuality.setUdpPathUnavailable(service.relayTransportActive());
             boolean fallback = linkQuality.evaluateFallback(now, peerUdpInboundOkOrNull(now));
             applyStateStreamFallback(fallback, linkQuality.fallbackReason(), true, now);
             // Order matters: the fallback flag is an input to the tier, and the tier is what actually
@@ -13073,6 +13163,21 @@ public class CoopNetPump implements EveryFrameScript {
         // needs a banner for.
         applyStateStreamFallback(false, active ? "session started" : "session ended", false, now);
         resetLinkSupervision(now);
+        // R2b: a relay session has no UDP path at all, so the stream is on TCP from its first frame
+        // rather than after the ordinary ten seconds of measured silence. Set after the reset (the
+        // flag describes the wire, not the measurement) and evaluated immediately so the very first
+        // state datagram of the session is already wrapped.
+        boolean relayOnly = active && service.relayTransportActive();
+        linkQuality.setUdpPathUnavailable(relayOnly);
+        if (relayOnly) {
+            linkQuality.evaluateFallback(now, null);
+            // No "UDP blocked" banner: this session was never on UDP, and a warning about a fault
+            // that did not happen would be noise on every relay session. The HUD's transport token
+            // and the INFO line below say the same thing without alarming anyone.
+            applyStateStreamFallback(true, linkQuality.fallbackReason(), false, now);
+            CoopLog.info(CoopNetPump.class, "Coop state stream pinned to TCP for the relay session"
+                    + " (UDP cannot traverse the relay)");
+        }
         if (active) {
             nextLinkStatusAtMillis = now + LINK_STATUS_INTERVAL_MILLIS;
             nextLinkEvalAtMillis = now + LINK_EVAL_INTERVAL_MILLIS;

@@ -3036,6 +3036,89 @@ class CoopNetServiceTest {
         }
     }
 
+    @Test
+    void threeUndecryptableFramesRaiseTheEncryptionMismatchSuspicion() throws Exception {
+        System.setProperty(CoopNetStartupConfig.ENCRYPTION_PROPERTY, CoopCipher.MODE_AES_GCM);
+        System.setProperty(CoopNetStartupConfig.PASSWORD_PROPERTY, "host-secret");
+        LogCapture log = LogCapture.attach(CoopNetService.class);
+        CoopNetService host = new CoopNetService();
+        SocketChannel stranger = null;
+        try {
+            host.startHost(0);
+            int port = host.boundPort();
+            assertTrue(port > 0);
+            stranger = SocketChannel.open(new java.net.InetSocketAddress("127.0.0.1", port));
+
+            CoopTransportCodec wrongKey =
+                    CoopTransportCodec.of(CoopCipher.MODE_AES_GCM, "guest-secret");
+            CoopMessages.Message ping = CoopMessages.ping(null, 1L, 1_000L);
+            for (int i = 0; i < CoopNetService.ENCRYPTION_MISMATCH_FRAMES; i++) {
+                writeBytes(stranger, wrongKey.seal(CoopMessages.encode(ping)) + "\n");
+            }
+
+            waitUntil(() -> {
+                host.isConnected();
+                return host.encryptionMismatchSuspected();
+            }, "three wrong-key frames raise the mismatch suspicion");
+
+            assertEquals(CoopNetService.ENCRYPTION_MISMATCH_FRAMES, host.encryptionMismatchFrames());
+            assertTrue(host.encryptionMismatchPeer().contains("127.0.0.1"),
+                    "the suspicion names the peer: " + host.encryptionMismatchPeer());
+            assertEquals(1, log.matching("Coop transport encryption mismatch suspected").size(),
+                    "one explicit WARN, not one per frame: " + log.messages());
+            assertEquals(1, log.matching("COOP-CRYPTO").size());
+        } finally {
+            if (stranger != null) {
+                stranger.close();
+            }
+            host.shutdown();
+            log.detach();
+            System.clearProperty(CoopNetStartupConfig.ENCRYPTION_PROPERTY);
+            System.clearProperty(CoopNetStartupConfig.PASSWORD_PROPERTY);
+        }
+    }
+
+    @Test
+    void aFrameThatDecryptsClearsTheSuspicionCounter() throws Exception {
+        System.setProperty(CoopNetStartupConfig.ENCRYPTION_PROPERTY, CoopCipher.MODE_AES_GCM);
+        System.setProperty(CoopNetStartupConfig.PASSWORD_PROPERTY, "shared-secret");
+        CoopNetService host = new CoopNetService();
+        SocketChannel guest = null;
+        try {
+            host.startHost(0);
+            guest = SocketChannel.open(
+                    new java.net.InetSocketAddress("127.0.0.1", host.boundPort()));
+
+            CoopTransportCodec rightKey =
+                    CoopTransportCodec.of(CoopCipher.MODE_AES_GCM, "shared-secret");
+            writeBytes(guest, rightKey.seal(CoopMessages.encode(
+                    CoopMessages.ping(null, 1L, 1_000L))) + "\n");
+
+            waitUntil(() -> {
+                host.flushOutbound();
+                return host.pollInbound() != null;
+            }, "the right-key frame reached the pump");
+
+            assertFalse(host.encryptionMismatchSuspected(),
+                    "a session that decrypts is not a password mismatch");
+        } finally {
+            if (guest != null) {
+                guest.close();
+            }
+            host.shutdown();
+            System.clearProperty(CoopNetStartupConfig.ENCRYPTION_PROPERTY);
+            System.clearProperty(CoopNetStartupConfig.PASSWORD_PROPERTY);
+        }
+    }
+
+    /** Writes one already-sealed frame, newline included, in full. */
+    private static void writeBytes(SocketChannel channel, String text) throws IOException {
+        ByteBuffer frame = ByteBuffer.wrap(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        while (frame.hasRemaining()) {
+            channel.write(frame);
+        }
+    }
+
     /** Writes one message as the transport frames it: encoded, newline-terminated, in full. */
     private void writeFrame(SocketChannel channel, CoopMessages.Message message) throws IOException {
         ByteBuffer frame = ByteBuffer.wrap((CoopMessages.encode(message) + "\n")

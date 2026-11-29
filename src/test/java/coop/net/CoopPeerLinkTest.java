@@ -197,6 +197,27 @@ class CoopPeerLinkTest {
         assertEquals(1, link.outboundDatagrams().size());
     }
 
+    @Test
+    void undecryptableFramesSurviveReattachUntilOneOpensAndWarnOnlyOnce() throws Exception {
+        CoopPeerLink link = link();
+        link.attach(null, InetAddress.getByName("127.0.0.1"), 1_000L, false, 1L);
+        link.noteUndecryptableFrame();
+        link.noteUndecryptableFrame();
+
+        link.attach(null, InetAddress.getByName("127.0.0.1"), 5_000L, false, 2L);
+
+        assertEquals(2, link.undecryptableFrames(),
+                "a peer that reconnects every fifteen seconds with the same wrong key must still"
+                        + " reach the threshold");
+        assertTrue(link.noteEncryptionMismatchWarned());
+        assertFalse(link.noteEncryptionMismatchWarned(), "the WARN is once per peer");
+
+        link.noteUndecryptableFrame();
+        link.noteDecodedFrame();
+
+        assertEquals(0, link.undecryptableFrames(), "one frame that opens ends the run");
+    }
+
     /**
      * net-58: a verdict queued for a socket that died before it flushed used to be written to
      * whichever peer attached next, ahead of that peer's own lobby round — and the guest treats a

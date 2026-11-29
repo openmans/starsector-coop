@@ -28,6 +28,13 @@ public final class CoopDoctorMarker {
     public static final String PREFIX = "[COOP-DOCTOR]";
 
     /**
+     * R2b: the support code for a transport that cannot open the peer's frames. Its own code rather
+     * than {@code COOP-SESSION}, because the remedy is a launch setting, not a reconnect, and a
+     * helper who searches for this string should find the one failure it names.
+     */
+    public static final String CODE_CRYPTO = "COOP-CRYPTO";
+
+    /**
      * How much of {@code rawReason} rides on the marker line before it is cut off. A 30-mod handshake
      * diff can be several kilobytes; the full text is already in the adjacent WARN this line sits next
      * to, so the marker only needs enough of it to be recognisable in a search.
@@ -95,6 +102,43 @@ public final class CoopDoctorMarker {
             // A diagnostic that can take down the frame that is trying to end the session cleanly is
             // worse than no diagnostic. The dialog is the player-facing half and does not need this.
             CoopLog.warn(CoopDoctorMarker.class, "Coop could not write the desync doctor marker", ex);
+        }
+    }
+
+    /**
+     * The R2b marker: one line naming the peer and how many of its frames could not be opened.
+     * Separate from {@link #format} because this failure has no {@link CoopDesyncReason.Kind} —
+     * nothing was ever decrypted, so there is no message to classify, only a transport verdict.
+     *
+     * @param sessionId blank becomes {@code <none>}; the lobby session id may not exist yet
+     * @param peer      the peer description from the transport, e.g. "peer slot 0 at 192.0.2.4"
+     * @param frames    consecutive frames that failed to open
+     */
+    public static String formatCryptoMismatch(String sessionId, CoopConnectionRole role,
+                                              String localName, String peer, int frames) {
+        StringBuilder line = new StringBuilder(256);
+        line.append(PREFIX);
+        append(line, "code", CODE_CRYPTO);
+        append(line, "sessionId", orNone(sessionId));
+        append(line, "role", role == null ? CoopConnectionRole.NONE.name() : role.name());
+        append(line, "source", CoopDesyncReason.Source.OTHER.name());
+        appendQuoted(line, "local", orNone(localName));
+        appendQuoted(line, "remote", orNone(peer));
+        append(line, "frames", String.valueOf(frames));
+        appendQuoted(line, "reason",
+                "consecutive frames from this peer did not decrypt; probable coop.password/"
+                        + "coop.encryption mismatch");
+        return line.toString();
+    }
+
+    /** Formats and writes the R2b marker at WARN; the one line a helper looks for. */
+    public static void logCryptoMismatch(String sessionId, CoopConnectionRole role,
+                                        String localName, String peer, int frames) {
+        try {
+            CoopLog.warn(CoopDoctorMarker.class,
+                    formatCryptoMismatch(sessionId, role, localName, peer, frames));
+        } catch (Throwable ex) {
+            CoopLog.warn(CoopDoctorMarker.class, "Coop could not write the crypto doctor marker", ex);
         }
     }
 

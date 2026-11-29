@@ -13,6 +13,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -49,6 +50,8 @@ class CoopRelayTransportTest {
             assertTrue(service.isConnected(),
                     "a registered relay socket is the host's peer channel, exactly like an accepted one");
             assertEquals(List.of(CoopRelayProtocol.CMD_REGISTER + " room-1 tok-1"), handshakes);
+            assertTrue(service.relayTransportActive(),
+                    "the pump reads this to pin the state stream to TCP on the first frame");
         }
     }
 
@@ -67,7 +70,61 @@ class CoopRelayTransportTest {
             assertEquals(CoopConnectionRole.GUEST, service.role());
             assertTrue(service.isConnected(), "the joined relay socket carries the session");
             assertEquals(List.of(CoopRelayProtocol.CMD_JOIN + " room-1 tok-1"), handshakes);
+            assertTrue(service.relayTransportActive(),
+                    "the pump reads this to pin the state stream to TCP on the first frame");
         }
+    }
+
+    @Test
+    void aHostWithRelayAddressButNoRoomOrTokenRefusesToStartInsteadOfListeningDirectly() {
+        System.setProperty(ADDRESS, "127.0.0.1:7799");
+        // ROOM and TOKEN deliberately absent.
+
+        CoopNetService service = new CoopNetService();
+        IllegalStateException ex = assertThrows(IllegalStateException.class,
+                () -> service.startHost(0));
+
+        assertTrue(ex.getMessage().startsWith(CoopNetService.RELAY_CONFIG_ERROR_PREFIX),
+                ex.getMessage());
+        assertTrue(ex.getMessage().contains("coop.relayRoom"), ex.getMessage());
+        assertTrue(ex.getMessage().contains("coop.relayToken"), ex.getMessage());
+        assertEquals(CoopConnectionRole.NONE, service.role(),
+                "no role, no listening socket: the launch was refused, not downgraded");
+        service.shutdown();
+    }
+
+    @Test
+    void aGuestWithRelayAddressButNoRoomOrTokenRefusesToConnectDirectly() {
+        System.setProperty(ADDRESS, "127.0.0.1:7799");
+        System.setProperty(ROOM, "room-1");
+        // TOKEN deliberately absent. Before R2b this fell through to a direct connect to the host.
+
+        CoopNetService service = new CoopNetService();
+        IllegalStateException ex = assertThrows(IllegalStateException.class,
+                () -> service.connect("some-lan-host", 7777));
+
+        assertTrue(ex.getMessage().startsWith(CoopNetService.RELAY_CONFIG_ERROR_PREFIX),
+                ex.getMessage());
+        assertTrue(ex.getMessage().contains("coop.relayToken"), ex.getMessage());
+        assertEquals(CoopConnectionRole.NONE, service.role(),
+                "the guest must not be left in GUEST with a direct-connect loop armed");
+        service.shutdown();
+    }
+
+    @Test
+    void aRelayAddressThatIsNotHostPortIsARefusalNotASilentDirectSession() {
+        System.setProperty(ADDRESS, "relay.example.com:0");
+        System.setProperty(ROOM, "room-1");
+        System.setProperty(TOKEN, "tok-1");
+
+        CoopNetService service = new CoopNetService();
+        IllegalStateException ex = assertThrows(IllegalStateException.class,
+                () -> service.connect("some-lan-host", 7777));
+
+        assertTrue(ex.getMessage().startsWith(CoopNetService.RELAY_CONFIG_ERROR_PREFIX),
+                ex.getMessage());
+        assertTrue(ex.getMessage().contains("not host:port"), ex.getMessage());
+        service.shutdown();
     }
 
     /** Waits for the fake relay to see the handshake; the dial itself has already completed. */
