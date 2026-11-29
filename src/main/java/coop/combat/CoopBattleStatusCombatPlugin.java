@@ -8,6 +8,9 @@ import com.fs.starfarer.api.input.InputEventAPI;
 import coop.ui.CoopTitleScreenOverlay;
 import coop.util.CoopLog;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.util.List;
 
 /**
@@ -30,6 +33,11 @@ import java.util.List;
 public class CoopBattleStatusCombatPlugin extends BaseEveryFrameCombatPlugin {
 
     private CombatEngineAPI engine;
+    /** When to ask for the deployment screen again while the arena is still arming. */
+    private static final long SUPPRESSION_RETRY_MILLIS = 500L;
+    private static final long SUPPRESSION_WINDOW_MILLIS = 10_000L;
+    private long lastSuppressionAtMillis;
+    private final long suppressionWindowStartMillis = System.currentTimeMillis();
 
     @Override
     public void init(CombatEngineAPI engine) {
@@ -59,15 +67,65 @@ public class CoopBattleStatusCombatPlugin extends BaseEveryFrameCombatPlugin {
         return engine != null && arenaActive;
     }
 
-    /** Reflection because the setter lives on the engine implementation, not on the API interface. */
+    /**
+     * The setter lives on the engine implementation, not on the API interface, so it is reached with
+     * a {@link MethodHandle}: this class is loaded by the scripts class loader, which refuses
+     * {@code java.lang.reflect} outright ("File access and reflection are not allowed to scripts"),
+     * and the reflection version of this method threw exactly that on every live arena - the
+     * deployment screen stayed up over the streamed battle.
+     */
+    private static volatile MethodHandle deploymentSetter;
+    private static volatile boolean deploymentSetterResolved;
+    private static volatile boolean suppressionLogged;
+
     private static void suppressDeploymentDialog(CombatEngineAPI engine) {
         try {
-            engine.getClass().getMethod("setShowDeploymentDialog", boolean.class).invoke(engine, false);
-            CoopLog.info(CoopBattleStatusCombatPlugin.class,
-                    "Coop puppet arena: deployment dialog suppressed; the streamed battle is the fleet");
-        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
+            MethodHandle setter = deploymentSetter(engine.getClass());
+            if (setter == null) {
+                CoopLog.warn(CoopBattleStatusCombatPlugin.class,
+                        "Coop could not suppress the puppet arena's deployment dialog:"
+                                + " setShowDeploymentDialog is not reachable on " + engine.getClass().getName());
+                return;
+            }
+            setter.invoke(engine, false);
+            if (!suppressionLogged) {
+                suppressionLogged = true;
+                CoopLog.info(CoopBattleStatusCombatPlugin.class,
+                        "Coop puppet arena: deployment dialog suppressed; the streamed battle is the fleet");
+            }
+        } catch (Throwable ex) {
+            // MethodHandle.invoke declares Throwable; nothing may escape a combat plugin's init.
             CoopLog.warn(CoopBattleStatusCombatPlugin.class,
                     "Coop could not suppress the puppet arena's deployment dialog", ex);
+        }
+    }
+
+    /** Resolves {@code setShowDeploymentDialog(boolean)} once per engine class, without reflection. */
+    private static MethodHandle deploymentSetter(Class<?> engineClass) {
+        MethodHandle cached = deploymentSetter;
+        if (cached != null) {
+            return cached;
+        }
+        if (deploymentSetterResolved) {
+            return null;
+        }
+        synchronized (CoopBattleStatusCombatPlugin.class) {
+            if (deploymentSetter != null) {
+                return deploymentSetter;
+            }
+            if (deploymentSetterResolved) {
+                return null;
+            }
+            try {
+                deploymentSetter = MethodHandles.publicLookup().findVirtual(engineClass,
+                        "setShowDeploymentDialog", MethodType.methodType(void.class, boolean.class));
+                return deploymentSetter;
+            } catch (NoSuchMethodException | IllegalAccessException | RuntimeException | LinkageError ex) {
+                deploymentSetterResolved = true;
+                CoopLog.warn(CoopBattleStatusCombatPlugin.class,
+                        "Coop could not resolve setShowDeploymentDialog on " + engineClass.getName(), ex);
+                return null;
+            }
         }
     }
 
@@ -84,6 +142,16 @@ public class CoopBattleStatusCombatPlugin extends BaseEveryFrameCombatPlugin {
             CombatEngineAPI target = engine != null ? engine : Global.getCombatEngine();
             if (target == null) {
                 return;
+            }
+            // init() runs once, before the arena's fleets exist; if that attempt did not stick, keep
+            // asking for the first few seconds. The setter is idempotent and costs a handle invoke.
+            if (bridge.clientArenaActive()) {
+                long now = System.currentTimeMillis();
+                if (now - lastSuppressionAtMillis >= SUPPRESSION_RETRY_MILLIS
+                        && now - suppressionWindowStartMillis <= SUPPRESSION_WINDOW_MILLIS) {
+                    lastSuppressionAtMillis = now;
+                    suppressDeploymentDialog(target);
+                }
             }
             bridge.onCombatFrame(target, amount, events, System.currentTimeMillis());
         } catch (RuntimeException | LinkageError ex) {

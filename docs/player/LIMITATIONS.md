@@ -6,11 +6,12 @@ solo play and the preview features that still need in-game checking.
 
 ## The short list
 
-- **Battles are shared only with Wingman.** Without The Wingman Project, one of you pilots every
-  battle; your fleet can join your partner's fight as an AI ally, with real losses, but two
-  players piloting in one battle is not in this release. With Wingman 0.9.4-beta+ installed and
-  enabled on both PCs and `coop.wingmanBattles` on, the guest joins the host's battles over
-  Wingman and pilots a ship in real time — see README "Battles together".
+- **Battles are shared natively.** Since 0.2.6 both players fly the same real-time battle on their
+  own PCs — no extra mod needed. Whoever is engaged keeps piloting; the partner gets a live join
+  prompt within `coop.allyJoinRange` (default `3000 su`) and can command their ships on the
+  **Tactical Map**, send their fleet as **AI officers**, or fly manually. Losses are real. The old
+  Wingman path still exists behind `coop.wingmanBattles` (off by default) — see README
+  "Battles together".
 - **Ambient world synchronization is a preview.** Host slipstreams, floating hyperspace wrecks,
   supported abyssal encounters, lights and storm phases now reach the guest. Matching visuals and
   the full range of native storm effects still need in-game checking.
@@ -40,17 +41,17 @@ solo play and the preview features that still need in-game checking.
 
 ## Battles
 
-**Whoever gets engaged pilots the fight** on their own PC, as normal. Your partner's campaign is
-paused for the duration.
+**Both players fly the same battle.** Whoever gets engaged starts it; the partner's campaign pauses
+for the duration and, if their fleet is within `coop.allyJoinRange` (default `3000 su`), they get a
+live join prompt. Joined partners command their own ships on the **Tactical Map**
+(`ENGAGE / ESCORT / DEFEND / CAPTURE / WAYPOINT / RETREAT / CANCEL`) and can fly manually, or hand
+the fleet to **AI officers**. The coop layer keeps shared pause, `BATTLE_BEGIN/END` and the result
+reconciliation that writes real damage and losses back to the owner's fleet. Guest-initiated battles
+run on the guest's PC with the host waiting paused.
 
-**With Wingman battles on** (Wingman installed and enabled on both PCs, `coop.wingmanBattles` on),
-the host's battles are served by Wingman instead: the guest connects Wingman to the host's PC
-once, joins the battle, and pilots a ship in real time. The coop layer keeps doing everything
-else — shared pause, `BATTLE_BEGIN/END`, and the result reconciliation that writes real damage
-and losses back to the guest's fleet. The guest's flagship is reserved for them when their fleet
-deploys through Fight Alongside (and updated automatically if the flagship changes); without the
-toggle the guest flies the host's ships and risks nothing of their own. Guest-initiated battles
-still run solo on the guest's PC while the host waits paused.
+**Legacy: Wingman battles** (`coop.wingmanBattles=true`, Wingman Project installed on both PCs)
+hand the host's battle to Wingman instead of the native path; it needs port `24816` (TCP+UDP) and
+is off by default since 0.2.6.
 
 **Your fleet can join as an AI ally.** The toggle ability on your ability bar decides it: off, your
 fleet is a mirror on your partner's screen and nothing pulls it in; on, your partner's encounters
@@ -176,8 +177,10 @@ co-op synchronization. Their behavior across players remains unverified.
 
 ## Trading with each other
 
-There is no trade screen between the two of you. Cargo moves the vanilla way: jettison it, and the pod
-appears on your partner's map for them to pick up.
+There **is** a trade screen between the two of you: `Intel → Coop Session → Trade with Partner`
+opens a window where both sides put up credits, cargo and ships, and the exchange is applied
+atomically on the host (`coop.trade.CoopTradeSession`). Vanilla transfers still work alongside it —
+jettison a pod and it appears on your partner's map for them to pick up.
 
 **Storage is one locker, at every market that has one.** Whichever of you pays the 5000 credits opens
 that market's storage for both, and from then on what one of you parks the other can take out. A ship

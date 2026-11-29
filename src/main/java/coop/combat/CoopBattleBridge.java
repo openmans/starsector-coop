@@ -375,6 +375,35 @@ public final class CoopBattleBridge {
         }
     }
 
+    /**
+     * Member ids of the PARTNER's mirror fleet, captured the moment that fleet is pulled into the
+     * local battle. {@code collectAlliedShipIds} used to answer with every allied ship - which
+     * includes the local player's own fleet - so the live-combat authority picked the fight owner's
+     * own flagship as "the partner's ship", handed it to CoopRemotePilotShipAI and told the joiner to
+     * pilot it: the owner lost control of their own ship. The mirror fleet is the only thing on side
+     * 0 that really belongs to the partner.
+     */
+    private static volatile java.util.Set<String> partnerMirrorMemberIds = java.util.Set.of();
+
+    /** Called when the partner's mirror fleet joins this battle; see joinMirrorIntoBattle. */
+    public static void notePartnerMirrorFleet(com.fs.starfarer.api.campaign.CampaignFleetAPI fleet) {
+        java.util.Set<String> ids = new LinkedHashSet<>();
+        try {
+            if (fleet != null && fleet.getFleetData() != null) {
+                for (com.fs.starfarer.api.fleet.FleetMemberAPI member : fleet.getFleetData().getMembersListCopy()) {
+                    if (member != null && member.getId() != null && !member.getId().isEmpty()) {
+                        ids.add(member.getId());
+                    }
+                }
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // degraded mock fleet
+        }
+        partnerMirrorMemberIds = ids;
+        CoopLog.info(CoopBattleBridge.class,
+                "Co-op live combat: partner mirror fleet has " + ids.size() + " member(s) to pilot");
+    }
+
     private static java.util.Set<String> collectAlliedShipIds(CombatEngineAPI engine) {
         java.util.Set<String> ids = new LinkedHashSet<>();
         try {
@@ -382,8 +411,21 @@ public final class CoopBattleBridge {
             if (fm == null || fm.getDeployedCopyDFM() == null) {
                 return ids;
             }
+            java.util.Set<String> mirror = partnerMirrorMemberIds;
+            com.fs.starfarer.api.combat.ShipAPI local = engine.getPlayerShip();
             for (com.fs.starfarer.api.combat.DeployedFleetMemberAPI dfm : fm.getDeployedCopyDFM()) {
                 if (dfm == null || !dfm.isAlly()) {
+                    continue;
+                }
+                // Never the ship the local player is flying: it is not the partner's to control.
+                if (dfm.getShip() != null && dfm.getShip() == local) {
+                    continue;
+                }
+                boolean knownMirror = mirror.isEmpty();
+                if (!knownMirror && dfm.getMember() != null && mirror.contains(dfm.getMember().getId())) {
+                    knownMirror = true;
+                }
+                if (!knownMirror) {
                     continue;
                 }
                 if (dfm.getShip() != null && dfm.getShip().getId() != null) {

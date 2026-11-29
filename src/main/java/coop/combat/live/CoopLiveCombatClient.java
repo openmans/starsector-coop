@@ -90,12 +90,21 @@ public final class CoopLiveCombatClient {
     private final CoopCombatInputCapture inputCapture = new CoopCombatInputCapture();
     private final CoopCombatBeamRenderer beamRenderer = new CoopCombatBeamRenderer();
 
+    /** How often the arena says whether ship states are still arriving. */
+    private static final long HEALTH_INTERVAL_MILLIS = 5_000L;
+    /** A state gap longer than this reads as a stalled stream, not a hitch. */
+    private static final long STATE_STALL_MILLIS = 3_000L;
+
     private boolean arenaInitialized;
     /** First streamed ship and the first-frame stamp: the two numbers a stuck-arena log needs. */
     private boolean firstSpawnLogged;
     private boolean noSpawnWarned;
     private long arenaStartedAtMillis;
     private long nextInputAtMillis;
+    /** Stream health: the last ship-state batch, and when we last said something about it. */
+    private long lastStateBatchAtMillis;
+    private long nextHealthAtMillis;
+    private boolean stateStallWarned;
     private int lastStateTickSeq = -1;
     private int lastMissileTickSeq = -1;
     private int lastBeamTickSeq = -1;
@@ -134,9 +143,11 @@ public final class CoopLiveCombatClient {
             while ((batch = session.pollState()) != null) {
                 if (batch.tickSeq() >= lastStateTickSeq || (lastStateTickSeq - batch.tickSeq()) > 5000) {
                     lastStateTickSeq = batch.tickSeq();
+                    lastStateBatchAtMillis = nowMillis;
                     applyShipStates(batch, nowMillis);
                 }
             }
+            noteStreamHealth(engine, nowMillis);
 
             // 3. Smoothly interpolate ship kinematics every render frame
             advanceInterpolation(dt, nowMillis);
@@ -207,7 +218,11 @@ public final class CoopLiveCombatClient {
                                 session.battleId(), CoopCombatNetCodec.EVT_PAUSE,
                                 wantPause ? 1 : 0, 0, 0f, 0f, 0f, 0f, 0f, localDisplayName)));
             }
-            if (nowMillis >= nextInputAtMillis) {
+            // No piloted ship yet (the arena can start before the partner's fleets stream in) means
+            // there is nothing to steer: sending empty 60 Hz packets used to refresh the authority's
+            // "partner is alive" clock, which kept CoopRemotePilotShipAI from falling back to the
+            // vanilla AI - so nobody controlled the ship at all.
+            if (piloted != null && nowMillis >= nextInputAtMillis) {
                 nextInputAtMillis = nowMillis + INPUT_INTERVAL_MILLIS;
                 transport.sendUdp(CoopMessages.Type.COMBAT_INPUT,
                         CoopCombatNetCodec.encodeInput(cap.input()), nowMillis);
@@ -305,6 +320,38 @@ public final class CoopLiveCombatClient {
         noSpawnWarned = true;
         CoopLog.warn(CoopLiveCombatClient.class, "Coop puppet arena has received no streamed ships in "
                 + (nowMillis - arenaStartedAtMillis) + " ms; the authoritative side may not be streaming");
+    }
+
+    /**
+     * Says which half of the stream is missing. A frozen puppet arena and a working one look identical
+     * in a log without this, and "sync is broken" is the only bug report it produces.
+     */
+    private void noteStreamHealth(CombatEngineAPI engine, long nowMillis) {
+        if (nowMillis < nextHealthAtMillis) {
+            return;
+        }
+        nextHealthAtMillis = nowMillis + HEALTH_INTERVAL_MILLIS;
+        if (arenaStartedAtMillis > 0 && nowMillis - arenaStartedAtMillis < STATE_STALL_MILLIS * 2) {
+            return; // the first states cannot have arrived yet; do not cry wolf on frame one
+        }
+        int ships = engine.getShips() == null ? 0 : engine.getShips().size();
+        int streamed = shipsByNetId.size();
+        long age = lastStateBatchAtMillis == 0 ? -1L : nowMillis - lastStateBatchAtMillis;
+        if (age < 0 || age > STATE_STALL_MILLIS) {
+            if (!stateStallWarned) {
+                stateStallWarned = true;
+                CoopLog.warn(CoopLiveCombatClient.class, "Coop puppet arena: no ship states for "
+                        + (age < 0 ? "the whole battle" : age + " ms")
+                        + " (ships=" + ships + ", streamed=" + streamed
+                        + ", lastTickSeq=" + lastStateTickSeq + ")");
+            }
+            return;
+        }
+        if (stateStallWarned) {
+            stateStallWarned = false;
+            CoopLog.info(CoopLiveCombatClient.class,
+                    "Coop puppet arena: ship states flowing again (streamed=" + streamed + ")");
+        }
     }
 
     private void spawnShipFromNet(CombatEngineAPI engine, ShipSpawn sp) {
@@ -684,10 +731,16 @@ public final class CoopLiveCombatClient {
                     try {
                         engine.spawnExplosion(pos, ship.getVelocity(),
                                 new Color(255, 165, 80, 240), radius, 0.9f);
-                        // Lift immunity briefly and deal lethal damage so Starsector creates the native hulk
+                        // Lift immunity briefly and deal lethal damage so Starsector creates the native
+                        // hulk. All four channels have to come off: configurePuppetShip zeroes hull,
+                        // armour, shield AND emp taken mults, so a raised shield used to swallow the
+                        // lethal hit with a 0x multiplier and the puppet never died.
                         MutableShipStatsAPI st = ship.getMutableStats();
                         if (st != null) {
                             st.getHullDamageTakenMult().unmodify(PUPPET_IMMUNITY_ID);
+                            st.getArmorDamageTakenMult().unmodify(PUPPET_IMMUNITY_ID);
+                            st.getShieldDamageTakenMult().unmodify(PUPPET_IMMUNITY_ID);
+                            st.getEmpDamageTakenMult().unmodify(PUPPET_IMMUNITY_ID);
                         }
                         engine.applyDamage(ship, pos, ship.getMaxHitpoints() * 10f,
                                 DamageType.HIGH_EXPLOSIVE, 0f, true, false, null, false);

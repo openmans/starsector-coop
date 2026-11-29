@@ -922,6 +922,14 @@ public class CoopNetPump implements EveryFrameScript {
     // host pause key itself is captured by CoopHostPauseInputListener, not here).
     private boolean hostEffectivePauseApplied;
     private boolean hostSharedPauseInitialized;
+    private com.fs.starfarer.api.campaign.CoreUITabId hostPrevStandaloneCoreTab;
+    private boolean hostMapOpenedDirectly;
+    // Solo and LIVE_WORLD_IN_COMBAT guest tracker: suppresses vanilla's auto-pause on CoreUITabId.MAP
+    // and preserves any manual pause/unpause edge that happened while the map was open.
+    private boolean localMapTrackerInitialized;
+    private boolean localPrevPaused;
+    private com.fs.starfarer.api.campaign.CoreUITabId localPrevStandaloneCoreTab;
+    private boolean localMapOpenedDirectly;
     /**
      * Phase 20 live QA (F2/F3): true while the pause currently on this client's clock is one the pump
      * itself applied because no gameplay session was active. It is the difference between "coop is
@@ -5608,7 +5616,23 @@ public class CoopNetPump implements EveryFrameScript {
      * {@link #deferredInbound} with their original connection-generation stamp intact (bounded so a
      * long battle cannot accumulate an unbounded backlog).
      */
+    /** How often the live-combat receive counters are written to the log while an arena is armed. */
+    private static final long LIVE_COMBAT_STATS_INTERVAL_MILLIS = 10_000L;
+    private long lastLiveCombatStatsAtMillis;
+
     private void drainCombatInbound(com.fs.starfarer.api.combat.CombatEngineAPI engine) {
+        // What actually arrived, once every ten seconds. The 28.11 live-battle log could not answer
+        // "did COMBAT_STATE ever land?" because nothing logged it, and the whole investigation stalled
+        // on that. Zeroes here are the answer as much as counts are.
+        long nowMillis = clockMillis.getAsLong();
+        if (nowMillis - lastLiveCombatStatsAtMillis >= LIVE_COMBAT_STATS_INTERVAL_MILLIS) {
+            lastLiveCombatStatsAtMillis = nowMillis;
+            if (liveCombatSession.role() != coop.combat.live.CoopLiveCombatSession.Role.NONE) {
+                CoopLog.info(CoopNetPump.class, "Coop live combat rx ["
+                        + liveCombatSession.role() + "]: " + liveCombatSession.rxCountsSummary()
+                        + " piloted=" + liveCombatSession.pilotedShipNetId());
+            }
+        }
         // Drain UDP datagrams first so high-frequency live combat input/state/missiles/beams land immediately
         String rawDatagram;
         while ((rawDatagram = service.pollDatagram()) != null) {
@@ -10883,6 +10907,9 @@ public class CoopNetPump implements EveryFrameScript {
                     continue;
                 }
                 if (coop.combat.CoopAllyReinforceCoordinator.joinMirrorIntoBattle(battle, fleet)) {
+                    // The live-combat authority needs to know which side-0 ships are the PARTNER's;
+                    // this fleet is the only such thing in the battle.
+                    coop.combat.CoopBattleBridge.notePartnerMirrorFleet(fleet);
                     if (reply.choice() == coop.combat.CoopAllyReinforceCoordinator.JoinChoice.JOIN_LIVE_COMBAT) {
                         String pid = reply.partnerPlayerId().isEmpty()
                                 ? (message.senderId() == null ? sessionState.remotePlayerId() : message.senderId())
@@ -12168,6 +12195,7 @@ public class CoopNetPump implements EveryFrameScript {
         if (droppedBeforeTheSession(message.type())) {
             return;
         }
+        liveCombatSession.noteRx(message.type().name());
         String body = CoopMessages.parseBody(message);
         if (body == null || body.isBlank()) {
             return;
@@ -12214,6 +12242,7 @@ public class CoopNetPump implements EveryFrameScript {
         if (body == null || body.isBlank()) {
             return;
         }
+        liveCombatSession.noteRx(type.name());
         try {
             switch (type) {
                 case COMBAT_INPUT -> liveCombatSession.acceptPilotInput(
@@ -12326,13 +12355,18 @@ public class CoopNetPump implements EveryFrameScript {
             ui.startBattle(ctx);
             // Belt and braces: the plugin's init normally runs first and suppresses the deployment
             // dialog there; if this build hands the engine over synchronously, do it again here.
+            // MethodHandle, not getClass().getMethod(...): the game's script loader refuses
+            // java.lang.reflect for mod classes, so the reflective version threw SecurityException
+            // on every arena launch and the second chance never existed.
             try {
                 com.fs.starfarer.api.combat.CombatEngineAPI started = Global.getCombatEngine();
                 if (started != null) {
-                    started.getClass().getMethod("setShowDeploymentDialog", boolean.class)
-                            .invoke(started, false);
+                    java.lang.invoke.MethodHandle setter = java.lang.invoke.MethodHandles.publicLookup()
+                            .findVirtual(started.getClass(), "setShowDeploymentDialog",
+                                    java.lang.invoke.MethodType.methodType(void.class, boolean.class));
+                    setter.invoke(started, false);
                 }
-            } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
+            } catch (Throwable ignored) {
                 // The plugin init path is the one that matters; this is only a second chance.
             }
             CoopLog.info(CoopNetPump.class, "Coop launched native live combat puppet arena for battleId="

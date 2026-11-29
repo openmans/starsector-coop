@@ -116,6 +116,8 @@ public final class CoopLiveCombatAuthority {
     private final IdentityHashMap<DamagingProjectileAPI, TrackedProj> trackedProjs = new IdentityHashMap<>();
     private final Map<String, Integer> objectiveOwnerCache = new HashMap<>();
 
+    /** The engine of the frame in progress; only used to recognise the locally piloted ship. */
+    private transient CombatEngineAPI currentEngine;
     private ShipAPI currentPilotedShip;
     private int currentPilotedNetId;
     private CoopRemotePilotShipAI activeRemoteAI;
@@ -132,6 +134,7 @@ public final class CoopLiveCombatAuthority {
         if (engine == null || session.role() != CoopLiveCombatSession.Role.AUTHORITY) {
             return;
         }
+        currentEngine = engine;
         String battleId = session.battleId();
         try {
             // 1. Discover any new ships/fighters/modules & assign netIds
@@ -263,8 +266,12 @@ public final class CoopLiveCombatAuthority {
 
             FleetMemberAPI member = ship.getFleetMember();
             String memberId = member != null && member.getId() != null ? member.getId() : "";
+            // Only the partner's mirror ships count. `ship.isAlly()` is true for the fight owner's
+            // own fleet as well, so using it as an OR made every friendly ship "the partner's" and
+            // the pilot pick landed on the owner's flagship.
             boolean isPartnerShip = !ship.isFighter() && ship.getOwner() == 0
-                    && (ship.isAlly() || (partnerFleetMemberIds != null && partnerFleetMemberIds.contains(memberId)));
+                    && partnerFleetMemberIds != null && !partnerFleetMemberIds.isEmpty()
+                    && partnerFleetMemberIds.contains(memberId);
             if (isPartnerShip) {
                 partnerOwnedShipNetIds.add(netId);
             }
@@ -350,6 +357,15 @@ public final class CoopLiveCombatAuthority {
     }
 
     private void attachRemotePilot(ShipAPI ship, int netId) {
+        // A ship the local pilot is sitting in is never the partner's to fly. Without this the
+        // "partner ship" heuristic could hand the fight owner's own flagship to CoopRemotePilotShipAI
+        // and the owner lost control of it mid-battle.
+        if (ship != null && currentEngine != null && ship == currentEngine.getPlayerShip()) {
+            CoopLog.warn(CoopLiveCombatAuthority.class,
+                    "Coop live combat: refusing to hand the local piloted ship netId=" + netId
+                            + " to the partner");
+            return;
+        }
         if (currentPilotedShip != null && currentPilotedShip != ship && currentPilotedShip.isAlive()) {
             try {
                 currentPilotedShip.resetDefaultAI();

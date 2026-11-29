@@ -56,6 +56,37 @@ public final class CoopLiveCombatSession {
     private int lastAcceptedInputSeq = -1;
 
     // Pause synchronization
+    /** What actually arrived, by message type. Zeroes are as informative as counts: they say
+     *  "the stream never landed" instead of leaving it to guesswork. */
+    private final java.util.Map<String, Integer> rxCounts = new java.util.LinkedHashMap<>();
+    /** Messages the bounded queues had to drop because the player was not consuming them. */
+    private int droppedMessages;
+
+    public synchronized void noteRx(String kind) {
+        if (kind == null) {
+            return;
+        }
+        rxCounts.merge(kind, 1, Integer::sum);
+    }
+
+    public synchronized int droppedMessages() {
+        return droppedMessages;
+    }
+
+    public synchronized String rxCountsSummary() {
+        StringBuilder sb = new StringBuilder();
+        for (java.util.Map.Entry<String, Integer> e : rxCounts.entrySet()) {
+            if (sb.length() > 0) {
+                sb.append(' ');
+            }
+            sb.append(e.getKey()).append('=').append(e.getValue());
+        }
+        if (droppedMessages > 0) {
+            sb.append(" dropped=").append(droppedMessages);
+        }
+        return sb.toString();
+    }
+
     private boolean remotePaused;
     private String pausedByName = "";
 
@@ -338,9 +369,10 @@ public final class CoopLiveCombatSession {
         authorityInboundEvents.clear();
     }
 
-    private static <T> void offerBounded(Deque<T> q, T item, int cap) {
+    private <T> void offerBounded(Deque<T> q, T item, int cap) {
         while (q.size() >= cap) {
             q.pollFirst();
+            droppedMessages++;
         }
         q.addLast(item);
     }

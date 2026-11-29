@@ -12,7 +12,7 @@ Your ships, cargo, credits, officers, and skills stay yours.
 </p>
 
 > [!IMPORTANT]
-> **0.2.5 ships a standalone one-click Windows launcher (`Starsector Coop Launcher.exe`),
+> **0.2.30 ships a standalone one-click Windows launcher (`Starsector Coop Launcher.exe`),
 > transparent ally battle reinforcement up to 3,000 su (Tactical Map, optional Wingman, or AI),
 > and live Partner Comm Link / Trade** for **Starsector 0.98.5a-RC9**. Both players must run the
 > same release on 0.98.5a-RC9 and back up their saves before upgrading. Wingman is completely
@@ -33,25 +33,20 @@ Your ships, cargo, credits, officers, and skills stay yours.
 The [limitations guide](docs/player/LIMITATIONS.md) explains the details, including storage fees,
 local trade effects, missions, and differences between the two screens.
 
-## Battles together (Wingman)
+## Battles together
 
-With [The Wingman Project](https://github.com/NEOysod/TheWingmanProject) 0.9.4-beta or later
-installed and enabled on **both** PCs, battles are fully synchronised: when the host fights,
-the guest joins the same battle over Wingman and pilots a ship in real time.
+Joint battles are **native**: since 0.2.6 the mod flies both players in the same real-time battle,
+so no extra mod is needed on either PC.
 
-- The host opens the Wingman session automatically from the campaign map (port `24816`, TCP+UDP).
-  When `coop.portMapping` is `auto`, the host also asks the router to map port `24816` via
-  UPnP/NAT-PMP; if you forward ports manually, forward `24816` (TCP+UDP) alongside `7777`. The
-  guest connects Wingman **once**: title screen &rarr; CO-OP &rarr; host address &rarr; port `24816`.
-  The guest's coop client posts the same hint as a campaign message when a session starts.
-- The guest's fleet joins the host's battles through the usual **Fight Alongside** toggle; the
-  coop host reserves the guest's flagship with Wingman, so the guest gets their own ship when
-  it deploys. Without the toggle, the guest flies the host's ships instead (nothing of the
-  guest's is risked).
-- Damage is real: a ship the guest loses in the host's battle is lost for real, exactly as in
-  the AI-ally model, and the result is reconciled into the shared campaign by the same path.
-- Everything degrades gracefully: without Wingman, without the connection, or with
-  `coop.wingmanBattles` off, battles fall back to the solo own-fleet model below.
+- When one side fights, the other gets a **live join prompt** if their fleet is within
+  `coop.allyJoinRange` (default `3000 su`). They can command their own ships on the **Tactical Map**
+  (`ENGAGE / ESCORT / DEFEND / CAPTURE / WAYPOINT / RETREAT / CANCEL`), send their fleet in as
+  **AI officers**, or fly manually.
+- Damage is real: a ship lost in a shared battle is lost in the campaign for its owner, and the
+  result is reconciled into the shared campaign by the same path as a solo battle.
+- The old [Wingman Project](https://github.com/NEOysod/TheWingmanProject) path is still in the build
+  but **off by default** (`coop.wingmanBattles=false`). Enabling it on both PCs keeps port `24816`
+  (TCP+UDP) alive for Wingman sessions; with the flag off nothing listens there.
 
 ## Requirements
 
@@ -71,11 +66,11 @@ The games check versions and builds when connecting and reject mismatched instal
 **One-click on Windows (recommended):** download **`Starsector Coop Launcher.exe`** from the
 [latest release](https://github.com/openmans/starsector-coop/releases/latest), run it, pick
 `starsector.exe`, and click **Install & Launch** (optionally tick **The Wingman Project** if you
-want manual co-op piloting). It downloads `coop-0.2.5.zip`, unpacks to `<Starsector>\mods\coop`,
+want manual co-op piloting). It downloads `coop-0.2.30.zip`, unpacks to `<Starsector>\mods\coop`,
 backs up and patches `vmparams` (repairing broken tuning-pack classpaths too), and enables `"coop"`
 in `mods\enabled_mods.json`.
 
-**Manual install:** download `coop-0.2.5.zip` (not GitHub's source ZIP) and extract it into
+**Manual install:** download `coop-0.2.30.zip` (not GitHub's source ZIP) and extract it into
 `<Starsector>\mods\coop` so the files sit directly inside that folder:
 
 ```text

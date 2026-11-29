@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.2.31 (live battle: stop hijacking the fight owner's ship)
+
+The 28.11 live test (host joined the guest's battle, 92 s, arena ran, spawns arrived) exposed a
+compound failure in the physical co-op battle. Findings came from a parallel audit of the whole
+`CoopLiveCombatAuthority -> transport -> CoopLiveCombatClient` path and from the battle log.
+
+- **The fight owner's own flagship is no longer taken away.** "Is this the partner's ship" was
+  `ship.isAlly()`, which is true for the owner's own fleet too, so the authority picked the owner's
+  flagship, attached `CoopRemotePilotShipAI` to it and told the joiner to pilot it. Partner ships are
+  now taken from the mirror fleet that actually joined the battle
+  (`CoopBattleBridge.notePartnerMirrorFleet`), the local player's ship is never eligible, and
+  `ship.isAlly()` is gone from the predicate.
+- **The deployment screen is really suppressed now.** The second-chance call in `CoopNetPump` still
+  used `getClass().getMethod(...)`; the scripts loader refuses `java.lang.reflect`, so it threw
+  `SecurityException` on every arena launch and the dialog stayed up over the streamed battle. Both
+  call sites now use `MethodHandles.publicLookup().findVirtual(...)`, and the plugin keeps asking for
+  the first ten seconds in case `init()` runs before the arena exists.
+- **No more empty input packets.** The client sent 60 Hz `COMBAT_INPUT` with `shipNetId=0` before any
+  piloted ship existed; those packets refreshed the authority's keep-alive, so
+  `CoopRemotePilotShipAI` never fell back to the vanilla AI and nobody flew the ship. Input is sent
+  only while a piloted ship exists, and a zero ship id is no longer a wildcard.
+- **Puppets die when they should.** Lethal damage lifted only the hull multiplier, so a raised shield
+  (0x shield multiplier) swallowed it and the puppet never became a hulk. All four damage channels
+  are lifted now.
+- **The stream is observable.** Every live-combat message that reaches the pump is counted and the
+  counters are logged every 10 s (`Coop live combat rx [CLIENT]: COMBAT_STATE=1830 COMBAT_SPAWN=9
+  COMBAT_INPUT=0 dropped=0 piloted=3`), plus a `no ship states for N ms` warning. The 28.11 log
+  could not answer "did states land?" because nothing logged them.
+
 ## 0.2.30 (UPnP in the Title Screen lobby)
 
 Opening the Host lobby on the Title Screen never asked the router to forward the port: UPnP only

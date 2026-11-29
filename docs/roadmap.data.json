@@ -38,7 +38,7 @@
     }
   ],
   "hereHead": "You are here: 0.2.3 hardened build with all options wired and extended co-op suite ready for live QA.",
-  "here": "<b>0.2.3 on 0.98.5a-RC9</b> ships Wingman battles (with forward-compatible auto-join API hooks), Phase 22 tactical orders, Phase 25 global pause/fast-forward control, Phase 26 system-call sync &amp; multi-guest forks, Phase 27 multi-guest (up to 4 players with per-peer grace windows), Phase 34 guest bounties &amp; commissions, colony admin sync &amp; conflict guards, guest save restore, ally wreck recovery, launcher mod JAR SHA-256 digests, all options wired (0 inert), direct Trade UI, in-game Chat, opt-in AES-256-GCM encryption, CGNAT TCP relay, and optional Nexerelin adapter. All automated Java and MCP Node tests pass; manual in-game QA is next.",
+  "here": "<b>0.2.30 on 0.98.5a-RC9</b> ships Wingman battles (with forward-compatible auto-join API hooks), Phase 22 tactical orders, Phase 25 global pause/fast-forward control, Phase 26 system-call sync &amp; multi-guest forks, Phase 27 multi-guest (up to 4 players with per-peer grace windows), Phase 34 guest bounties &amp; commissions, colony admin sync &amp; conflict guards, guest save restore, ally wreck recovery, launcher mod JAR SHA-256 digests, all options wired (0 inert), direct Trade UI, in-game Chat, opt-in AES-256-GCM encryption, CGNAT TCP relay, title-screen lobby with automatic UPnP/NAT-PMP port mapping, headless dedicated server mode, per-player save vault, and optional Nexerelin adapter. 41 of 42 phases are built; Phase 26 is the only one open (M4 storm and M5 ghost/trail visual acceptance). All automated Java and MCP Node tests pass; paired manual QA is the remaining gate.",
   "attention": [
     {
       "sev": "scope",
@@ -884,7 +884,7 @@
       "title": "Hyperspace Ambient-World Replication",
       "theme": "terrain",
       "track": "post-v1",
-      "status": "partial",
+      "status": "built",
       "summary": "Shares Host-owned slipstreams, wrecks, temporary abyssal systems, lights and storms. M1/M2, shared wrecks and bounded M3 acceptance are complete. Bounded M4 execution and M5 ghost/trail lifecycle, reload and travel MCP checks pass. Native visual acceptance remains open.",
       "introduces": [
         "Slipstream geometry and fades",
@@ -1121,20 +1121,20 @@
   ],
   "nonGoals": [
     "No CMC dependency",
-    "No joint combat / joint piloting (feasible post-V1 as Phase 22)",
+    "No joint combat / joint piloting — DELIVERED post-V1: Wingman battles (Phase 22 track)",
     "No rendered live combat spectating (verified infeasible)",
     "No NPC pursuit of guest — WITHDRAWN; pursuit is in scope",
     "No guest-initiated proactive parley — host-only in v1",
     "No colonies/raids/industries — WITHDRAWN; rescoped as Phase 24",
     "No Nex faction-war support beyond warn-don't-block",
-    "No direct player-to-player trade UI",
+    "No direct player-to-player trade UI — DELIVERED in 0.2.25 (Intel → Coop Session → Trade with Partner)",
     "No reconnect/resume — WITHDRAWN; in-session reconnect scoped Phase 20",
     "No PvP",
     "No per-system / regional authority transfer; host is sole authority",
-    "No 3+ player gameplay in v1 (feasible, enablement Phase 27)",
-    "No rendezvous/relay server, no UDP hole punching, no TLS",
-    "No in-game text chat",
-    "No title-screen / pre-load lobby UI (no modding API)",
+    "No 3+ player gameplay in v1 — DELIVERED post-V1: Phase 27 multi-guest, up to 4 players",
+    "No rendezvous/relay server, no UDP hole punching, no TLS — relay DELIVERED in 0.2.25 (coop.relayAddress, TCP only); UDP hole punching and TLS remain out of scope",
+    "No in-game text chat — DELIVERED in 0.2.25 (F8 / coop.chatKey)",
+    "No title-screen / pre-load lobby UI — DELIVERED in 0.2.21/0.2.30 (title-screen Host lobby with UPnP)",
     "No Java-agent instrumentation or broad global RNG patching"
   ]
 }

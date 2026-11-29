@@ -90,8 +90,9 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
         if (input == null) {
             return;
         }
-        // Only apply commands targeted at this ship (or wildcard 0)
-        if (input.shipNetId() != 0 && input.shipNetId() != shipNetId) {
+        // Only commands addressed to this ship. A zero id used to act as a wildcard, so a packet
+        // left over from before the pilot was assigned could steer whatever ship came next.
+        if (input.shipNetId() != shipNetId) {
             return;
         }
         applyInput(input);
