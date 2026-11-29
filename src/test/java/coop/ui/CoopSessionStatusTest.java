@@ -136,6 +136,32 @@ class CoopSessionStatusTest {
         assertFalse(three.warn(), "a full party is not a link problem");
     }
 
+    /** R5-2 M3: "in this battle N pilots", and nothing at all when there is only one. */
+    @Test
+    void twoArenaPilotsAreNamedWhileASinglePilotLooksLikeBefore() {
+        CoopSessionStatus two = new CoopSessionStatus(true, 24, 2, 0, false, 10, 0,
+                CoopSessionStatus.DEFAULT_PLAYERS, 2);
+        CoopSessionStatus one = new CoopSessionStatus(true, 24, 2, 0, false, 10, 0,
+                CoopSessionStatus.DEFAULT_PLAYERS, 1);
+
+        assertEquals("COOP" + DOT + "24 ms" + DOT + "2 ms" + DOT + "pilots 2" + DOT + "ok",
+                CoopSessionStatus.format(two));
+        assertEquals(CoopSessionStatus.format(healthy(24, 2)), CoopSessionStatus.format(one),
+                "a lone pilot is the ordinary case and adds no segment");
+        assertFalse(CoopSessionStatus.format(one).contains("pilots"));
+    }
+
+    @Test
+    void aThreePlayerArenaNamesBothThePartyAndThePilots() {
+        CoopSessionStatus status = new CoopSessionStatus(true, 24, 2, 0, false, 10, 0, 3, 3);
+
+        String line = CoopSessionStatus.format(status);
+        assertTrue(line.contains("players 3"), line);
+        assertTrue(line.contains("pilots 3"), line);
+        assertTrue(line.indexOf("players 3") < line.indexOf("pilots 3"), line);
+        assertFalse(status.warn(), "a full arena is not a link problem");
+    }
+
     @Test
     void aFullyTroubledRowCarriesEverySegmentInAFixedOrder() {
         CoopSessionStatus status = new CoopSessionStatus(true, 24, 9, 4, true, 5, 12, 3);

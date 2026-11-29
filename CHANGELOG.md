@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.42 (R5-2 M3: the third pilot can actually be invited)
+
+- **Every guest with a mirror fleet in range gets its own join offer**, addressed to that player; a
+  guest ignores an offer addressed to somebody else. The throttle is per player, so offering the
+  first guest no longer gags the second.
+- **The reply joins the replier's own mirror.** `handleAllyJoinReply` used to pull the first mirror
+  fleet in the location, so a second guest's reply re-joined the first guest's fleet.
+- **Mirror membership is per player** (`Map<playerId, Set<memberId>>` in `CoopBattleBridge`), and the
+  authority receives each pilot's own set; tactical orders are scoped by the sending player.
+- **The HUD names the pilots**: `pilots 2` appears only when more than one pilot is in the arena, so
+  a 1:1 session reads exactly as before (and the old 8-argument status constructor still works).
+- Tests: 12 new (4 912 total, 0 failures).
+
 ## 0.2.41 (R5-2 M2: two pilots in one live battle)
 
 - **Two guests can fly the same battle at once.** Each client gets its own `COMBAT_INIT` (addressed,

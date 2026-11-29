@@ -5,6 +5,8 @@ import coop.ui.CoopDialogArbiter;
 import coop.ui.CoopOptionsView;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -42,6 +44,7 @@ class CoopAllyReinforceAndCommTest {
         CoopAllyReinforceCoordinator.JoinOffer offer = coord.createOffer(
                 "host-1", "Captain Rex", "Pirate Armada", 2450.4f, 50_000L);
         assertEquals(2450, offer.distanceSu());
+        assertEquals("", offer.recipientPlayerId(), "the old call stays the anonymous broadcast form");
         assertTrue(coord.hasPendingOutgoingOffers());
 
         String encodedOffer = CoopAllyReinforceCoordinator.encodeOffer(offer);
@@ -76,6 +79,68 @@ class CoopAllyReinforceAndCommTest {
 
         assertNotNull(coord.consumeOutgoingOffer(offer.offerId()));
         assertNull(coord.consumeOutgoingOffer(offer.offerId()));
+    }
+
+    /** R5-2 M3: the fan-out that used to stop at the first mirror fleet. */
+    @Test
+    void everyMirrorFleetInRangeGetsItsOwnJoinTarget() {
+        List<CoopAllyReinforceCoordinator.JoinTarget> targets =
+                CoopAllyReinforceCoordinator.joinOfferTargets(List.of(
+                        new CoopAllyReinforceCoordinator.JoinTarget("guest-a", 800f),
+                        new CoopAllyReinforceCoordinator.JoinTarget("guest-b", 2100f),
+                        new CoopAllyReinforceCoordinator.JoinTarget("guest-c", 3200f)),
+                        3000);
+
+        assertEquals(2, targets.size(), "guest-c is outside coop.allyJoinRange");
+        assertEquals("guest-a", targets.get(0).playerId(), "nearest first");
+        assertEquals("guest-b", targets.get(1).playerId());
+
+        List<CoopAllyReinforceCoordinator.JoinTarget> deduped =
+                CoopAllyReinforceCoordinator.joinOfferTargets(List.of(
+                        new CoopAllyReinforceCoordinator.JoinTarget("guest-a", 2900f),
+                        new CoopAllyReinforceCoordinator.JoinTarget("guest-a", 400f)),
+                        3000);
+        assertEquals(1, deduped.size(), "one invitation per guest");
+        assertEquals(400f, deduped.get(0).distanceSu(), 0.001f);
+    }
+
+    /** R5-2 M3: an outstanding offer throttles its own player, never the next guest. */
+    @Test
+    void anOutstandingOfferThrottlesOnlyItsOwnPlayer() {
+        CoopAllyReinforceCoordinator coord = new CoopAllyReinforceCoordinator();
+        CoopAllyReinforceCoordinator.JoinOffer a = coord.createOffer(
+                "host-player", "guest-a", "Host", "Pirates", 500f, 1000L);
+
+        assertTrue(coord.hasOutstandingOfferFor("guest-a"));
+        assertFalse(coord.hasOutstandingOfferFor("guest-b"),
+                "the first guest's dialog must not gag the second one");
+        assertNull(coord.consumeOutgoingOffer("guest-b", a.offerId()),
+                "only the addressed guest can retire the offer");
+
+        CoopAllyReinforceCoordinator.JoinOffer b = coord.createOffer(
+                "host-player", "guest-b", "Host", "Pirates", 900f, 1000L);
+        assertNotNull(coord.consumeOutgoingOffer("guest-a", a.offerId()));
+        assertFalse(coord.hasOutstandingOfferFor("guest-a"));
+        assertTrue(coord.hasOutstandingOfferFor("guest-b"));
+        assertNotNull(coord.consumeOutgoingOffer("guest-b", b.offerId()));
+    }
+
+    /** R5-2 M3 wire compatibility: the recipient is a trailing field old peers never read. */
+    @Test
+    void anAddressedOfferRoundTripsAndAPreR5SixFieldBodyStillDecodes() {
+        CoopAllyReinforceCoordinator coord = new CoopAllyReinforceCoordinator();
+        CoopAllyReinforceCoordinator.JoinOffer offer = coord.createOffer(
+                "host-1", "guest-a", "Captain Rex", "Pirate Armada", 1200f, 7L);
+
+        assertTrue(CoopAllyReinforceCoordinator.encodeOffer(offer).endsWith("|guest-a"));
+        assertEquals(offer, CoopAllyReinforceCoordinator.decodeOffer(
+                CoopAllyReinforceCoordinator.encodeOffer(offer)));
+
+        CoopAllyReinforceCoordinator.JoinOffer legacy = CoopAllyReinforceCoordinator.decodeOffer(
+                "ally-offer-1-5|host-1|Captain Rex|Pirate Armada|1000|5");
+        assertNotNull(legacy);
+        assertEquals("", legacy.recipientPlayerId(), "a pre-R5 body is a broadcast invitation");
+        assertEquals(1000, legacy.distanceSu());
     }
 
     @Test

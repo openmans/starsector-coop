@@ -40,6 +40,10 @@ package coop.ui;
  *                        tick was not consuming them; 0 outside a combat session
  * @param players         total players in the session, both sides included; the same number on the
  *                        host and on every guest, because the host publishes it
+ * @param arenaPilots     R5-2 M3: how many pilots the live-combat arena is holding, from the
+ *                        session's client set. Zero outside a live battle and zero on a guest,
+ *                        which keeps no roster of its own; the row names it only when more than
+ *                        one pilot is flying
  */
 public record CoopSessionStatus(boolean active,
                                 Integer rttMillis,
@@ -48,7 +52,8 @@ public record CoopSessionStatus(boolean active,
                                 boolean tcpFallback,
                                 int cadenceHz,
                                 int droppedMessages,
-                                int players) {
+                                int players,
+                                int arenaPilots) {
 
     /** Leading token of every row; also what makes the line greppable in a screenshot. */
     public static final String BADGE = "COOP";
@@ -77,17 +82,31 @@ public record CoopSessionStatus(boolean active,
      */
     public static final int DEFAULT_PLAYERS = 2;
 
+    /**
+     * The arena size that is not worth a segment: a 1:1 battle has one pilot, which is what the row
+     * always implied. Three-player sessions get {@code pilots 2} or {@code pilots 3}.
+     */
+    public static final int DEFAULT_ARENA_PILOTS = 1;
+
+    /** Pre-R5-2-M3 shape: no arena roster, which is also what every non-combat frame reports. */
+    public CoopSessionStatus(boolean active, Integer rttMillis, int jitterMillis, int lossPercent,
+                             boolean tcpFallback, int cadenceHz, int droppedMessages, int players) {
+        this(active, rttMillis, jitterMillis, lossPercent, tcpFallback, cadenceHz,
+                droppedMessages, players, 0);
+    }
+
     public CoopSessionStatus {
         jitterMillis = Math.max(0, jitterMillis);
         lossPercent = Math.max(0, Math.min(100, lossPercent));
         cadenceHz = Math.max(0, cadenceHz);
         droppedMessages = Math.max(0, droppedMessages);
         players = Math.max(0, players);
+        arenaPilots = Math.max(0, arenaPilots);
     }
 
     /** No session: the row is not drawn at all. */
     public static CoopSessionStatus inactive() {
-        return new CoopSessionStatus(false, null, 0, 0, false, 0, 0, 0);
+        return new CoopSessionStatus(false, null, 0, 0, false, 0, 0, 0, 0);
     }
 
     /** RTT or loss past the doctor's thresholds; this is the verdict the intel page also paints. */
@@ -140,7 +159,7 @@ public record CoopSessionStatus(boolean active,
      * <p>Shapes:
      * <pre>
      * healthy   COOP · 24 ms · 2 ms · ok
-     * warning   COOP · 24 ms · 9 ms · loss 4% · tcp fallback · drop 12 · 5 Hz · players 3 · warn
+     * warning   COOP · 24 ms · 9 ms · loss 4% · tcp fallback · drop 12 · 5 Hz · players 3 · pilots 2 · warn
      * degraded  COOP · 512 ms · 40 ms · loss 22% · degraded
      * </pre>
      *
@@ -174,6 +193,11 @@ public record CoopSessionStatus(boolean active,
         }
         if (status.players() != DEFAULT_PLAYERS) {
             line.append(sep).append("players ").append(status.players());
+        }
+        // R5-2 M3: only worth saying when more than one pilot is in the arena — a 1:1 fight's
+        // single pilot is the ordinary case the row already implies.
+        if (status.arenaPilots() > DEFAULT_ARENA_PILOTS) {
+            line.append(sep).append("pilots ").append(status.arenaPilots());
         }
         line.append(sep).append(status.verdict());
         return line.toString();

@@ -356,7 +356,7 @@ public final class CoopBattleBridge {
                     parseFloatOrZero(payload.optionalString("targetX", "0")),
                     parseFloatOrZero(payload.optionalString("targetY", "0")),
                     Boolean.parseBoolean(payload.optionalString("directRetreat", "false")));
-            java.util.Set<String> owned = collectAlliedShipIds(engine);
+            java.util.Set<String> owned = collectAlliedShipIds(engine, message.senderId());
             CoopBattleOrder.Ack ack = CoopBattleOrder.apply(engine, localBattleId, order, owned);
             service.send(CoopMessages.battleOrderAck(
                     session.sessionId(), service.nextSeq(), clock.getAsLong(),
@@ -369,22 +369,101 @@ public final class CoopBattleBridge {
     }
 
     /**
-     * Member ids of the PARTNER's mirror fleet, captured the moment that fleet is pulled into the
-     * local battle. {@code collectAlliedShipIds} used to answer with every allied ship - which
-     * includes the local player's own fleet - so the live-combat authority picked the fight owner's
-     * own flagship as "the partner's ship", handed it to CoopRemotePilotShipAI and told the joiner to
-     * pilot it: the owner lost control of their own ship. The mirror fleet is the only thing on side
-     * 0 that really belongs to the partner.
+     * Member ids of every remote player's mirror fleet, keyed by the player that owns it. The
+     * mirror fleet is the only thing on side 0 that really belongs to a remote player: the fight
+     * owner's own fleet is allied too, and using ally-ness as the test handed the owner's flagship
+     * to the joiner.
+     *
+     * <p>R5-2 M3: one set per player, because with two guests a single set cannot say whose ship is
+     * whose. The empty key is the pre-R5 anonymous slot the old single-partner call writes to, so a
+     * 1:1 session keeps answering exactly as before.
      */
-    private static volatile java.util.Set<String> partnerMirrorMemberIds = java.util.Set.of();
+    private static volatile java.util.Map<String, java.util.Set<String>> partnerMirrorMemberIdsByPlayer =
+            java.util.Map.of();
 
-    /** Forgets the partner's mirror membership when the battle is over. */
+    /** Forgets every remote player's mirror membership; the battle is over. */
     public static void clearPartnerMirrorFleet() {
-        partnerMirrorMemberIds = java.util.Set.of();
+        partnerMirrorMemberIdsByPlayer = java.util.Map.of();
     }
 
-    /** Called when the partner's mirror fleet joins this battle; see joinMirrorIntoBattle. */
+    /** Forgets one player's mirror membership, e.g. when that guest leaves the session mid-battle. */
+    public static void clearPartnerMirrorFleet(String playerId) {
+        String key = cleanPlayerId(playerId);
+        java.util.Map<String, java.util.Set<String>> current = partnerMirrorMemberIdsByPlayer;
+        if (!current.containsKey(key)) {
+            return;
+        }
+        java.util.Map<String, java.util.Set<String>> next = new java.util.LinkedHashMap<>(current);
+        next.remove(key);
+        partnerMirrorMemberIdsByPlayer = java.util.Collections.unmodifiableMap(next);
+    }
+
+    /** Called when a partner's mirror fleet joins this battle; see joinMirrorIntoBattle. */
     public static void notePartnerMirrorFleet(com.fs.starfarer.api.campaign.CampaignFleetAPI fleet) {
+        notePartnerMirrorFleet("", fleet);
+    }
+
+    /**
+     * R5-2 M3: records one player's mirror membership. Named keys are what the live-combat
+     * authority asks for per client; the empty id keeps the old single-partner semantics.
+     */
+    public static void notePartnerMirrorFleet(String playerId,
+                                              com.fs.starfarer.api.campaign.CampaignFleetAPI fleet) {
+        String key = cleanPlayerId(playerId);
+        java.util.Set<String> ids = mirrorMemberIdsOf(fleet);
+        java.util.Map<String, java.util.Set<String>> next =
+                new java.util.LinkedHashMap<>(partnerMirrorMemberIdsByPlayer);
+        next.put(key, ids);
+        partnerMirrorMemberIdsByPlayer = java.util.Collections.unmodifiableMap(next);
+        CoopLog.info(CoopBattleBridge.class,
+                "Co-op live combat: partner mirror fleet for player="
+                        + (key.isEmpty() ? "<1:1>" : key) + " has " + ids.size()
+                        + " member(s) to pilot");
+    }
+
+    /**
+     * The member ids of one player's mirror fleet, or an empty set when nothing is recorded for it.
+     * A 1:1 session stores its single set in the anonymous slot and a request for any player id
+     * resolves to it; a named request in a multi-client battle does not fall through to somebody
+     * else's mirror.
+     */
+    public static java.util.Set<String> partnerMirrorMemberIds(String playerId) {
+        return mirrorMemberIdsFor(playerId);
+    }
+
+    private static java.util.Set<String> mirrorMemberIdsFor(String playerId) {
+        java.util.Map<String, java.util.Set<String>> byPlayer = partnerMirrorMemberIdsByPlayer;
+        String key = cleanPlayerId(playerId);
+        if (!key.isEmpty()) {
+            java.util.Set<String> named = byPlayer.get(key);
+            if (named != null) {
+                return named;
+            }
+        }
+        java.util.Set<String> anonymous = byPlayer.get("");
+        if (anonymous != null) {
+            return anonymous;
+        }
+        if (key.isEmpty()) {
+            // A generic call ("every remote mirror in this battle") is the union of all of them,
+            // never the fight owner's own fleet. One entry is the 1:1 answer; several are the
+            // multi-client answer.
+            if (byPlayer.size() == 1) {
+                return byPlayer.values().iterator().next();
+            }
+            java.util.Set<String> union = new LinkedHashSet<>();
+            for (java.util.Set<String> ids : byPlayer.values()) {
+                if (ids != null) {
+                    union.addAll(ids);
+                }
+            }
+            return union;
+        }
+        return java.util.Set.of();
+    }
+
+    private static java.util.Set<String> mirrorMemberIdsOf(
+            com.fs.starfarer.api.campaign.CampaignFleetAPI fleet) {
         java.util.Set<String> ids = new LinkedHashSet<>();
         try {
             if (fleet != null && fleet.getFleetData() != null) {
@@ -397,19 +476,30 @@ public final class CoopBattleBridge {
         } catch (RuntimeException | LinkageError ignored) {
             // degraded mock fleet
         }
-        partnerMirrorMemberIds = ids;
-        CoopLog.info(CoopBattleBridge.class,
-                "Co-op live combat: partner mirror fleet has " + ids.size() + " member(s) to pilot");
+        return ids;
     }
 
-    private static java.util.Set<String> collectAlliedShipIds(CombatEngineAPI engine) {
+    private static String cleanPlayerId(String playerId) {
+        return playerId == null ? "" : playerId.trim();
+    }
+
+    /**
+     * Every allied ship that belongs to a remote player. Without a player id it answers the 1:1
+     * question ("the partner's mirror"); with one it answers "this client's mirror only", which is
+     * what lets one authority seat two pilots on their own hulls.
+     */
+    static java.util.Set<String> collectAlliedShipIds(CombatEngineAPI engine) {
+        return collectAlliedShipIds(engine, "");
+    }
+
+    static java.util.Set<String> collectAlliedShipIds(CombatEngineAPI engine, String playerId) {
         java.util.Set<String> ids = new LinkedHashSet<>();
         try {
             com.fs.starfarer.api.combat.CombatFleetManagerAPI fm = engine.getFleetManager(0);
             if (fm == null || fm.getDeployedCopyDFM() == null) {
                 return ids;
             }
-            java.util.Set<String> mirror = partnerMirrorMemberIds;
+            java.util.Set<String> mirror = mirrorMemberIdsFor(playerId);
             com.fs.starfarer.api.combat.ShipAPI local = engine.getPlayerShip();
             for (com.fs.starfarer.api.combat.DeployedFleetMemberAPI dfm : fm.getDeployedCopyDFM()) {
                 if (dfm == null || !dfm.isAlly()) {

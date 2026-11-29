@@ -9,6 +9,8 @@ import coop.config.CoopOptionsPolicy;
 import coop.config.CoopOptionsRegistry;
 import coop.util.CoopLog;
 
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -50,13 +52,33 @@ public final class CoopAllyReinforceCoordinator {
 
     public record JoinOffer(String offerId, String fighterPlayerId, String fighterName,
                             String enemySummary, int distanceSu,
-                            long createdAtMillis) {
+                            long createdAtMillis, String recipientPlayerId) {
+
+        /** The pre-R5 shape: a broadcast invitation that names no particular recipient. */
+        public JoinOffer(String offerId, String fighterPlayerId, String fighterName,
+                         String enemySummary, int distanceSu, long createdAtMillis) {
+            this(offerId, fighterPlayerId, fighterName, enemySummary, distanceSu, createdAtMillis, "");
+        }
+
         public JoinOffer {
             offerId = clean(offerId);
             fighterPlayerId = clean(fighterPlayerId);
+            recipientPlayerId = clean(recipientPlayerId);
             fighterName = fighterName == null || fighterName.isBlank() ? "Partner" : fighterName.trim();
             enemySummary = enemySummary == null || enemySummary.isBlank() ? "hostile fleet" : enemySummary.trim();
             distanceSu = Math.max(0, distanceSu);
+        }
+    }
+
+    /**
+     * One mirror fleet the fighting side may invite: whose it is and how far away it sits. The
+     * offer planner works on these rather than on {@code CampaignFleetAPI}, which is what makes the
+     * fan-out decision testable without a sector.
+     */
+    public record JoinTarget(String playerId, float distanceSu) {
+        public JoinTarget {
+            playerId = clean(playerId);
+            distanceSu = Math.max(0f, distanceSu);
         }
     }
 
@@ -94,19 +116,93 @@ public final class CoopAllyReinforceCoordinator {
                 && distanceSu <= clampRange(configuredRangeSu);
     }
 
+    /**
+     * R5-2 M3: every mirror fleet inside the radius, nearest first, one entry per player. This is
+     * the fan-out rule: the old code stopped at the first mirror, so with two guests the second one
+     * was never asked. A duplicate owner (two mirrors of the same player, which the fleet mirror
+     * should never produce) keeps its nearer fleet only.
+     */
+    public static List<JoinTarget> joinOfferTargets(List<JoinTarget> mirrors, int configuredRangeSu) {
+        if (mirrors == null || mirrors.isEmpty()) {
+            return List.of();
+        }
+        int range = clampRange(configuredRangeSu);
+        Map<String, JoinTarget> nearestByPlayer = new LinkedHashMap<>();
+        for (JoinTarget target : mirrors) {
+            if (target == null || !isWithinJoinRange(target.distanceSu(), range)) {
+                continue;
+            }
+            JoinTarget previous = nearestByPlayer.get(target.playerId());
+            if (previous == null || target.distanceSu() < previous.distanceSu()) {
+                nearestByPlayer.put(target.playerId(), target);
+            }
+        }
+        List<JoinTarget> ordered = new ArrayList<>(nearestByPlayer.values());
+        ordered.sort(Comparator.comparingDouble(JoinTarget::distanceSu));
+        return ordered;
+    }
+
     public synchronized JoinOffer createOffer(String fighterPlayerId, String fighterName,
                                               String enemySummary, float distanceSu,
                                               long nowMillis) {
+        return createOffer(fighterPlayerId, "", fighterName, enemySummary, distanceSu, nowMillis);
+    }
+
+    /**
+     * R5-2 M3: one invitation addressed to {@code recipientPlayerId}. The recipient is carried in
+     * the offer (as a trailing wire field old peers ignore) so the offer ledger can account for it
+     * per player instead of treating every outstanding invitation as the same one.
+     */
+    public synchronized JoinOffer createOffer(String fighterPlayerId, String recipientPlayerId,
+                                              String fighterName, String enemySummary,
+                                              float distanceSu, long nowMillis) {
         nextOfferCounter++;
         String id = "ally-offer-" + nextOfferCounter + "-" + nowMillis;
         JoinOffer offer = new JoinOffer(id, fighterPlayerId, fighterName, enemySummary,
-                Math.round(Math.max(0f, distanceSu)), nowMillis);
+                Math.round(Math.max(0f, distanceSu)), nowMillis, recipientPlayerId);
         outgoingOffers.put(id, offer);
         return offer;
     }
 
     public synchronized JoinOffer consumeOutgoingOffer(String offerId) {
-        return outgoingOffers.remove(clean(offerId));
+        return consumeOutgoingOffer("", offerId);
+    }
+
+    /**
+     * Consumes the offer matching BOTH the replier and the offer id. A named offer only answers to
+     * the player it was addressed to, so a third guest cannot retire somebody else's invitation by
+     * quoting its id.
+     */
+    public synchronized JoinOffer consumeOutgoingOffer(String playerId, String offerId) {
+        JoinOffer offer = outgoingOffers.get(clean(offerId));
+        if (offer == null) {
+            return null;
+        }
+        String player = clean(playerId);
+        if (!player.isEmpty() && !offer.recipientPlayerId().isEmpty()
+                && !offer.recipientPlayerId().equals(player)) {
+            return null;
+        }
+        outgoingOffers.remove(offer.offerId());
+        return offer;
+    }
+
+    /**
+     * True while {@code playerId} still has an unanswered invitation. A pre-R5 anonymous offer
+     * counts for everybody (it was a broadcast); a named one counts only for its recipient, which
+     * is what lets the second guest be invited while the first one's dialog is still open.
+     */
+    public synchronized boolean hasOutstandingOfferFor(String playerId) {
+        String player = clean(playerId);
+        if (player.isEmpty()) {
+            return !outgoingOffers.isEmpty();
+        }
+        for (JoinOffer offer : outgoingOffers.values()) {
+            if (offer.recipientPlayerId().isEmpty() || offer.recipientPlayerId().equals(player)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public synchronized void expireStaleOffers(long nowMillis) {
@@ -188,7 +284,8 @@ public final class CoopAllyReinforceCoordinator {
                 + CoopDelimited.field(offer.fighterName()) + "|"
                 + CoopDelimited.field(offer.enemySummary()) + "|"
                 + offer.distanceSu() + "|"
-                + offer.createdAtMillis();
+                + offer.createdAtMillis() + "|"
+                + CoopDelimited.field(offer.recipientPlayerId());
     }
 
     public static JoinOffer decodeOffer(String body) {
@@ -200,13 +297,17 @@ public final class CoopAllyReinforceCoordinator {
             return null;
         }
         try {
+            // The recipient is a trailing field so a pre-R5 six-field offer still decodes: an old
+            // peer's broadcast is exactly the anonymous invitation this file still supports.
+            String recipient = f.size() >= 7 ? f.get(6) : "";
             return new JoinOffer(
                     f.get(0),
                     f.get(1),
                     f.get(2),
                     f.get(3),
                     Integer.parseInt(f.get(4).trim()),
-                    Long.parseLong(f.get(5).trim()));
+                    Long.parseLong(f.get(5).trim()),
+                    recipient);
         } catch (NumberFormatException ex) {
             return null;
         }
