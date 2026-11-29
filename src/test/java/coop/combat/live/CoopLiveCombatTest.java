@@ -187,11 +187,11 @@ class CoopLiveCombatTest {
         assertTrue(decB.beams().get(0).hitting());
         assertEquals(16f, decB.beams().get(0).width(), 0.1f);
 
-        CombatEvent ev = new CombatEvent("b-1", CoopCombatNetCodec.EVT_EMP_ARC, 7, 12,
+        CombatEvent ev = new CombatEvent("b-1", CoopCombatNetCodec.EVT_PAUSE, 7, 12,
                 10f, 20f, 300f, 400f, 14f, "emp");
         CombatEvent decEv = CoopCombatNetCodec.decodeEvent(CoopCombatNetCodec.encodeEvent(ev));
         assertNotNull(decEv);
-        assertEquals(CoopCombatNetCodec.EVT_EMP_ARC, decEv.kind());
+        assertEquals(CoopCombatNetCodec.EVT_PAUSE, decEv.kind());
         assertEquals(300f, decEv.f3(), 0.1f);
     }
 

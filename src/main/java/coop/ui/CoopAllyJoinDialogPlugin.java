@@ -19,7 +19,7 @@ import java.util.function.Consumer;
  * {@code coop.allyJoinRange} (up to 3,000+ su). Lets the player choose between:
  * <ul>
  *   <li>Tactical Map command mode (joins with fleet + auto-opens the live tactical map)</li>
- *   <li>Direct ship piloting via Wingman (when Wingman is available/enabled)</li>
+ *   <li>Direct ship piloting (live combat, host-authoritative ships)</li>
  *   <li>AI ally only (joins with fleet, stays on campaign view)</li>
  *   <li>Decline (stay out of this battle)</li>
  * </ul>

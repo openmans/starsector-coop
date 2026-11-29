@@ -163,7 +163,6 @@ public final class CoopLauncherApp {
     // install / update mode controls
     private JTextField installPathField;
     private JTextArea installModeSummary;
-    private JCheckBox installWingmanBox;
     private JCheckBox installRussianBox;
     private JButton installModeFixButton;
     private JButton installModeCheckButton;
@@ -1446,16 +1445,6 @@ public final class CoopLauncherApp {
         if (installModeCheckButton != null) {
             installModeCheckButton.setEnabled(!updateCheckRunning.get() && !modInstallRunning.get());
         }
-        if (installWingmanBox != null) {
-            boolean wingmanPresent = layout != null && layout.isWingmanInstalled();
-            String wingmanText = t(wingmanPresent
-                    ? "Also update The Wingman Project (installed — optional manual co-op piloting)"
-                    : "Also install The Wingman Project (optional: manual co-op piloting)");
-            if (!wingmanText.equals(installWingmanBox.getText())) {
-                installWingmanBox.setText(wingmanText);
-            }
-            installWingmanBox.setEnabled(!modInstallRunning.get() && !gameRunning);
-        }
         if (installRussianBox != null) {
             boolean ruPresent = layout != null && layout.isRussianInstalled();
             String ruText = t(ruPresent
@@ -1767,10 +1756,8 @@ public final class CoopLauncherApp {
         boolean installing = modInstallRunning.get();
         boolean modPresent = layout != null && layout.isModInstalled();
         boolean blocked = layout != null && CoopInstallCheck.blocked(installRows);
-        boolean wantsNewWingman = layout != null && installWingmanBox != null
-                && installWingmanBox.isSelected() && !layout.isWingmanInstalled();
         boolean wantsRussian = layout != null && installRussianBox != null && installRussianBox.isSelected();
-        boolean updateNeeded = !modPresent || updateAvailable || wantsNewWingman || wantsRussian;
+        boolean updateNeeded = !modPresent || updateAvailable || wantsRussian;
 
         if (openFolderButton != null) {
             openFolderButton.setEnabled(layout != null);
@@ -1795,7 +1782,7 @@ public final class CoopLauncherApp {
             updateActionButton.setEnabled(layout != null && !installing && !gameRunning && updateNeeded);
             CoopIcons.apply(updateActionButton, installing ? CoopIcons.Symbol.BUSY : CoopIcons.Symbol.CHECK);
             updateActionButton.setText(installing ? t("Installing...")
-                    : (!modPresent || wantsNewWingman || wantsRussian) && !updateAvailable ? t("Install") : t("Update"));
+                    : (!modPresent || wantsRussian) && !updateAvailable ? t("Install") : t("Update"));
             updateActionButton.setToolTipText(updateNeeded
                     ? tr("Download and install the latest release from GitHub.",
                             "Скачать и установить актуальную версию с GitHub.")
@@ -3325,14 +3312,12 @@ public final class CoopLauncherApp {
         }
         CoopInstallLayout targetLayout = layout;
         String current = effectiveVersion();
-        boolean includeWingman = false;
         boolean includeRussian = installRussianBox != null && installRussianBox.isSelected();
         final boolean installRussianFinal = includeRussian;
         final java.nio.file.Path localRuPathFinal = null;
         LOG.info("One-click GitHub install requested for " + targetLayout
-                + (includeWingman ? " (+ Wingman)" : "")
                 + (installRussianFinal ? " (+ RU)" : ""));
-        append("Installing latest Starsector Coop" + (includeWingman ? " + The Wingman Project" : "")
+        append("Installing latest Starsector Coop"
                 + (installRussianFinal ? " + Russian translation" : "")
                 + " from GitHub into " + targetLayout.modRoot() + "...");
         setDrawerVisible(true);
@@ -3357,7 +3342,7 @@ public final class CoopLauncherApp {
         Thread worker = new Thread(() -> {
             CoopModInstaller.InstallResult result;
             try {
-                result = CoopModInstaller.installLatest(targetLayout, current, includeWingman,
+                result = CoopModInstaller.installLatest(targetLayout, current,
                         installRussianFinal, localRuPathFinal, (stage, percent) ->
                         SwingUtilities.invokeLater(() -> {
                             if (updateChip != null) {

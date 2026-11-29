@@ -95,24 +95,18 @@ public final class CoopModInstaller {
      */
     public static InstallResult installLatest(CoopInstallLayout layout, String currentVersion,
                                               ProgressListener progress) {
-        return installLatest(layout, currentVersion, false, progress);
+        return installLatest(layout, currentVersion, false, null, progress);
     }
 
     /**
-     * Full one-click install/update against GitHub, optionally also installing The Wingman Project
-     * and/or a Starsector Russian translation archive (from GitHub release or local {@code .zip}).
+     * Full one-click install/update against GitHub, optionally also installing a Starsector Russian
+     * translation archive (from GitHub release or local {@code .zip}).
      */
     public static InstallResult installLatest(CoopInstallLayout layout, String currentVersion,
-                                              boolean includeWingman, ProgressListener progress) {
-        return installLatest(layout, currentVersion, includeWingman, false, null, progress);
-    }
-
-    public static InstallResult installLatest(CoopInstallLayout layout, String currentVersion,
-                                              boolean includeWingman, boolean includeRussian,
-                                              Path localRussianZip, ProgressListener progress) {
-        return installLatest(layout, currentVersion, includeWingman, includeRussian, localRussianZip,
+                                              boolean includeRussian, Path localRussianZip,
+                                              ProgressListener progress) {
+        return installLatest(layout, currentVersion, includeRussian, localRussianZip,
                 CoopUpdateCheck::resolveLatestAsset,
-                CoopUpdateCheck::resolveLatestWingmanAsset,
                 CoopUpdateCheck::resolveLatestRussianAsset,
                 CoopModInstaller::downloadHttps, progress);
     }
@@ -130,26 +124,14 @@ public final class CoopModInstaller {
     static InstallResult installLatest(CoopInstallLayout layout, String currentVersion,
                                        AssetResolver resolver, Downloader downloader,
                                        ProgressListener progress) {
-        return installLatest(layout, currentVersion, false, false, null,
-                resolver, null, null, downloader, progress);
+        return installLatest(layout, currentVersion, false, null,
+                resolver, null, downloader, progress);
     }
 
     static InstallResult installLatest(CoopInstallLayout layout, String currentVersion,
-                                       boolean includeWingman,
-                                       AssetResolver coopResolver,
-                                       AssetResolver wingmanResolver,
-                                       Downloader downloader,
-                                       ProgressListener progress) {
-        return installLatest(layout, currentVersion, includeWingman, false, null,
-                coopResolver, wingmanResolver, null, downloader, progress);
-    }
-
-    static InstallResult installLatest(CoopInstallLayout layout, String currentVersion,
-                                       boolean includeWingman,
                                        boolean includeRussian,
                                        Path localRussianZip,
                                        AssetResolver coopResolver,
-                                       AssetResolver wingmanResolver,
                                        OptionalAssetResolver russianResolver,
                                        Downloader downloader,
                                        ProgressListener progress) {
@@ -200,39 +182,6 @@ public final class CoopModInstaller {
                         "Windows denied write access to the Starsector folder.", details);
             }
 
-            String wingmanSuffix = "";
-            if (includeWingman && wingmanResolver != null) {
-                listener.onProgress("Checking Wingman Project on GitHub...", -1);
-                CoopUpdateCheck.ReleaseAsset wingman = wingmanResolver.resolve(currentVersion);
-                details.add("Found Wingman release v" + wingman.version() + " (" + wingman.assetName() + ").");
-                Path wingmanZip = Files.createTempFile("starsector-wingman-", ".zip");
-                try {
-                    listener.onProgress("Downloading " + wingman.assetName() + "...", 0);
-                    downloader.download(wingman.zipUrl(), agent, wingmanZip, listener);
-                    details.add("Downloaded " + wingman.assetName() + " (" + Files.size(wingmanZip) + " bytes).");
-                    listener.onProgress("Extracting Wingman to mods\\Wingman...", -1);
-                    ExtractOutcome wingmanOut = extractArchive(wingmanZip, layout.wingmanModRoot().toPath(),
-                            CoopInstallLayout.WINGMAN_FOLDER);
-                    totalFiles += wingmanOut.filesExtracted();
-                    details.add("Extracted " + wingmanOut.filesExtracted() + " Wingman files to "
-                            + layout.wingmanModRoot() + ".");
-                    CoopInstallFixer.Result wmEnable = CoopInstallFixer.applyEnabledMod(
-                            layout, CoopInstallLayout.WINGMAN_MOD_ID);
-                    details.add(wmEnable.message());
-                    if (wmEnable.accessDenied()) {
-                        return new InstallResult(false, true, !extracted.pendingFiles().isEmpty(),
-                                asset.version(), totalFiles,
-                                "Windows denied write access while enabling Wingman.", details);
-                    }
-                    wingmanSuffix = " + Wingman v" + wingman.version();
-                } finally {
-                    try {
-                        Files.deleteIfExists(wingmanZip);
-                    } catch (IOException ignored) {
-                    }
-                }
-            }
-
             String russianSuffix = "";
             if (includeRussian) {
                 Path ruZip = localRussianZip;
@@ -269,7 +218,7 @@ public final class CoopModInstaller {
             }
 
             listener.onProgress("Installed v" + asset.version(), 100);
-            String summary = "Installed Starsector Coop v" + asset.version() + wingmanSuffix + russianSuffix
+            String summary = "Installed Starsector Coop v" + asset.version() + russianSuffix
                     + " (" + totalFiles + " files)"
                     + (extracted.pendingFiles().isEmpty()
                     ? "."
@@ -546,7 +495,7 @@ public final class CoopModInstaller {
 
     /**
      * Unpacks a release zip into {@code modRoot}. Strips a leading {@code <expectedPrefix>/}
-     * folder prefix (for example {@code coop/} or {@code Wingman/}) and rejects any entry that
+     * folder prefix (for example {@code coop/}) and rejects any entry that
      * would escape {@code modRoot}.
      */
     static ExtractOutcome extractArchive(Path zipPath, Path modRoot, String expectedPrefix) throws IOException {

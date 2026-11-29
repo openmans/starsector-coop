@@ -233,7 +233,7 @@ public final class CoopLiveCombatClient {
                 transport.sendTcp(CoopMessages.Type.COMBAT_EVENT,
                         CoopCombatNetCodec.encodeEvent(new CombatEvent(
                                 session.battleId(), CoopCombatNetCodec.EVT_PILOT_SWITCH,
-                                cap.shipSwitchDelta(), 0, 0f, 0f, 0f, 0f, 0f, "")));
+                                cap.shipSwitchDelta(), 1, 0f, 0f, 0f, 0f, 0f, "")));
             }
             if (cap.pauseTogglePressed()) {
                 boolean wantPause = !engine.isPaused();
@@ -818,23 +818,6 @@ public final class CoopLiveCombatClient {
             }
             case CoopCombatNetCodec.EVT_SHIP_RETREATED, CoopCombatNetCodec.EVT_SHIP_REMOVED ->
                     removePuppetShip(engine, ev.argInt1());
-            case CoopCombatNetCodec.EVT_EMP_ARC -> {
-                try {
-                    engine.spawnEmpArcVisual(
-                            new Vector2f(ev.f1(), ev.f2()), null,
-                            new Vector2f(ev.f3(), ev.f4()), null,
-                            Math.max(8f, ev.f5()),
-                            new Color(100, 180, 255, 220), Color.WHITE);
-                } catch (RuntimeException | LinkageError ignored) {
-                }
-            }
-            case CoopCombatNetCodec.EVT_EXPLOSION -> {
-                try {
-                    engine.spawnExplosion(new Vector2f(ev.f1(), ev.f2()), new Vector2f(0f, 0f),
-                            new Color(255, 175, 85, 230), Math.max(40f, ev.f3()), Math.max(0.25f, ev.f4()));
-                } catch (RuntimeException | LinkageError ignored) {
-                }
-            }
             case CoopCombatNetCodec.EVT_PILOT_SWITCH -> {
                 session.setPilotedShipNetId(ev.argInt1());
                 ShipAPI next = shipsByNetId.get(ev.argInt1());

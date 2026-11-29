@@ -361,12 +361,6 @@ public final class CoopMessages {
          * and the pump's ledger means a re-send does not even reach it.
          */
         ALLY_BATTLE_RESULT,
-        /**
-         * Phase 34: guest &rarr; host, "this is my Wingman panel name". The host uses it to
-         * reserve the guest's flagship with Wingman so the guest gets their own ship when it
-         * deploys. Reliable one-shot per session; nothing re-sends it on its own.
-         */
-        WINGMAN_HELLO,
         /** Host &rarr; guest full guest-snapshot restore payload from {@code coop.guestFleetSnapshots}. */
         GUEST_SNAPSHOT_RESTORE,
         /** Host &rarr; guest whitelisted storyline flags ({@code $ga*}, {@code $sd*}). */
@@ -377,7 +371,7 @@ public final class CoopMessages {
         CHAT_MSG,
         /** Fighting player &rarr; nearby partner within {@code coop.allyJoinRange}: prompt to join battle. */
         ALLY_JOIN_OFFER,
-        /** Partner &rarr; fighting player: chosen participation mode (tactical / Wingman / AI / decline). */
+        /** Partner &rarr; fighting player: chosen participation mode (tactical / live piloting / AI / decline). */
         ALLY_JOIN_REPLY,
         /** Speaking player (Host or Guest) &rarr; partner(s): live BG3-style dialog mirror & cursor snapshot. */
         DIALOG_SYNC,
@@ -470,7 +464,7 @@ public final class CoopMessages {
                  MARK,
                   // Phase 33: the only report of what a battle on the other engine did to this
                   // player's ships. Nothing re-sends it and nothing else carries the same facts.
-                  ALLY_BATTLE_RESULT, WINGMAN_HELLO,
+                  ALLY_BATTLE_RESULT,
                   GUEST_SNAPSHOT_RESTORE, CHAT_MSG,
                   // One order, no repeat: if it is lost the partner keeps playing a campaign that
                   // has just been abandoned, which is exactly the divergence it exists to prevent.
@@ -2408,17 +2402,6 @@ public final class CoopMessages {
         return new Message(Type.STALL_NOTICE, trimToNullable(sessionId), seq, sentAtMillis,
                 "{\"reason\":\"" + escapeJson(reason == null ? "" : reason) + "\","
                         + "\"expectedMillis\":" + Math.max(0L, expectedMillis) + "}");
-    }
-
-    /** Phase 34: guest &rarr; host, the guest's Wingman panel name. */
-    public static Message wingmanHello(String sessionId, long seq, long sentAtMillis, String name) {
-        return new Message(Type.WINGMAN_HELLO, trimToNullable(sessionId), seq, sentAtMillis,
-                "{\"name\":\"" + escapeJson(name == null ? "" : name) + "\"}");
-    }
-
-    /** Phase 34: the name a {@code WINGMAN_HELLO} carries, or {@code ""}. */
-    public static String parseWingmanHelloName(Message message) {
-        return optionalPayloadString(message, "name", "");
     }
 
     /** Why the peer is about to go quiet, or "" when it did not say. */

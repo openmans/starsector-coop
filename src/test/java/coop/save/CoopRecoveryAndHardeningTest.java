@@ -2,81 +2,20 @@ package coop.save;
 
 import coop.colony.CoopColonyManagement;
 import coop.net.CoopReconnectCoordinator;
-import coop.wingman.CoopWingmanApi;
-import coop.wingman.CoopWingmanIntegration;
-import coop.net.CoopConnectionRole;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Tests for items 1.1 (Wingman auto-join/teardown), 1.2 (colony admin codec & conflict guard),
- * 2.2 (per-peer reconnect grace), and 2.3 (guest snapshot restoration).
+ * Tests for items 1.2 (colony admin codec & conflict guard), 2.2 (per-peer reconnect grace), and
+ * 2.3 (guest snapshot restoration).
  */
 class CoopRecoveryAndHardeningTest {
-
-    @Test
-    void wingmanAutoJoinsWhenExtendedApiIsPresentAndDisconnectsOnReset() {
-        AtomicBoolean joined = new AtomicBoolean(false);
-        AtomicBoolean disconnected = new AtomicBoolean(false);
-        List<String> feeds = new ArrayList<>();
-        CoopWingmanApi extendedApi = new CoopWingmanApi() {
-            @Override
-            public boolean wingmanEnabled() { return true; }
-            @Override
-            public boolean isJoined() { return joined.get(); }
-            @Override
-            public String localName() { return "GuestPilot"; }
-            @Override
-            public boolean openHost() { return true; }
-            @Override
-            public String pumpHost() { return ""; }
-            @Override
-            public List<String> playerNames() { return List.of(); }
-            @Override
-            public void reserveShip(String name, String fleetMemberId) { }
-            @Override
-            public boolean supportsAutoJoin() { return true; }
-            @Override
-            public boolean join(String host, int port) {
-                assertEquals("203.0.113.10", host);
-                assertEquals(24816, port);
-                joined.set(true);
-                return true;
-            }
-            @Override
-            public boolean disconnect() {
-                disconnected.set(true);
-                joined.set(false);
-                return true;
-            }
-        };
-
-        CoopWingmanIntegration integration = new CoopWingmanIntegration(
-                () -> CoopConnectionRole.GUEST,
-                () -> 1L,
-                () -> "sess-wm",
-                () -> 1000L,
-                extendedApi,
-                () -> true,
-                () -> "",
-                msg -> { },
-                feeds::add,
-                () -> "203.0.113.10");
-
-        integration.tick();
-        assertTrue(joined.get());
-        assertTrue(feeds.stream().anyMatch(f -> f.contains("auto-connected")));
-
-        integration.reset();
-        assertTrue(disconnected.get());
-    }
 
     @Test
     void colonyAdminAndBaseContentHashRoundTripAndDetectConcurrentConflicts() {

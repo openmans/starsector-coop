@@ -94,8 +94,7 @@ public record CoopOptionsView(List<Section> sections) {
     public static final Set<String> INERT_KEYS = Set.of();
 
     /** Retired options kept in registry for save/config compatibility but hidden from the UI. */
-    public static final Set<String> HIDDEN_KEYS = Set.of(
-            CoopOptionsRegistry.WINGMAN_BATTLES);
+    public static final Set<String> HIDDEN_KEYS = Set.of();
 
     /**
      * Policy keys that are still read at launch by {@code CoopNetStartupConfig} rather than from the
@@ -124,7 +123,6 @@ public record CoopOptionsView(List<Section> sections) {
         LABELS.put(CoopOptionsRegistry.PAUSE_ON_GUEST_SCREENS, "Pause while a guest reads a screen");
         LABELS.put(CoopOptionsRegistry.LIVE_WORLD_IN_COMBAT, "Keep world running in combat (1x)");
         LABELS.put(CoopOptionsRegistry.ALLOW_MID_SESSION_JOIN, "Allow joining a session in progress");
-        LABELS.put(CoopOptionsRegistry.WINGMAN_BATTLES, "Wingman serves the battles");
         LABELS.put(CoopOptionsRegistry.ALLY_JOIN_RANGE, "Ally battle join range (su)");
         LABELS.put(CoopOptionsRegistry.LOOT_SPLIT, "Battle loot split");
         LABELS.put(CoopOptionsRegistry.INCOME_SPLIT, "Colony income split");

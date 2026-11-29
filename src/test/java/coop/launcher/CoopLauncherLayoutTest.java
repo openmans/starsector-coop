@@ -73,7 +73,6 @@ class CoopLauncherLayoutTest {
                     "Restart button stays hidden until a pending launcher jar update is staged");
             assertNotNull(find(frame, "modVersion"), "Separate mod version label must be present");
             assertNotNull(find(frame, "launchButton"), "Launch button must be visible");
-            assertNull(find(frame, "installWingmanBox"), "Wingman option must be removed from launcher UI");
             assertNotNull(find(frame, "installRussianBox"), "Optional Russian translation checkbox must be present");
             assertNull(find(frame, "hostSegment"), "Host tab must not clutter the minimal external launcher");
             assertNull(find(frame, "guestSegment"), "Join tab must not clutter the minimal external launcher");

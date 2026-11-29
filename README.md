@@ -45,8 +45,8 @@ so no extra mod is needed on either PC.
 - Damage is real: a ship lost in a shared battle is lost in the campaign for its owner, and the
   result is reconciled into the shared campaign by the same path as a solo battle.
 - Manual piloting needs no other mod: a partner who joins the live battle flies one of their own
-  ships while the fight owner keeps command. The old [Wingman Project](https://github.com/NEOysod/TheWingmanProject)
-  integration is retired - it is not required, not enabled, and not supported.
+  ships while the fight owner keeps command. The old Wingman Project integration is gone from the
+  code in 0.2.33 - no third-party mod is required, offered or supported.
 
 ## Requirements
 

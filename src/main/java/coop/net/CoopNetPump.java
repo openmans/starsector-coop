@@ -62,7 +62,6 @@ import coop.ui.CoopHudState;
 import coop.util.CoopDebug;
 import coop.util.CoopFrameProfiler;
 import coop.util.CoopLog;
-import coop.wingman.CoopWingmanIntegration;
 
 import java.util.ArrayDeque;
 import java.util.List;
@@ -714,9 +713,6 @@ public class CoopNetPump implements EveryFrameScript {
     /** Host: the router mapping negotiated for this session's port, or null when not hosting. */
     private CoopPortMapper portMapper;
     private boolean portMapperReportLogged;
-    /** Host: optional router mapping for Wingman's combat port (24816) when Wingman battles are active. */
-    private CoopPortMapper wingmanPortMapper;
-    private boolean wingmanPortMapperReportLogged;
     private java.util.function.IntFunction<CoopPortMapper> portMapperFactory;
     /** Guest: what it dialled, so the connection-doctor block can name it. */
     private String guestConnectHost = "";
@@ -826,8 +822,6 @@ public class CoopNetPump implements EveryFrameScript {
     private long nextNpcProbeAtMillis;
     private final CoopInteractionGate interactionGate = new CoopInteractionGate();
     private final CoopBattleBridge battleBridge;
-    /** Phase 34: Wingman battles integration; created lazily so a missing Wingman costs nothing. */
-    private CoopWingmanIntegration wingmanIntegration;
     private coop.campaign.CoopBountyAuthority bountyAuthority;
     private boolean bountyReplicationStreaming;
     private coop.campaign.CoopStorySyncAuthority storyAuthority;
@@ -3711,10 +3705,6 @@ public class CoopNetPump implements EveryFrameScript {
         coop.debug.CoopOwnFleetProbe.INSTANCE.tickFromGlobal(clockMillis.getAsLong());
         // Same again for the datagram wiretap, which also emits its size summary from this poll.
         CoopWiretap.pollFrame();
-        // Wingman battle integration disabled; joint battles use Tactical Map and AI ally reinforcement.
-        if (wingmanIntegration != null) {
-            wingmanIntegration.reset();
-        }
         // Phase 29 M1: stream time advances by campaign dt, frozen while paused, before anything
         // this frame stamps an outbound datagram with it.
         streamClock.advance(amount, isSectorPausedForStream());
@@ -3972,78 +3962,6 @@ public class CoopNetPump implements EveryFrameScript {
             portMapper = null;
             CoopLog.warn(CoopNetPump.class, "Coop port mapper failed; giving up on automatic mapping", ex);
         }
-        tickWingmanPortMapper();
-    }
-
-    /**
-     * Phase 34: optionally forwards Wingman's combat port (24816 TCP+UDP) on the host's router when
-     * automatic port mapping is on and Wingman battles are enabled and installed. Never blocks a
-     * session; failures log one clear line telling the host to forward 24816 manually if needed.
-     */
-    private void tickWingmanPortMapper() {
-        // Wingman battle integration removed; never forward Wingman's port.
-    }
-
-    @SuppressWarnings("unused")
-    private void unusedLegacyWingmanPortMapperDisabled() {
-        if (service.role() != CoopConnectionRole.HOST || portMapper == null) {
-            return;
-        }
-        if (wingmanPortMapper == null) {
-            if (!isGameplaySessionActive() || !wingmanIntegration().isEnabledAndAvailable()) {
-                return;
-            }
-            if (portMapper.port() == CoopWingmanIntegration.DEFAULT_WINGMAN_PORT) {
-                return;
-            }
-            boolean enabled = true;
-            try {
-                enabled = CoopNetStartupConfig.fromSystemProperties().portMappingEnabled();
-            } catch (RuntimeException ignored) {
-                // default true matches startPortMapper
-            }
-            if (!enabled) {
-                return;
-            }
-            try {
-                wingmanPortMapper = portMapperFactory == null
-                        ? CoopPortMapper.start(CoopWingmanIntegration.DEFAULT_WINGMAN_PORT, true, clockMillis)
-                        : portMapperFactory.apply(CoopWingmanIntegration.DEFAULT_WINGMAN_PORT);
-                wingmanPortMapperReportLogged = false;
-            } catch (RuntimeException | LinkageError ex) {
-                wingmanPortMapper = null;
-                CoopLog.warn(CoopNetPump.class,
-                        "Coop wingman port mapping could not start for port "
-                                + CoopWingmanIntegration.DEFAULT_WINGMAN_PORT, ex);
-                return;
-            }
-        }
-        CoopPortMapper mapper = wingmanPortMapper;
-        if (mapper == null) {
-            return;
-        }
-        try {
-            mapper.tick(clockMillis.getAsLong());
-            if (mapper.result().finished() && !wingmanPortMapperReportLogged) {
-                wingmanPortMapperReportLogged = true;
-                CoopPortMapper.Result result = mapper.result();
-                if (result.mapped()) {
-                    CoopLog.info(CoopNetPump.class,
-                            "Coop wingman port mapping active: " + result.externalEndpoint()
-                                    + " (TCP+UDP via " + CoopPortMapper.describeTier(result.tier()) + ")");
-                } else {
-                    CoopLog.info(CoopNetPump.class,
-                            "Coop wingman automatic port mapping for " + mapper.port()
-                                    + " did not succeed (" + result.failureText()
-                                    + "); forward TCP+UDP " + mapper.port()
-                                    + " manually or use a VPN for Wingman battles over the Internet");
-                }
-            }
-        } catch (RuntimeException | LinkageError ex) {
-            wingmanPortMapper = null;
-            CoopLog.warn(CoopNetPump.class,
-                    "Coop wingman port mapper failed; giving up on automatic Wingman mapping", ex);
-        }
     }
 
     /**
@@ -4080,17 +3998,6 @@ public class CoopNetPump implements EveryFrameScript {
                 mapper.shutdown();
             } catch (RuntimeException | LinkageError ex) {
                 CoopLog.warn(CoopNetPump.class, "Coop port mapper did not shut down cleanly", ex);
-            }
-        }
-        CoopPortMapper wingmanMapper = wingmanPortMapper;
-        wingmanPortMapper = null;
-        wingmanPortMapperReportLogged = false;
-        if (wingmanMapper != null) {
-            try {
-                wingmanMapper.shutdown();
-            } catch (RuntimeException | LinkageError ex) {
-                CoopLog.warn(CoopNetPump.class,
-                        "Coop wingman port mapper did not shut down cleanly", ex);
             }
         }
     }
@@ -4929,10 +4836,6 @@ public class CoopNetPump implements EveryFrameScript {
         // happened after the session it described is gone.
         intelFeed.endSession();
         closeTacticalMapDialog();
-        // Phase 34: release any Wingman flagship reservation and per-session flags.
-        if (wingmanIntegration != null) {
-            wingmanIntegration.reset();
-        }
         if (changed) {
             CoopLog.warn(CoopNetPump.class, "Coop peer disconnected; session reset, awaiting reconnect as "
                     + service.role());
@@ -5259,9 +5162,6 @@ public class CoopNetPump implements EveryFrameScript {
                  // cross-table rule anyway; the join is here for the same reason a battle banner is,
                  // and the owner would rather learn a frame late why its campaign stopped.
                  ALLY_BATTLE_JOIN, ALLY_BATTLE_RESULT,
-                 // Phase 34: the guest's Wingman name is a fact about the guest, not the socket;
-                 // and it is reliable, so the cross-table rule requires it to survive anyway.
-                 WINGMAN_HELLO,
                  // Extended sync: guest restore, contacts, story flags, chat, Nexerelin events.
                  GUEST_SNAPSHOT_RESTORE, STORY_STATE, CHAT_MSG,
                  // 0.1.1, and the one member of isConnectionScopedControl that survives: a pre-drop
@@ -6091,7 +5991,6 @@ public class CoopNetPump implements EveryFrameScript {
             case BATTLE_RESULT -> handleBattleResult(message);
             case ALLY_BATTLE_JOIN -> handleAllyBattleJoin(message);
             case ALLY_BATTLE_RESULT -> handleAllyBattleResult(message);
-            case WINGMAN_HELLO -> handleWingmanHello(message);
             case GUEST_SNAPSHOT_RESTORE -> handleGuestSnapshotRestore(message);
             case STORY_STATE -> handleStoryState(message);
             case TRADE_SYNC -> handleTradeSync(message);
@@ -8826,9 +8725,6 @@ public class CoopNetPump implements EveryFrameScript {
                 departingMirror.dispose();
             }
         }
-        if (wingmanIntegration != null) {
-            wingmanIntegration.removeGuest(guestId);
-        }
         CoopLog.info(CoopNetPump.class, "Coop guest " + guestName + " (" + guestId
                 + ") left multi-guest session (" + reason + "); " + sessionState.guestCount()
                 + " guest(s) remain");
@@ -10628,28 +10524,6 @@ public class CoopNetPump implements EveryFrameScript {
                 + (outcome.isEmpty() ? " (nothing to apply; the owner still gets its banner)" : ""));
     }
 
-    /** Phase 34: guest &rarr; host, the guest's Wingman panel name for flagship reservation. */
-    /** Legacy WINGMAN_HELLO frame: ignored (Wingman battle integration removed). */
-    private void handleWingmanHello(CoopMessages.Message message) {
-        // Intentionally ignored.
-    }
-
-    @SuppressWarnings("unused")
-    private void unusedHandleWingmanHelloLegacy(CoopMessages.Message message) {
-        if (droppedBeforeTheSession(message.type())) {
-            return;
-        }
-        if (service.role() != CoopConnectionRole.HOST) {
-            return;
-        }
-        try {
-            wingmanIntegration().onGuestWingmanName(message.senderId(),
-                    CoopMessages.parseWingmanHelloName(message));
-        } catch (RuntimeException | LinkageError ex) {
-            CoopLog.warn(CoopNetPump.class, "Failed to read a WINGMAN_HELLO", ex);
-        }
-    }
-
     private final coop.chat.CoopChatService chatService = new coop.chat.CoopChatService();
 
 
@@ -11168,20 +11042,6 @@ public class CoopNetPump implements EveryFrameScript {
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopNetPump.class, "Failed to handle BOUNTY_SET", ex);
         }
-    }
-
-    private CoopWingmanIntegration wingmanIntegration() {
-        CoopWingmanIntegration integration = wingmanIntegration;
-        if (integration == null) {
-            integration = CoopWingmanIntegration.create(service, sessionState, clockMillis,
-                    m -> {
-                        service.send(m);
-                        log("outbound", m);
-                    },
-                    () -> guestConnectHost);
-            wingmanIntegration = integration;
-        }
-        return integration;
     }
 
     /**
@@ -11932,7 +11792,6 @@ public class CoopNetPump implements EveryFrameScript {
             String enemySummary = battle.getNonPlayerSide() != null && !battle.getNonPlayerSide().isEmpty()
                     ? String.valueOf(battle.getNonPlayerSide().get(0).getNameWithFaction())
                     : "hostile fleet";
-            boolean wingmanOk = false;
             String fighterId = sessionState.localPlayerId();
             String fighterName = sessionState.localName();
 
@@ -11951,7 +11810,7 @@ public class CoopNetPump implements EveryFrameScript {
                     continue;
                 }
                 coop.combat.CoopAllyReinforceCoordinator.JoinOffer offer = allyReinforce.createOffer(
-                        fighterId, fighterName, enemySummary, dist, wingmanOk, now);
+                        fighterId, fighterName, enemySummary, dist, now);
                 CoopMessages.Message msg = CoopMessages.allyJoinOffer(
                         sessionState.sessionId(), service.nextSeq(), now,
                         coop.combat.CoopAllyReinforceCoordinator.encodeOffer(offer));

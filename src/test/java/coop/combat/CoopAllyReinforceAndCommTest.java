@@ -37,12 +37,11 @@ class CoopAllyReinforceAndCommTest {
     }
 
     @Test
-    void offerAndReplyRoundTripForTacticalWingmanAiAndDeclineChoices() {
+    void offerAndReplyRoundTripForTacticalLiveCombatAiAndDeclineChoices() {
         CoopAllyReinforceCoordinator coord = new CoopAllyReinforceCoordinator();
         CoopAllyReinforceCoordinator.JoinOffer offer = coord.createOffer(
-                "host-1", "Captain Rex", "Pirate Armada", 2450.4f, true, 50_000L);
+                "host-1", "Captain Rex", "Pirate Armada", 2450.4f, 50_000L);
         assertEquals(2450, offer.distanceSu());
-        assertTrue(offer.wingmanAvailable());
         assertTrue(coord.hasPendingOutgoingOffers());
 
         String encodedOffer = CoopAllyReinforceCoordinator.encodeOffer(offer);

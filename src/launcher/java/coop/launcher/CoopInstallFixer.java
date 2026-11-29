@@ -291,7 +291,7 @@ public final class CoopInstallFixer {
         return target == Target.VMPARAMS ? applyVmparams(layout) : applyEnabledMod(layout, CoopInstallLayout.MOD_ID);
     }
 
-    /** Enables an arbitrary mod id (for example {@code "coop"} or {@code "wingman_project"}) in {@code enabled_mods.json}. */
+    /** Enables an arbitrary mod id (for example {@code "coop"} or a translation mod) in {@code enabled_mods.json}. */
     public static Result applyEnabledMod(CoopInstallLayout layout, String modId) {
         Objects.requireNonNull(layout, "layout");
         Objects.requireNonNull(modId, "modId");

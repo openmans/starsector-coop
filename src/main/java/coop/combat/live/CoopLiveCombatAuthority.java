@@ -418,7 +418,8 @@ public final class CoopLiveCombatAuthority {
         CombatEvent ev;
         while ((ev = session.pollAuthorityEvent()) != null) {
             switch (ev.kind()) {
-                case CoopCombatNetCodec.EVT_PILOT_SWITCH -> handlePilotSwitch(battleId, ev.argInt1());
+                case CoopCombatNetCodec.EVT_PILOT_SWITCH ->
+                        handlePilotSwitch(battleId, ev.argInt1(), ev.argInt2());
                 case CoopCombatNetCodec.EVT_PAUSE -> {
                     boolean wantPause = ev.argInt1() != 0;
                     applyingRemotePause = true;
@@ -435,7 +436,7 @@ public final class CoopLiveCombatAuthority {
         }
     }
 
-    private void handlePilotSwitch(String battleId, int deltaOrTarget) {
+    private void handlePilotSwitch(String battleId, int deltaOrTarget, int mode) {
         List<Integer> alive = new ArrayList<>();
         for (int nid : partnerOwnedShipNetIds) {
             ShipAPI s = netIdToShip.get(nid);
@@ -448,9 +449,12 @@ public final class CoopLiveCombatAuthority {
         }
         int idx = alive.indexOf(currentPilotedNetId);
         int nextIdx;
-        if (deltaOrTarget == 1 || deltaOrTarget == -1) {
+        // mode 1 = the partner pressed a switch key (value is a delta); mode 0 = absolute netId.
+        // Guessing from the value collided with netId 1, which is handed out first in every battle.
+        boolean delta = mode == 1;
+        if (delta && (deltaOrTarget == 1 || deltaOrTarget == -1)) {
             nextIdx = idx < 0 ? 0 : Math.floorMod(idx + deltaOrTarget, alive.size());
-        } else if (alive.contains(deltaOrTarget)) {
+        } else if (!delta && alive.contains(deltaOrTarget)) {
             nextIdx = alive.indexOf(deltaOrTarget);
         } else {
             nextIdx = 0;
@@ -603,13 +607,9 @@ public final class CoopLiveCombatAuthority {
             Integer prev = objectiveOwnerCache.get(key);
             int cur = o.getOwner();
             if (prev == null || prev != cur) {
+                // Owner flips reach the client inside BATTLE_STATUS objectives; the dedicated event
+                // had no handler on the other side, so it was pure wire traffic.
                 objectiveOwnerCache.put(key, cur);
-                if (prev != null) {
-                    transport.sendTcp(CoopMessages.Type.COMBAT_EVENT,
-                            CoopCombatNetCodec.encodeEvent(new CombatEvent(
-                                    battleId, CoopCombatNetCodec.EVT_OBJ_OWNER,
-                                    i, cur, o.getLocation().x, o.getLocation().y, 0f, 0f, 0f, key)));
-                }
             }
         }
     }

@@ -165,8 +165,8 @@ The full list is in `docs/player/LIMITATIONS.md`. The ones worth knowing before 
 - **Encryption is opt-in.** Plaintext TCP/UDP is the default. Set `coop.encryption=aes-gcm` with the
   same `coop.password` on every PC for AES-256-GCM frame encryption; the password alone is only a
   join gate, not encryption. A VPN is still the simplest way to protect a session end to end.
-- **The Wingman Project is not supported.** It is not needed for joint battles, its port is never
-  mapped, and `coop.wingmanBattles` is a hidden retired option with no effect.
+- **The Wingman Project is gone.** Its integration, option and installer offer were removed in
+  0.2.33; joint battles are native and need no third-party mod.
 
 ## Accepted divergences
 

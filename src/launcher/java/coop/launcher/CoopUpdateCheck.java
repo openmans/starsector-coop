@@ -52,14 +52,6 @@ public final class CoopUpdateCheck {
     public static final String RELEASES_PAGE_URL =
             "https://github.com/openmans/starsector-coop/releases";
 
-    /** Optional Wingman Project GitHub Releases endpoints (for manual co-op battle piloting). */
-    public static final String WINGMAN_RELEASES_URL =
-            "https://api.github.com/repos/NEOysod/TheWingmanProject/releases/latest";
-    public static final String WINGMAN_RELEASES_LIST_URL =
-            "https://api.github.com/repos/NEOysod/TheWingmanProject/releases?per_page=5";
-    public static final String WINGMAN_RELEASES_PAGE_URL =
-            "https://github.com/NEOysod/TheWingmanProject/releases";
-
     /** Optional HTTPS endpoint override for custom forks or local verification. */
     public static final String UPDATE_URL_PROPERTY = "coop.updateUrl";
 
@@ -269,90 +261,6 @@ public final class CoopUpdateCheck {
             if (lower.contains("rus") || lower.contains("-ru") || lower.contains("_ru")
                     || lower.startsWith("ru-") || lower.startsWith("ru_")) {
                 return new ReleaseAsset(version.isEmpty() ? "ru" : version, pageUrl, downloadUrl, name);
-            }
-        }
-        return null;
-    }
-
-    /**
-     * Resolves the newest downloadable {@code Wingman-*.zip} archive (excluding the separate
-     * {@code WingmanPvP-*.zip} addon) from {@code NEOysod/TheWingmanProject}.
-     */
-    public static ReleaseAsset resolveLatestWingmanAsset(String currentVersion) throws IOException {
-        return resolveLatestWingmanAsset(currentVersion, CoopUpdateCheck::fetch);
-    }
-
-    static ReleaseAsset resolveLatestWingmanAsset(String currentVersion, Fetcher fetcher) throws IOException {
-        String agent = userAgent(currentVersion);
-        Response latest = fetcher.get(WINGMAN_RELEASES_URL, agent);
-        if (latest != null && latest.status() == 200) {
-            ReleaseAsset asset = parseWingmanReleaseAsset(latest.body());
-            if (asset != null) {
-                return asset;
-            }
-        }
-        if (latest != null && (latest.status() == 403 || latest.status() == 429)) {
-            throw new IOException("GitHub API rate limit while fetching Wingman (HTTP "
-                    + latest.status() + "). Open " + WINGMAN_RELEASES_PAGE_URL);
-        }
-        Response list = fetcher.get(WINGMAN_RELEASES_LIST_URL, agent);
-        if (list != null && list.status() == 200) {
-            try {
-                JSONArray array = new JSONArray(list.body());
-                for (int i = 0; i < array.length(); i++) {
-                    JSONObject release = array.optJSONObject(i);
-                    if (release == null || release.optBoolean("draft", false)) {
-                        continue;
-                    }
-                    ReleaseAsset asset = extractWingmanAsset(release);
-                    if (asset != null) {
-                        return asset;
-                    }
-                }
-            } catch (Exception ignored) {
-            }
-        }
-        throw new IOException("No downloadable Wingman-*.zip release found on GitHub ("
-                + WINGMAN_RELEASES_PAGE_URL + ")");
-    }
-
-    static ReleaseAsset parseWingmanReleaseAsset(String jsonBody) {
-        try {
-            return extractWingmanAsset(new JSONObject(jsonBody));
-        } catch (Exception ex) {
-            return null;
-        }
-    }
-
-    private static ReleaseAsset extractWingmanAsset(JSONObject release) {
-        if (release == null) {
-            return null;
-        }
-        String version = normalise(release.optString("tag_name", ""));
-        if (version.isEmpty()) {
-            return null;
-        }
-        String pageUrl = release.optString("html_url", "");
-        if (pageUrl.isEmpty()) {
-            pageUrl = WINGMAN_RELEASES_PAGE_URL;
-        }
-        JSONArray assets = release.optJSONArray("assets");
-        if (assets == null) {
-            return null;
-        }
-        for (int i = 0; i < assets.length(); i++) {
-            JSONObject item = assets.optJSONObject(i);
-            if (item == null) {
-                continue;
-            }
-            String name = item.optString("name", "").trim();
-            String lower = name.toLowerCase(Locale.ROOT);
-            String downloadUrl = item.optString("browser_download_url", "").trim();
-            if (downloadUrl.isEmpty() || !lower.endsWith(".zip")) {
-                continue;
-            }
-            if (lower.startsWith("wingman-") && !lower.startsWith("wingmanpvp")) {
-                return new ReleaseAsset(version, pageUrl, downloadUrl, name);
             }
         }
         return null;

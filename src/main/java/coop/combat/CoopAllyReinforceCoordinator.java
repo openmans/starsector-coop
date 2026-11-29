@@ -24,8 +24,7 @@ import java.util.Objects;
  * <ul>
  *   <li>{@link JoinChoice#JOIN_TACTICAL} — join with their fleet and auto-open the live Tactical
  *       Map ({@code CoopTacticalMapDialogPlugin}) once combat starts so they command their ships.</li>
- *   <li>{@link JoinChoice#JOIN_WINGMAN} — join with their fleet and pilot directly via Wingman
- *       (offered when Wingman is installed and enabled).</li>
+ *   <li>{@link JoinChoice#JOIN_LIVE_COMBAT} — join with their fleet and pilot a ship directly.</li>
  *   <li>{@link JoinChoice#JOIN_AI} — join with their fleet under AI officers without opening the
  *       tactical map.</li>
  *   <li>{@link JoinChoice#DECLINE} — stay out of this battle.</li>
@@ -50,7 +49,7 @@ public final class CoopAllyReinforceCoordinator {
     }
 
     public record JoinOffer(String offerId, String fighterPlayerId, String fighterName,
-                            String enemySummary, int distanceSu, boolean wingmanAvailable,
+                            String enemySummary, int distanceSu,
                             long createdAtMillis) {
         public JoinOffer {
             offerId = clean(offerId);
@@ -97,11 +96,11 @@ public final class CoopAllyReinforceCoordinator {
 
     public synchronized JoinOffer createOffer(String fighterPlayerId, String fighterName,
                                               String enemySummary, float distanceSu,
-                                              boolean wingmanAvailable, long nowMillis) {
+                                              long nowMillis) {
         nextOfferCounter++;
         String id = "ally-offer-" + nextOfferCounter + "-" + nowMillis;
         JoinOffer offer = new JoinOffer(id, fighterPlayerId, fighterName, enemySummary,
-                Math.round(Math.max(0f, distanceSu)), wingmanAvailable, nowMillis);
+                Math.round(Math.max(0f, distanceSu)), nowMillis);
         outgoingOffers.put(id, offer);
         return offer;
     }
@@ -189,7 +188,6 @@ public final class CoopAllyReinforceCoordinator {
                 + CoopDelimited.field(offer.fighterName()) + "|"
                 + CoopDelimited.field(offer.enemySummary()) + "|"
                 + offer.distanceSu() + "|"
-                + offer.wingmanAvailable() + "|"
                 + offer.createdAtMillis();
     }
 
@@ -198,7 +196,7 @@ public final class CoopAllyReinforceCoordinator {
             return null;
         }
         List<String> f = CoopDelimited.split(body);
-        if (f.size() < 7) {
+        if (f.size() < 6) {
             return null;
         }
         try {
@@ -208,8 +206,7 @@ public final class CoopAllyReinforceCoordinator {
                     f.get(2),
                     f.get(3),
                     Integer.parseInt(f.get(4).trim()),
-                    Boolean.parseBoolean(f.get(5).trim()),
-                    Long.parseLong(f.get(6).trim()));
+                    Long.parseLong(f.get(5).trim()));
         } catch (NumberFormatException ex) {
             return null;
         }

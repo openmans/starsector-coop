@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.33 (Wingman removed from the code; live-battle leftovers)
+
+- **The Wingman seam is gone.** `coop/wingman` (3 classes), the `WINGMAN_HELLO` message type, the
+  `coop.wingmanBattles` option (and its hidden-key entry), port 24816, the launcher's optional
+  Wingman install and its GitHub lookups are all removed - from the Java mod, the Swing launcher and
+  the C# launcher executable. Joint battles are native and need no third-party mod. Old settings
+  files that still carry `coop.wingmanBattles` are tolerated and ignored.
+- **`EVT_PILOT_SWITCH` no longer confuses a delta with a netId.** Values were always shipped in
+  `argInt1`, so `1` meant both "next ship" and "ship 1" - and netId 1 is handed out first in every
+  battle. The mode now rides in `argInt2` (0 = absolute netId, 1 = delta).
+- **Dead event types removed:** `EVT_EMP_ARC` and `EVT_EXPLOSION` had client handlers but no sender
+  (the engine API cannot enumerate existing explosions/arcs), and `EVT_OBJ_OWNER` was sent with no
+  handler - objective ownership already travels inside `BATTLE_STATUS`.
+- Docs: `CODEBASE_MAP`, README, LIMITATIONS and LISTING now say the integration is gone rather than
+  "retired but present"; `docs/ROADMAP_V2.md` carries the 0.2.33 status.
+
 ## 0.2.32 (roadmap V2: R0 documentation truth, R1 live-battle reliability)
 
 First release built against `docs/ROADMAP_V2.md`, which audited every feature end to end

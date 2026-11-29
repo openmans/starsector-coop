@@ -77,7 +77,6 @@ class CoopMessageTypePolicyTest {
             CoopMessages.Type.RELIABLE_ACK, CoopMessages.Type.SAVE_CHECKPOINT_RESULT,
             CoopMessages.Type.SESSION_LEAVE, CoopMessages.Type.MARK,
             CoopMessages.Type.ALLY_BATTLE_JOIN, CoopMessages.Type.ALLY_BATTLE_RESULT,
-            CoopMessages.Type.WINGMAN_HELLO,
             CoopMessages.Type.GUEST_SNAPSHOT_RESTORE,
             CoopMessages.Type.STORY_STATE,
             CoopMessages.Type.TRADE_SYNC, CoopMessages.Type.CHAT_MSG,
@@ -161,8 +160,6 @@ class CoopMessageTypePolicyTest {
             // Phase 33: the only report of what a battle on the other engine did to this player's
             // ships. Nothing re-sends it, and losing it leaves the owner flying wrecks.
             CoopMessages.Type.ALLY_BATTLE_RESULT,
-            // Phase 34: the guest's Wingman name; losing it only costs the flagship reservation.
-            CoopMessages.Type.WINGMAN_HELLO,
             // Extended sync: guest restore and chat messages.
             CoopMessages.Type.GUEST_SNAPSHOT_RESTORE,
             CoopMessages.Type.CHAT_MSG,
@@ -234,9 +231,6 @@ class CoopMessageTypePolicyTest {
             // Phase 33: both halves describe a battle on the other engine that the drop edge does
             // not un-fight.
             CoopMessages.Type.ALLY_BATTLE_JOIN, CoopMessages.Type.ALLY_BATTLE_RESULT,
-            // Phase 34: a fact about the guest, not the socket, and reliable by the cross-table
-            // rule anyway.
-            CoopMessages.Type.WINGMAN_HELLO,
             CoopMessages.Type.GUEST_SNAPSHOT_RESTORE,
             CoopMessages.Type.STORY_STATE,
             CoopMessages.Type.CHAT_MSG,

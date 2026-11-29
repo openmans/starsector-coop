@@ -250,8 +250,6 @@ public final class CoopOptionsRegistry {
     public static final String ALLOW_GUEST_PAUSE = "coop.allowGuestPause";
     public static final String PAUSE_ON_GUEST_SCREENS = "coop.pauseOnGuestScreens";
     public static final String LIVE_WORLD_IN_COMBAT = "coop.liveWorldInCombat";
-    /** Phase 34: let The Wingman Project serve battles inside a coop campaign session. */
-    public static final String WINGMAN_BATTLES = "coop.wingmanBattles";
     /** Interactive partner battle reinforcement radius in space units (700..10000 su, default 3000). */
     public static final String ALLY_JOIN_RANGE = "coop.allyJoinRange";
     public static final String ALLOW_MID_SESSION_JOIN = "coop.allowMidSessionJoin";
@@ -373,9 +371,6 @@ public final class CoopOptionsRegistry {
                 "next connection attempt", ApplyBoundary.NEXT_CONNECTION,
                 "Whether additional guests may join a multi-guest campaign already in progress"
                         + " after the host releases the lobby."));
-        options.add(boolOption(WINGMAN_BATTLES, Tier.POLICY, "false", "Phase 34",
-                "next connection attempt", ApplyBoundary.NEXT_CONNECTION,
-                "Legacy option (disabled): joint battles use Tactical Map and AI ally reinforcement."));
         options.add(intOption(ALLY_JOIN_RANGE, Tier.POLICY, "3000", false, 700, 10000, "Phase 22 / 33",
                 "immediately", ApplyBoundary.IMMEDIATE,
                 "Maximum distance in space units (700..10000 su, default 3000) at which a partner"

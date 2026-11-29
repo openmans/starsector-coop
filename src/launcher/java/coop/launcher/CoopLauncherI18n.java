@@ -85,10 +85,6 @@ final class CoopLauncherI18n {
                 "Выберите starsector.exe для установки, обновления или запуска.");
         put("Click Update or open Details to fix vmparams / mod setup.",
                 "Нажмите «Обновить» или «Подробнее», чтобы починить vmparams / моды.");
-        put("Also install The Wingman Project (optional: manual co-op piloting)",
-                "Также установить The Wingman Project (опционально: ручное пилотирование)");
-        put("Also update The Wingman Project (installed — optional manual co-op piloting)",
-                "Также обновить The Wingman Project (установлен — ручное пилотирование)");
         put("Also install Starsector 0.98.5a-RC9 Russian translation (auto-download)",
                 "Также установить русификатор Starsector 0.98.5a-RC9 (автоскачивание)");
         put("Also update Starsector Russian translation (installed — auto-download)",

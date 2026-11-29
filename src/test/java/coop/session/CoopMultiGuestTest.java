@@ -1,18 +1,14 @@
 package coop.session;
 
 import coop.interaction.CoopInteractionGate;
-import coop.net.CoopConnectionRole;
 import coop.presence.CoopPresenceRegistry;
 import coop.rewards.CoopRewardSplitter;
 import coop.save.CoopGuestSnapshot;
 import coop.save.CoopGuestSnapshotStore;
 import coop.time.CoopSharedPauseCoordinator;
-import coop.wingman.CoopWingmanApi;
-import coop.wingman.CoopWingmanIntegration;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,7 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Phase 27 unit tests covering host + up to 3 guests across session state, pause/fast-forward,
- * claim isolation, N-way colony income split, per-guest snapshot storage, and Wingman reservations.
+ * claim isolation, N-way colony income split, and per-guest snapshot storage.
  */
 class CoopMultiGuestTest {
 
@@ -180,78 +176,5 @@ class CoopMultiGuestTest {
         assertEquals(2, savedMap.size());
         assertEquals(50_000.0, savedMap.get("g1").getCredits());
         assertEquals(75_000.0, savedMap.get("g2").getCredits());
-    }
-
-    @Test
-    void wingmanIntegrationReservesAndReleasesFlagshipsPerGuestIndependently() {
-        Map<String, String> reserved = new LinkedHashMap<>();
-        List<String> connectedWingmen = List.of("AliceWM", "BobWM");
-        CoopWingmanApi fakeApi = new CoopWingmanApi() {
-            @Override
-            public boolean wingmanEnabled() {
-                return true;
-            }
-
-            @Override
-            public boolean openHost() {
-                return true;
-            }
-
-            @Override
-            public String pumpHost() {
-                return "";
-            }
-
-            @Override
-            public List<String> playerNames() {
-                return connectedWingmen;
-            }
-
-            @Override
-            public void reserveShip(String playerName, String fleetMemberId) {
-                if (playerName == null) {
-                    reserved.remove(fleetMemberId);
-                } else {
-                    reserved.put(fleetMemberId, playerName);
-                }
-            }
-
-            @Override
-            public String localName() {
-                return "HostWM";
-            }
-
-            @Override
-            public boolean isJoined() {
-                return false;
-            }
-        };
-
-        Map<String, String> flagships = Map.of("g1", "ship_alice", "g2", "ship_bob");
-        List<String> feeds = new ArrayList<>();
-        CoopWingmanIntegration integration = new CoopWingmanIntegration(
-                () -> CoopConnectionRole.HOST,
-                () -> 1L,
-                () -> "sess-multi",
-                () -> 1000L,
-                fakeApi,
-                () -> true,
-                () -> "ship_alice",
-                id -> flagships.getOrDefault(id, ""),
-                msg -> { },
-                feeds::add,
-                () -> "");
-
-        integration.onGuestWingmanName("g1", "AliceWM");
-        integration.onGuestWingmanName("g2", "BobWM");
-        integration.tick();
-
-        assertEquals("AliceWM", reserved.get("ship_alice"));
-        assertEquals("BobWM", reserved.get("ship_bob"));
-
-        // Removing g1 clears ONLY g1's ship reservation; g2's stays intact.
-        integration.removeGuest("g1");
-        assertNull(reserved.get("ship_alice"));
-        assertEquals("BobWM", reserved.get("ship_bob"));
     }
 }

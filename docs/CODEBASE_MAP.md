@@ -390,11 +390,9 @@ Owns: every wire type, since the enum lives here.
   (paused, forward-only clock alignment for paired QA samples).
 - **`coop.util`** (5) - `CoopLog`, `CoopDebug` (diagnostics opt-in), `CoopText`, `CoopFrameProfiler`,
   `CoopIntelFacts`.
-- **`coop.wingman`** (3) - retired Wingman seam. `CoopWingmanApi`,
-  `ReflectiveCoopWingmanApi` and `CoopWingmanIntegration` remain in the tree but nothing drives
-  them: `CoopNetPump.tickWingmanPortMapper` is a no-op, `WINGMAN_HELLO` is accepted and ignored, and
-  `coop.wingmanBattles` is in `CoopOptionsView.HIDDEN_KEYS` (kept only so old settings files still
-  parse). Wingman is not needed for joint battles and is not supported.
+- **`coop.wingman`** - gone. The whole seam (package, `WINGMAN_HELLO`, `coop.wingmanBattles`, port
+  24816, the launcher's optional Wingman install) was cut in 0.2.33; native live battles need no
+  third-party mod.
 - **`coop.rewards`** (1) - `CoopRewardSplitter`, the co-op share policy as pure arithmetic.
 - **`coop.storm`** (5) - system-loader-only `CoopStormBridge`, `CoopStormGrid`,
   `CoopStormSnapshot` and `CoopStormControl`. Forks and mod adapters share one parent-loader copy.
@@ -543,8 +541,7 @@ src/launcher/java/coop/launcher/   25 classes
   CoopSaveIndexReader  reads coop_saves.json.data, joins rows to descriptor.xml on disk
   CoopCampaignPicker   the Campaign drop-down (New first, then one entry per campaign)
   CoopLauncherUi       shared Swing primitives: panels, form rows, the wrapping row layouts
-  CoopModInstaller     one-click GitHub downloader/extractor (+ .pending jar swap; the launcher UI
-                       still offers an optional Wingman Project install, which the mod does not use)
+  CoopModInstaller     one-click GitHub downloader/extractor (+ .pending jar swap)
   CoopInstallCheck / CoopInstallFixer / CoopInstallLayout / CoopVmparamsText   install check, classpath repair, Fix
   CoopUpdateCheck, CoopBugReport, CoopGameProcess, CoopLogTail, CoopPublicAddress, CoopPasswords,
   CoopSeeds, CoopTheme, CoopIcons, CoopAtomicFiles, CoopLauncherProbe, CoopLauncherLogging

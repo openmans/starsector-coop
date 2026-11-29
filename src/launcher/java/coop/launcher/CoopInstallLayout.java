@@ -30,10 +30,6 @@ public final class CoopInstallLayout {
     /** Folder name the mod is expected to use; only the enabled-mods check depends on it. */
     public static final String MOD_ID = "coop";
 
-    /** Optional Wingman Project mod id and folder name for manual co-op battle piloting. */
-    public static final String WINGMAN_MOD_ID = "wingman_project";
-    public static final String WINGMAN_FOLDER = "Wingman";
-
     private static final String PREF_LAST_INSTALL_ROOT = "lastInstallRoot";
 
     private final File installRoot;
@@ -287,18 +283,6 @@ public final class CoopInstallLayout {
     /** True when the core mod files are present under {@link #modRoot()}. */
     public boolean isModInstalled() {
         return modInfo().isFile() && coopJar().isFile() && forksJar().isFile();
-    }
-
-    /** Optional Wingman Project mod directory ({@code <install>/mods/Wingman}). */
-    public File wingmanModRoot() {
-        return new File(new File(installRoot, "mods"), WINGMAN_FOLDER);
-    }
-
-    /** True when The Wingman Project is installed under {@code mods/Wingman}. */
-    public boolean isWingmanInstalled() {
-        File root = wingmanModRoot();
-        return new File(root, "mod_info.json").isFile()
-                && new File(new File(root, "jars"), "Wingman.jar").isFile();
     }
 
     /** True when Starsector Russian translation has been applied (RC9 installer, overlay, or Cyrillic core data). */

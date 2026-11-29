@@ -365,8 +365,8 @@ Most routers expire it within the hour. At the next launch the mod hits the conf
 who owns that external port, and deletes the entry only when the router names this machine; a port
 held by another device is reported and left alone, and you pick a different `coop.hostPort`. A router
 that refuses timed leases keeps the port open until you next start the game. The mod never maps any
-port for the Wingman Project: that integration is retired, `tickWingmanPortMapper` is a no-op, and
-only `coop.hostPort` (TCP+UDP) is forwarded.
+port for the Wingman Project: that integration was removed in 0.2.33, and only `coop.hostPort`
+(TCP+UDP) is forwarded.
 
 ## The launcher
 

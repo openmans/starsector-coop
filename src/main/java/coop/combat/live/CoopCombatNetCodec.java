@@ -58,9 +58,6 @@ public final class CoopCombatNetCodec {
     public static final String EVT_SHIP_HULK = "SHIP_HULK";
     public static final String EVT_SHIP_RETREATED = "SHIP_RETREATED";
     public static final String EVT_SHIP_REMOVED = "SHIP_REMOVED";
-    public static final String EVT_EMP_ARC = "EMP_ARC";
-    public static final String EVT_EXPLOSION = "EXPLOSION";
-    public static final String EVT_OBJ_OWNER = "OBJ_OWNER";
     public static final String EVT_PILOT_SWITCH = "PILOT_SWITCH";
     public static final String EVT_PAUSE = "PAUSE";
     public static final String EVT_COMBAT_END = "COMBAT_END";

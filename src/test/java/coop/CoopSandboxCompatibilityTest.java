@@ -21,7 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
  * refuses {@code java.lang.reflect.*} (minus four interfaces), {@code java.nio.file.File*} and
  * {@code java.io.*} (minus a narrow allow-list). Violations compile cleanly and pass unit tests,
  * then crash the live game with a Fatal dialog. Earlier sandbox tests only scanned individual
- * packages, which let a {@code java.lang.reflect.Method} call slip into {@code coop.wingman}; this
+ * packages, which let a {@code java.lang.reflect.Method} call slip into a game-loaded package; this
  * test scans the entire mod source tree instead.
  *
  * <p>Packages excluded from {@code coop.jar} and bundled only into {@code coop-forks.jar} (system

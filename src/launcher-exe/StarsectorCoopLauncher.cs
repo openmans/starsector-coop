@@ -29,9 +29,6 @@ namespace StarsectorCoopBootstrap
         internal const string Repo = "openmans/starsector-coop";
         internal const string LatestReleaseApi = "https://api.github.com/repos/" + Repo + "/releases/latest";
         internal const string ReleasesListApi = "https://api.github.com/repos/" + Repo + "/releases?per_page=5";
-        internal const string WingmanRepo = "NEOysod/TheWingmanProject";
-        internal const string WingmanLatestApi = "https://api.github.com/repos/" + WingmanRepo + "/releases/latest";
-        internal const string WingmanListApi = "https://api.github.com/repos/" + WingmanRepo + "/releases?per_page=5";
         internal const string RussianLatestApi = "https://api.github.com/repos/mrsokol2552-source/starsector-ru-strategic/releases/latest";
         internal const string RussianDirectUrl = "https://github.com/mrsokol2552-source/starsector-ru-strategic/releases/latest/download/Starsector-RU-RC9-Windows-x64.zip";
         internal const string ForksEntry = "..\\mods\\coop\\jars\\coop-forks.jar;";
@@ -64,7 +61,6 @@ namespace StarsectorCoopBootstrap
 
             bool forceSetup = false;
             bool noLaunch = false;
-            bool withWingman = false;
             string explicitTarget = null;
 
             for (int i = 0; i < args.Length; i++)
@@ -77,10 +73,6 @@ namespace StarsectorCoopBootstrap
                 else if (arg.Equals("--no-launch", StringComparison.OrdinalIgnoreCase))
                 {
                     noLaunch = true;
-                }
-                else if (arg.Equals("--with-wingman", StringComparison.OrdinalIgnoreCase))
-                {
-                    withWingman = true;
                 }
                 else if (arg.Equals("--install", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
                 {
@@ -110,7 +102,7 @@ namespace StarsectorCoopBootstrap
                 {
                     try
                     {
-                        InstallAndConfigure(resolved, withWingman, null);
+                        InstallAndConfigure(resolved, null);
                         return 0;
                     }
                     catch (Exception ex)
@@ -119,7 +111,7 @@ namespace StarsectorCoopBootstrap
                         return 1;
                     }
                 }
-                using (var form = new InstallerForm(resolved, true, withWingman))
+                using (var form = new InstallerForm(resolved, true))
                 {
                     Application.Run(form);
                     return form.ExitCode;
@@ -141,7 +133,7 @@ namespace StarsectorCoopBootstrap
             }
 
             string initialRoot = FindAnyStarsectorInstall();
-            using (var form = new InstallerForm(initialRoot, false, withWingman))
+            using (var form = new InstallerForm(initialRoot, false))
             {
                 Application.Run(form);
                 return form.ExitCode;
@@ -462,58 +454,7 @@ namespace StarsectorCoopBootstrap
             return fallback;
         }
 
-        internal static ReleaseAsset ResolveLatestWingmanAsset()
-        {
-            var serializer = new JavaScriptSerializer();
-            Dictionary<string, object> release = TryFetchReleaseObject(WingmanLatestApi, serializer);
-            if (release != null)
-            {
-                ReleaseAsset direct = FindWingmanZipAsset(release);
-                if (direct != null) return direct;
-            }
-            string listJson = FetchText(WingmanListApi);
-            var list = serializer.DeserializeObject(listJson) as IEnumerable;
-            if (list != null)
-            {
-                foreach (object item in list)
-                {
-                    var dict = item as IDictionary<string, object>;
-                    if (dict == null) continue;
-                    bool draft = dict.ContainsKey("draft") && Convert.ToBoolean(dict["draft"]);
-                    if (draft) continue;
-                    ReleaseAsset found = FindWingmanZipAsset(dict);
-                    if (found != null) return found;
-                }
-            }
-            throw new InvalidOperationException("No downloadable Wingman-*.zip found on GitHub (" + WingmanRepo + ").");
-        }
-
-        private static ReleaseAsset FindWingmanZipAsset(IDictionary<string, object> release)
-        {
-            string tag = release.ContainsKey("tag_name") ? Convert.ToString(release["tag_name"]) : "";
-            string version = Regex.Replace(tag.Trim(), "^[vV]", "");
-            object assetsObj;
-            if (!release.TryGetValue("assets", out assetsObj)) return null;
-            var assets = assetsObj as IEnumerable;
-            if (assets == null) return null;
-
-            foreach (object obj in assets)
-            {
-                var a = obj as IDictionary<string, object>;
-                if (a == null) continue;
-                string name = a.ContainsKey("name") ? Convert.ToString(a["name"]).Trim() : "";
-                string dl = a.ContainsKey("browser_download_url") ? Convert.ToString(a["browser_download_url"]).Trim() : "";
-                if (string.IsNullOrEmpty(dl) || !name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)) continue;
-                if (name.StartsWith("Wingman-", StringComparison.OrdinalIgnoreCase)
-                    && !name.StartsWith("WingmanPvP", StringComparison.OrdinalIgnoreCase))
-                {
-                    return new ReleaseAsset { Version = version, AssetName = name, DownloadUrl = dl };
-                }
-            }
-            return null;
-        }
-
-        internal static string InstallAndConfigure(string installRoot, bool includeWingman, Action<string, int> report)
+        internal static string InstallAndConfigure(string installRoot, Action<string, int> report)
         {
             Action<string, int> log = report ?? ((s, p) => { });
             log("Checking GitHub (" + Repo + ")...", 5);
@@ -547,30 +488,9 @@ namespace StarsectorCoopBootstrap
                 string enabledPath = Path.Combine(Path.Combine(installRoot, "mods"), "enabled_mods.json");
                 EnableMod(enabledPath, "coop");
 
-                string wingmanSuffix = "";
-                if (includeWingman)
-                {
-                    log("Checking Wingman Project on GitHub...", 82);
-                    ReleaseAsset wm = ResolveLatestWingmanAsset();
-                    string wmZip = Path.Combine(Path.GetTempPath(), "starsector-wingman-" + Guid.NewGuid().ToString("N") + ".zip");
-                    try
-                    {
-                        DownloadFile(wm.DownloadUrl, wmZip, pct => log("Downloading " + wm.AssetName + "... " + pct + "%", 82 + (pct * 12 / 100)));
-                        string wmRoot = Path.Combine(Path.Combine(installRoot, "mods"), "Wingman");
-                        log("Extracting Wingman to mods\\Wingman...", 95);
-                        count += ExtractModZip(wmZip, wmRoot, "Wingman");
-                        EnableMod(enabledPath, "wingman_project");
-                        wingmanSuffix = " + Wingman v" + wm.Version;
-                    }
-                    finally
-                    {
-                        try { if (File.Exists(wmZip)) File.Delete(wmZip); } catch { }
-                    }
-                }
-
                 SaveInstallRoot(installRoot);
-                log("Installed Starsector Coop v" + asset.Version + wingmanSuffix + " (" + count + " files).", 100);
-                return asset.Version + wingmanSuffix;
+                log("Installed Starsector Coop v" + asset.Version + " (" + count + " files).", 100);
+                return asset.Version;
             }
             finally
             {
@@ -848,7 +768,6 @@ namespace StarsectorCoopBootstrap
         private readonly TextBox pathBox;
         private readonly Button browseButton;
         private readonly Button langButton;
-        private readonly CheckBox wingmanBox;
         private readonly CheckBox russianBox;
         private readonly Label statusLabel;
         private readonly ProgressBar progressBar;
@@ -860,7 +779,7 @@ namespace StarsectorCoopBootstrap
 
         public int ExitCode { get; private set; }
 
-        public InstallerForm(string initialInstallRoot, bool autoStart, bool initialWingman)
+        public InstallerForm(string initialInstallRoot, bool autoStart)
         {
             this.autoStart = autoStart;
             this.russian = true;
@@ -916,12 +835,6 @@ namespace StarsectorCoopBootstrap
             browseButton.Location = new Point(442, 106);
             browseButton.Click += (s, e) => BrowseExe();
 
-            wingmanBox = new CheckBox
-            {
-                Visible = false,
-                Checked = false
-            };
-
             russianBox = new CheckBox
             {
                 ForeColor = TextColor,
@@ -975,7 +888,6 @@ namespace StarsectorCoopBootstrap
             Controls.Add(fieldLabel);
             Controls.Add(pathBox);
             Controls.Add(browseButton);
-            Controls.Add(wingmanBox);
             Controls.Add(russianBox);
             Controls.Add(statusLabel);
             Controls.Add(progressBar);
@@ -1004,9 +916,6 @@ namespace StarsectorCoopBootstrap
                 "Укажите starsector.exe — скачает релиз с GitHub, пропатчит vmparams и запустит лаунчер.");
             fieldLabel.Text = Tr("Starsector executable (starsector.exe)", "Файл игры (starsector.exe)");
             browseButton.Text = Tr("Browse .exe", "Выбрать .exe");
-            wingmanBox.Text = Tr(
-                "Also install The Wingman Project (optional: manual co-op piloting)",
-                "Также установить The Wingman Project (опционально: ручное пилотирование)");
             russianBox.Text = Tr(
                 "Also install Starsector 0.98.5a-RC9 Russian translation (auto-download)",
                 "Также установить русификатор Starsector 0.98.5a-RC9 (автоскачивание)");
@@ -1080,7 +989,6 @@ namespace StarsectorCoopBootstrap
             bool valid = root != null;
             bool ready = valid && Program.IsModReady(root);
             browseButton.Enabled = !busy;
-            wingmanBox.Enabled = !busy;
             russianBox.Enabled = !busy;
             langButton.Enabled = !busy;
             installButton.Enabled = !busy;
@@ -1125,8 +1033,7 @@ namespace StarsectorCoopBootstrap
                         Process.Start(new ProcessStartInfo
                         {
                             FileName = Program.SelfExe(),
-                            Arguments = "--install \"" + Path.Combine(root, "starsector.exe") + "\""
-                                + (wingmanBox.Checked ? " --with-wingman" : ""),
+                            Arguments = "--install \"" + Path.Combine(root, "starsector.exe") + "\"",
                             Verb = "runas",
                             UseShellExecute = true
                         });
@@ -1148,7 +1055,6 @@ namespace StarsectorCoopBootstrap
             statusLabel.ForeColor = TextColor;
             statusLabel.Text = Tr("Starting installation...", "Начинаем установку...");
 
-            bool includeWingman = wingmanBox.Checked;
             bool includeRussian = russianBox.Checked;
             try
             {
@@ -1163,7 +1069,7 @@ namespace StarsectorCoopBootstrap
                             if (pct >= 0 && pct <= 100) progressBar.Value = pct;
                         }));
                     };
-                    string v = Program.InstallAndConfigure(root, includeWingman, report);
+                    string v = Program.InstallAndConfigure(root, report);
                     if (includeRussian)
                     {
                         Program.InstallRussianTranslation(root, report);
