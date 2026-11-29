@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.39 (R4: a status line that tells you how the session is, and help where you need it)
+
+- **Session status line in the HUD**, under the role line, on the same 100 ms tick and with no extra
+  traffic: `COOP · 24 ms · 2 ms · ok` when everything is fine, expanding to ping, jitter, loss, tcp
+  fallback, dropped live-combat messages, state rate and player count when something is wrong
+  (`warn` / `degraded` colours). A failure in the line cannot take the HUD down with it.
+- **Built-in help** on Intel -> Coop Session: a collapsed `Help` row that opens ten one-line entries
+  on F7 (lobby), F8 (chat), F11 (COOP-MARK), the tactical map, Players/Kick, the COOP status row,
+  which files to send with a bug, and what `COOP-CRYPTO`, `COOP-MODS`, `COOP-SEED`, `COOP-GAME` and
+  `COOP-SESSION` mean. RU + EN.
+- Tests: 29 new (4 841 total, 0 failures).
+
 ## 0.2.38 (R2c: settings that take effect, a load-follow that nudges, a password that stays in memory)
 
 - **`coop.maxGuests` applies at the next session start**, not the next game launch: the peer table is

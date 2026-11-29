@@ -59,6 +59,7 @@ import coop.time.CoopSharedPauseCoordinator;
 import coop.time.CoopTimeLock;
 import coop.ui.CoopCampaignNotice;
 import coop.ui.CoopHudState;
+import coop.ui.CoopSessionStatus;
 import coop.ui.CoopUiLang;
 import coop.util.CoopDebug;
 import coop.util.CoopFrameProfiler;
@@ -3689,6 +3690,43 @@ public class CoopNetPump implements EveryFrameScript {
         // dead, so the warning about it has to survive the session going away.
         return new CoopHudState(badge, status, paused, pauseHolder, driftGameHours,
                 rttMillis, lossPercent, transport, cadenceHz, hudNetFault());
+    }
+
+    /**
+     * R4: the second HUD row — the compact session-health readout {@link coop.ui.CoopLinkHud} draws
+     * under the role line.
+     *
+     * <p>Pure like {@link #hudState(boolean)}: it reads the link quality, the live combat session's
+     * drop counter and the session's own party count, and mutates nothing. No traffic is generated —
+     * every number is state the pump already keeps — so calling it on the HUD's 100 ms refresh tick
+     * costs a handful of field reads.
+     *
+     * <p>Gated on {@link #isSessionPlayable()} rather than on {@code isGameplaySessionActive()}: a
+     * lobby that has not been released has no gameplay link to report on, and a row of zeroes during
+     * the lobby would read as a broken connection.
+     *
+     * <p>The drop counter is only read while a live combat session exists. The counter is cumulative
+     * for the life of the session object, so a fight that dropped messages an hour ago must not keep
+     * reporting {@code drop 12} over a healthy campaign link.
+     *
+     * <p>The party size is {@code totalPlayerCount()} rather than the host's guest table: the table is
+     * empty on the guest side, while this row has to mean the same thing on both machines. Two is the
+     * standard pair and is what the formatter leaves out.
+     */
+    public CoopSessionStatus sessionStatus() {
+        if (!isSessionPlayable()) {
+            return CoopSessionStatus.inactive();
+        }
+        boolean combatSession = liveCombatSession.role()
+                != coop.combat.live.CoopLiveCombatSession.Role.NONE;
+        return new CoopSessionStatus(true,
+                linkQuality.rttMillis(),
+                linkQuality.jitterStdDevMillis(),
+                linkQuality.lossPercent(clockMillis.getAsLong()),
+                stateStreamFallbackActive,
+                stateStreamTier.hz(),
+                combatSession ? liveCombatSession.droppedMessages() : 0,
+                sessionState.totalPlayerCount());
     }
 
     /**

@@ -128,6 +128,8 @@ public class CoopSessionIntel extends BaseIntelPlugin {
     static final String BUTTON_OPEN_CHAT = "coop_open_chat";
     static final String BUTTON_OPEN_TRADE = "coop_open_trade";
     static final String BUTTON_TOGGLE_LANG = "coop_toggle_lang";
+    /** R4: opens and closes the short in-game reference; see {@link CoopSessionHelp}. */
+    static final String BUTTON_HELP = "coop_session_help";
 
     /**
      * R2: button id for one guest's Kick row.
@@ -146,6 +148,19 @@ public class CoopSessionIntel extends BaseIntelPlugin {
 
     /** Log-once guard for a broken render. Static: one warning per process, not one per open. */
     private static boolean renderFailureLogged;
+
+    /**
+     * R4: whether the short reference is expanded. Instance state rather than a static, because it is
+     * the page's own disclosure state and must not survive into another game (this entry is removed
+     * before every save and rebuilt on load, so a fresh instance always starts collapsed, which is
+     * the reading that hides nothing but also pushes nothing off the screen).
+     */
+    private boolean helpOpen;
+
+    /** R4: whether the help list is currently expanded; for tests and for the button label. */
+    public boolean isHelpOpen() {
+        return helpOpen;
+    }
 
     // ---- registration ----------------------------------------------------------------------------
 
@@ -423,6 +438,11 @@ public class CoopSessionIntel extends BaseIntelPlugin {
                 value.partnerName().isEmpty() ? CoopSessionIntelModel.UNKNOWN : value.partnerName());
 
         info.addButton(CoopUiLang.toggleButtonLabel(), BUTTON_TOGGLE_LANG, 260f, 24f, 8f);
+        info.addButton(CoopSessionHelp.buttonLabel(helpOpen), BUTTON_HELP, 260f, 24f, 6f);
+
+        if (helpOpen) {
+            renderHelp(info, gray);
+        }
 
         if (CoopSessionIntelFeed.isDialogSpectatorRejoinAvailable()) {
             String activeLabel = CoopSessionIntelFeed.dialogSpectatorRejoinLabel();
@@ -450,6 +470,25 @@ public class CoopSessionIntel extends BaseIntelPlugin {
         renderReachability(info, value, highlight);
         renderEvents(info, value, gray);
         renderHistory(info, value, highlight, gray);
+    }
+
+    /**
+     * R4: the short reference behind the Help button — ten single-line bullets, drawn above the live
+     * sections because it is what explains them. Collapsed by default: a permanent block would push
+     * the Players and Link sections off the bottom of the page, and the player who needs it knows the
+     * button's name in advance.
+     *
+     * <p>Text only, and every line comes from {@link CoopSessionHelp}, so the wording stays testable
+     * and the page keeps no copy of it.
+     */
+    private void renderHelp(TooltipMakerAPI info, Color gray) {
+        info.addSectionHeading(CoopSessionHelp.heading(), Alignment.MID, 12f);
+        info.addPara(CoopSessionHelp.intro(), gray, 6f);
+        float pad = 3f;
+        for (String item : CoopSessionHelp.items()) {
+            info.addPara(BULLET + item, pad);
+            pad = 2f;
+        }
     }
 
     /**
@@ -585,6 +624,13 @@ public class CoopSessionIntel extends BaseIntelPlugin {
     public void buttonPressConfirmed(Object buttonId, IntelUIAPI ui) {
         if (BUTTON_TOGGLE_LANG.equals(buttonId)) {
             CoopUiLang.toggle();
+            if (ui != null) {
+                ui.updateUIForItem(this);
+            }
+        } else if (BUTTON_HELP.equals(buttonId)) {
+            // A disclosure, not a dialog: the page is re-rendered in place, so the list opens where
+            // the player is already reading instead of over it.
+            helpOpen = !helpOpen;
             if (ui != null) {
                 ui.updateUIForItem(this);
             }

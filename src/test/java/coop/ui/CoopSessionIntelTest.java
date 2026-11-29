@@ -221,6 +221,60 @@ class CoopSessionIntelTest {
         assertEquals("", CoopSessionIntel.shortPlayerId(null));
     }
 
+    // ---- R4: the in-game reference -----------------------------------------------------------------
+
+    @Test
+    void thePageOffersHelpAndStartsCollapsed() {
+        RecordingPage page = new RecordingPage();
+
+        intel.render(page.proxy(), model(CoopConnectionRole.HOST), 700f);
+
+        assertTrue(page.buttonLabels.contains("Help"), "the button is on the page: " + page.buttonLabels);
+        assertTrue(page.buttonIds.contains(CoopSessionIntel.BUTTON_HELP));
+        assertFalse(intel.isHelpOpen(), "collapsed by default");
+        assertFalse(page.headings.contains("Help"), "and nothing of the list is drawn until asked");
+    }
+
+    @Test
+    void pressingHelpExpandsEveryItemAndPressingItAgainCollapsesThem() {
+        // A null IntelUIAPI must not throw: the handler runs on the engine's thread.
+        intel.buttonPressConfirmed(CoopSessionIntel.BUTTON_HELP, null);
+        assertTrue(intel.isHelpOpen());
+
+        RecordingPage page = new RecordingPage();
+        intel.render(page.proxy(), model(CoopConnectionRole.GUEST), 700f);
+
+        assertTrue(page.headings.contains("Help"), page.headings.toString());
+        assertTrue(page.paras.contains(CoopSessionHelp.intro()));
+        for (String item : CoopSessionHelp.items()) {
+            assertTrue(page.paras.stream().anyMatch(line -> line.endsWith(item)),
+                    "missing bullet: " + item);
+        }
+        assertTrue(page.buttonLabels.contains("Hide help"), "the control says what it will do now");
+
+        intel.buttonPressConfirmed(CoopSessionIntel.BUTTON_HELP, null);
+        assertFalse(intel.isHelpOpen());
+
+        RecordingPage collapsed = new RecordingPage();
+        intel.render(collapsed.proxy(), model(CoopConnectionRole.GUEST), 700f);
+        assertFalse(collapsed.paras.contains(CoopSessionHelp.intro()));
+    }
+
+    @Test
+    void theHelpListFollowsTheLanguageToggle() {
+        CoopUiLang.setRussian(true);
+        intel.buttonPressConfirmed(CoopSessionIntel.BUTTON_HELP, null);
+        RecordingPage page = new RecordingPage();
+
+        intel.render(page.proxy(), model(CoopConnectionRole.HOST), 700f);
+
+        assertTrue(page.buttonLabels.contains("Скрыть справку"), page.buttonLabels.toString());
+        assertTrue(page.headings.contains("Помощь"), page.headings.toString());
+        assertTrue(page.paras.stream().anyMatch(line -> line.contains("F7") && line.contains("хост")),
+                "the RU list is the one drawn: " + page.paras);
+        assertTrue(page.paras.stream().anyMatch(line -> line.contains("Тактическая карта")));
+    }
+
     /**
      * A {@code TooltipMakerAPI} that records what the page draws. The page's whole job is wording and
      * rows, so the assertions above are about calls rather than about pixels - and the engine-free

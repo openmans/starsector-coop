@@ -26,6 +26,12 @@ import java.util.List;
  * a tooltip. Anchored by default under the vanilla fps/version overlay in the top-right corner;
  * {@code -Dcoop.hudCorner=TL|TR|BL|BR} moves it to any corner (see {@link CoopHudCorner}).
  *
+ * <p><b>R4: two rows, not one.</b> The first row is the role/status line above — who you are, what
+ * the session is doing, who holds the pause. The second is {@link CoopSessionStatus}: ping, jitter
+ * and a one-word verdict, which expands with loss, TCP fallback, dropped combat messages and the
+ * party size only while something is wrong. It is drawn from {@code CoopNetPump.sessionStatus()} on
+ * the same 100 ms tick, so the row costs no traffic and no per-frame measurement.
+ *
  * <p><b>Failure policy.</b> This is cosmetic; nothing it does may ever cost a frame. Every engine
  * touch runs under {@code catch (Throwable)}, and the first failure disables the instance for good
  * after exactly one log line — a HUD that stops drawing is a nuisance, a HUD that throws sixty times
@@ -100,6 +106,11 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
      */
     private static final Color NOTICE_COLOR = new Color(150, 200, 255);
     private static final Color VOTE_BANNER_COLOR = new Color(120, 255, 175);
+    /**
+     * R4: the session-health row while everything is fine. Deliberately dimmer than the role line —
+     * a healthy link is not news, and this row exists to be ignored until it says otherwise.
+     */
+    private static final Color STATUS_OK_COLOR = new Color(150, 180, 150);
 
     private final CoopNetPump pump;
     /**
@@ -120,10 +131,20 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
     /** Sticky: set by the first Throwable out of anything below. Never cleared. */
     private boolean disabled;
 
+    /**
+     * R4: log-once guard for a broken {@code sessionStatus()} read. The status row is cosmetic and
+     * must degrade to "not drawn" rather than take the whole HUD down through the render catch.
+     * Static so a fresh instance after a game load does not repeat the warning.
+     */
+    private static boolean statusFailureLogged;
+
     private long nextRefreshAtMillis;
     private String cachedBadge = CoopHudState.BADGE_COOP;
     private String cachedLine = "";
     private boolean cachedPaused;
+    /** R4: the session-health row and the record its colour is chosen from, set together. */
+    private String cachedStatusLine = "";
+    private CoopSessionStatus cachedStatus;
     /** The 0.1.1 netfault countdown, or {@code ""} when no fault is armed or running. */
     private String cachedNetFaultLine = "";
     /** The transient notice, or {@code ""}; read on the refresh tick like everything else here. */
@@ -275,7 +296,8 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
         }
 
         if (hiddenByOption
-                || (cachedLine.isEmpty() && cachedNetFaultLine.isEmpty() && cachedNoticeLine.isEmpty())) {
+                || (cachedLine.isEmpty() && cachedStatusLine.isEmpty()
+                        && cachedNetFaultLine.isEmpty() && cachedNoticeLine.isEmpty())) {
             return;
         }
         if (!cachedLine.isEmpty()) {
@@ -293,6 +315,16 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
         }
 
         int row = cachedLine.isEmpty() ? 0 : 1;
+        if (!cachedStatusLine.isEmpty()) {
+            // R4: directly under the role line, because the two together are the session readout;
+            // the netfault countdown and the marker notice stack below them.
+            float statusWidth = font.width(cachedStatusLine);
+            HudAnchor statusAnchor = anchor(corner, screenWidth, screenHeight, statusWidth, lineHeight);
+            font.draw(cachedStatusLine, statusAnchor.x(),
+                    rowY(corner, statusAnchor.y(), lineHeight, row), statusColor());
+            row++;
+        }
+
         if (!cachedNetFaultLine.isEmpty()) {
             // Its own row, never the link line's: the whole reason it exists is to be read at a
             // glance, and a warning drawn over the readout it is warning about is worse than none.
@@ -376,12 +408,34 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
         cachedBadge = state.roleBadge();
         cachedPaused = state.paused();
         cachedLine = CoopHudState.formatLine(state, separator);
+        refreshStatusRow();
         // 100 ms is well inside a one-second countdown step, so the armed line never skips a number.
         cachedNetFaultLine = CoopHudState.formatNetFaultLine(state);
         // The notice expires on its own clock; the tick only decides how often the HUD asks.
         cachedNoticeLine = CoopHudNotice.current(now);
         cachedVoteBanner = pump.dialogVoteBanner(now);
         cachedRejoinBanner = pump.dialogSpectatorRejoinBanner();
+    }
+
+    /**
+     * R4: re-reads the session-health row. Its own {@code catch} and its own one-shot log, because a
+     * failure here must blank one cosmetic row rather than trip the render catch that turns the whole
+     * HUD off for the session — the role line is the part a player needs to keep.
+     */
+    private void refreshStatusRow() {
+        try {
+            CoopSessionStatus status = pump.sessionStatus();
+            cachedStatus = status;
+            cachedStatusLine = CoopSessionStatus.format(status, separator);
+        } catch (Throwable ex) {
+            cachedStatus = null;
+            cachedStatusLine = "";
+            if (!statusFailureLogged) {
+                statusFailureLogged = true;
+                CoopLog.warn(CoopLinkHud.class,
+                        "Coop session status row could not be read; drawing the HUD without it", ex);
+            }
+        }
     }
 
     private static boolean isMouseInside(PillRect rect) {
@@ -465,6 +519,23 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
     private Color badgeColor() {
         Color color = Global.getSettings().getBasePlayerColor();
         return color == null ? TEXT_COLOR : color;
+    }
+
+    /**
+     * R4: the session-health row's colour, from the record the row was formatted from — never from
+     * the string, so the row and its verdict can never disagree. Degraded borrows the netfault orange
+     * (both mean "this is not the normal state"), a warning borrows the pause amber, and a healthy
+     * row is the dim green that is meant to be ignored.
+     */
+    private Color statusColor() {
+        CoopSessionStatus status = cachedStatus;
+        if (status == null) {
+            return TEXT_COLOR;
+        }
+        if (status.degraded()) {
+            return NET_FAULT_COLOR;
+        }
+        return status.warn() ? PAUSED_COLOR : STATUS_OK_COLOR;
     }
 
     /** Loads the font once. A failed load is not retried — one warn, then the HUD stays dark. */
