@@ -22,7 +22,7 @@
     {
         "major":0,
         "minor":2,
-        "patch":42
+        "patch":43
     },
 
     # Optional, read by LunaLib's bundled version checker UI.

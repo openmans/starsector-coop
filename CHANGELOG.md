@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.43 (the coop's own pages no longer hold the world still)
+
+- **The coop intel pages do not pause.** Opening Coop Session (Players, Kick, Help), Coop Options or
+  the session stats page used to register as a vanilla screen, and the shared screen pause then froze
+  the partner for as long as the page stayed open - which read as "the pause never lifts", from a
+  player who had no idea they were holding anybody. The three pages now mark themselves as a coop view
+  (750 ms TTL) and the guest pause predicate skips them, the same way it already skipped the campaign
+  map, the tactical map and the chat.
+- **The feed says who is holding the world.** When a guest's screen pause engages or lifts, the host
+  gets one line: `Coop: <name> is on a screen - the world waits.` / `...is back - the world runs again.`
+- Tests: 5 new (`CoopIntelPagesTest`), 4 917 total.
+
 ## 0.2.42 (R5-2 M3: the third pilot can actually be invited)
 
 - **Every guest with a mirror fleet in range gets its own join offer**, addressed to that player; a

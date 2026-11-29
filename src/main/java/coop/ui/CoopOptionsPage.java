@@ -339,6 +339,7 @@ public class CoopOptionsPage extends BaseIntelPlugin {
 
     @Override
     public void createLargeDescription(CustomPanelAPI panel, float width, float height) {
+        CoopIntelPages.markVisible(System.currentTimeMillis());
         TooltipMakerAPI info;
         try {
             info = panel.createUIElement(width, height, true);

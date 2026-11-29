@@ -61,6 +61,7 @@ import coop.time.CoopClockReconciler;
 import coop.time.CoopFastForwardLock;
 import coop.time.CoopSharedPauseCoordinator;
 import coop.time.CoopTimeLock;
+import coop.ui.CoopIntelPages;
 import coop.ui.CoopCampaignNotice;
 import coop.ui.CoopHudState;
 import coop.ui.CoopSessionStatus;
@@ -7698,7 +7699,8 @@ public class CoopNetPump implements EveryFrameScript {
             // tactical map is a window onto a battle that is still running on the other side, and
             // chat is a chat. Both are interaction dialogs, so they are subtracted from the menu
             // term rather than added anywhere.
-            boolean coopViewOpen = tacticalMapDialogs.isShown() || chatDialogs.isShown();
+            boolean coopViewOpen = tacticalMapDialogs.isShown() || chatDialogs.isShown()
+                    || CoopIntelPages.visibleNow(System.currentTimeMillis());
             boolean dialogOrMenu = ui != null && isBlockingDialogOrMenuOpen(ui) && !coopViewOpen;
             // The campaign map is a core tab but not a pause: vanilla keeps time running behind it,
             // and a guest glancing at the map should not stop the partner's galaxy.
@@ -7851,7 +7853,37 @@ public class CoopNetPump implements EveryFrameScript {
         if (applied) {
             CoopLog.info(CoopNetPump.class, "Coop guest pause intent applied source=" + source
                     + " paused=" + paused + " intentSeq=" + intentSeq);
+            // A frozen world with no explanation reads as a stuck pause: say who is holding it.
+            if (source == CoopMessages.PauseSource.SCREEN) {
+                String partner = partnerNameForFeed(message.senderId());
+                if (paused) {
+                    coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                                    "Coop: " + partner + " is on a screen - the world waits.",
+                                    "Coop: " + partner + " в меню - мир ждёт."),
+                            null);
+                } else {
+                    coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                                    "Coop: " + partner + " is back - the world runs again.",
+                                    "Coop: " + partner + " вернулся - мир идёт."),
+                            null);
+                }
+            }
         }
+    }
+
+
+    /** A guest's display name for feed lines, falling back to a neutral label. */
+    private static String partnerNameForFeed(String playerId) {
+        try {
+            for (coop.ui.CoopSessionIntelFeed.PlayerRow row : coop.ui.CoopSessionIntelFeed.players()) {
+                if (row.playerId().equals(playerId)) {
+                    return row.name();
+                }
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // The roster is cosmetic here; a feed line must never break pause handling.
+        }
+        return coop.ui.CoopUiLang.tr("the other player", "партнёр");
     }
 
     private void handleFfIntent(CoopMessages.Message message) {
