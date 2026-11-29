@@ -41,6 +41,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -50,10 +51,15 @@ import java.util.function.LongSupplier;
 
 /**
  * Authority-side real-time combat streamer. Runs inside the engaging player's native
- * {@link CombatEngineAPI}, attaches {@link CoopRemotePilotShipAI} to the joining partner's ship,
- * and streams full live world state (ships, fighters, shields, delta-compressed armor grid, flux,
- * ship systems, turrets, ballistic/energy projectiles, guided missiles, beams, explosions,
- * objectives, and pause state) to the partner's puppet combat client.
+ * {@link CombatEngineAPI}, attaches one {@link CoopRemotePilotShipAI} per joining client to that
+ * client's own ship, and streams full live world state (ships, fighters, shields, delta-compressed
+ * armor grid, flux, ship systems, turrets, ballistic/energy projectiles, guided missiles, beams,
+ * explosions, objectives, and pause state) to every puppet combat client.
+ *
+ * <p>R5-2 M2: the world stream (states, armor, projectiles, missiles, beams) is shared and stays on
+ * the unaddressed wire; only what belongs to one pilot - the {@code COMBAT_INIT} seat and every
+ * {@code EVT_PILOT_SWITCH} - is addressed. A battle with one client therefore produces exactly the
+ * pre-R5 frames, and a battle with two seats each client from its own hulls.
  */
 public final class CoopLiveCombatAuthority {
 
@@ -134,15 +140,41 @@ public final class CoopLiveCombatAuthority {
     private final Map<Integer, ShipAPI> netIdToShip = new HashMap<>();
     private final Map<Integer, Boolean> shipAliveLatch = new HashMap<>();
     private final Map<Integer, byte[][]> armorCache = new HashMap<>();
-    private final Set<Integer> partnerOwnedShipNetIds = new LinkedHashSet<>();
+    /**
+     * R5-2 M2: hulls per client, keyed by the player the spawn was stamped with. The pre-R5 code had
+     * one set because there was one partner; "whose ship is this" is now answered per player.
+     */
+    private final Map<String, Set<Integer>> ownedShipNetIdsByPlayer = new LinkedHashMap<>();
+    /** One live pilot seat per client. A 1:1 battle has exactly one, the partner's. */
+    private final Map<String, PilotSeat> seatsByPlayer = new LinkedHashMap<>();
+    /** Last netId each client sat in, so a re-seat after a death is reported exactly once. */
+    private final Map<String, Integer> lastSeatNetIdByPlayer = new HashMap<>();
+    /** Clients that already received their {@code COMBAT_INIT} for this battle. */
+    private final Set<String> clientsWithInit = new LinkedHashSet<>();
+    /** The first frame's arena geometry and objectives, replayed to a client that joins later. */
+    private float initMapWidth = 14_000f;
+    private float initMapHeight = 14_000f;
+    private List<ObjectiveInit> initObjectives = List.of();
     private final IdentityHashMap<DamagingProjectileAPI, TrackedProj> trackedProjs = new IdentityHashMap<>();
     private final Map<String, Integer> objectiveOwnerCache = new HashMap<>();
 
+    /** One client's seat: the hull it flies and the AI that turns its input into ship commands. */
+    private static final class PilotSeat {
+        final String playerId;
+        final ShipAPI ship;
+        final int netId;
+        final CoopRemotePilotShipAI ai;
+
+        PilotSeat(String playerId, ShipAPI ship, int netId, CoopRemotePilotShipAI ai) {
+            this.playerId = playerId;
+            this.ship = ship;
+            this.netId = netId;
+            this.ai = ai;
+        }
+    }
+
     /** The engine of the frame in progress; only used to recognise the locally piloted ship. */
     private transient CombatEngineAPI currentEngine;
-    private ShipAPI currentPilotedShip;
-    private int currentPilotedNetId;
-    private CoopRemotePilotShipAI activeRemoteAI;
 
     public CoopLiveCombatAuthority(CoopLiveCombatSession session, Transport transport,
                                    LongSupplier clockMillis, String authorityName) {
@@ -157,10 +189,9 @@ public final class CoopLiveCombatAuthority {
     }
 
     /**
-     * R5-2 M1: the same frame, but with every remote player's fleet members. Ownership of a spawned
-     * ship is decided per member id, so with two clients each gets its own {@code ownerPlayerId}
-     * instead of one shared "partner". Only discovery/ownership is per-player here: the pilot seat
-     * (and therefore the input stream) is still the single 1:1 one until M2.
+     * R5-2 M1/M2: the same frame, but with every remote player's fleet members. Ownership of a
+     * spawned ship is decided per member id, so each client gets its own {@code ownerPlayerId} and,
+     * from there, its own pilot seat ({@link #sendCombatInits}, {@link #maintainRemotePilotShips}).
      */
     public void onFrame(CombatEngineAPI engine, Map<String, Set<String>> memberIdsByPlayer, long nowMillis) {
         if (engine == null || session.role() != CoopLiveCombatSession.Role.AUTHORITY) {
@@ -177,17 +208,9 @@ public final class CoopLiveCombatAuthority {
             if (!initialized) {
                 initialized = true;
                 lastPausedState = engine.isPaused();
-                pickInitialPilotShip(nowMillis);
+                pickInitialPilotShips(nowMillis);
                 List<ObjectiveInit> objs = captureObjectives(engine);
-                CombatInit init = new CombatInit(
-                        battleId,
-                        engine.getMapWidth(),
-                        engine.getMapHeight(),
-                        authorityName,
-                        session.partnerPlayerId(),
-                        currentPilotedNetId,
-                        objs);
-                transport.sendTcp(CoopMessages.Type.COMBAT_INIT, CoopCombatNetCodec.encodeInit(init));
+                sendCombatInits(engine, battleId, objs);
             }
 
             // 3. Emit newly spawned ships reliably over TCP
@@ -199,11 +222,11 @@ public final class CoopLiveCombatAuthority {
             // hulk pulled, station removed). Throttled: this is a map walk, not a per-frame job.
             sweepVanishedShips(battleId, allShips, nowMillis);
 
-            // 4. Handle inbound events from partner (pilot switch, pause)
+            // 4. Handle inbound events from the clients (pilot switch, pause)
             processInboundEvents(engine, battleId, nowMillis);
 
-            // 5. Re-attach remote AI if partner's piloted ship died or input resumed after timeout
-            maintainRemotePilotShip(battleId, nowMillis);
+            // 5. Re-attach remote AI if a client's piloted ship died or input resumed after timeout
+            maintainRemotePilotShips(battleId, nowMillis);
 
             // 6. Pause synchronization (local Space press -> partner)
             boolean pausedNow = engine.isPaused();
@@ -278,12 +301,15 @@ public final class CoopLiveCombatAuthority {
         netIdToShip.clear();
         shipAliveLatch.clear();
         armorCache.clear();
-        partnerOwnedShipNetIds.clear();
+        ownedShipNetIdsByPlayer.clear();
+        seatsByPlayer.clear();
+        lastSeatNetIdByPlayer.clear();
+        clientsWithInit.clear();
+        initObjectives = List.of();
+        initMapWidth = 14_000f;
+        initMapHeight = 14_000f;
         trackedProjs.clear();
         objectiveOwnerCache.clear();
-        currentPilotedShip = null;
-        currentPilotedNetId = 0;
-        activeRemoteAI = null;
     }
 
     /**
@@ -334,7 +360,12 @@ public final class CoopLiveCombatAuthority {
                 }
             }
             if (remoteOwned) {
-                partnerOwnedShipNetIds.add(netId);
+                // R5-2 M2: the spawn carries its owner, so the authority records the hull under that
+                // player and the session can refuse input aimed at somebody else's ship.
+                ownedShipNetIdsByPlayer
+                        .computeIfAbsent(ownerPlayerId, ignored -> new LinkedHashSet<>())
+                        .add(netId);
+                session.addOwnedShipNetId(ownerPlayerId, netId);
             }
 
             int parentNetId = 0;
@@ -397,71 +428,286 @@ public final class CoopLiveCombatAuthority {
         return spawns;
     }
 
-    private void pickInitialPilotShip(long nowMillis) {
+    /**
+     * R5-2 M2: one {@code COMBAT_INIT} per client, each naming that client and its own initial
+     * pilot ship. With a single client the frame is exactly the pre-R5 one - same body, same
+     * unaddressed send - because an addressed init is only needed once there is somebody to
+     * confuse it with.
+     */
+    private void sendCombatInits(CombatEngineAPI engine, String battleId, List<ObjectiveInit> objs) {
+        Set<String> clients = session.clients();
+        String partner = session.partnerPlayerId();
+        initMapWidth = engine.getMapWidth();
+        initMapHeight = engine.getMapHeight();
+        initObjectives = objs == null ? List.of() : List.copyOf(objs);
+        if (clients.size() <= 1 && (clients.isEmpty() || clients.contains(partner))) {
+            String only = partner.isEmpty() && !clients.isEmpty()
+                    ? clients.iterator().next() : partner;
+            if (!only.isEmpty()) {
+                clientsWithInit.add(only);
+            }
+            CombatInit init = new CombatInit(
+                    battleId,
+                    initMapWidth,
+                    initMapHeight,
+                    authorityName,
+                    partner,
+                    seatNetIdOf(only),
+                    initObjectives);
+            transport.sendTcp(CoopMessages.Type.COMBAT_INIT, CoopCombatNetCodec.encodeInit(init));
+            return;
+        }
+        for (String client : clients) {
+            clientsWithInit.add(client);
+            CombatInit init = new CombatInit(
+                    battleId,
+                    initMapWidth,
+                    initMapHeight,
+                    authorityName,
+                    client,
+                    seatNetIdOf(client),
+                    initObjectives);
+            transport.sendTcp(client, CoopMessages.Type.COMBAT_INIT, CoopCombatNetCodec.encodeInit(init));
+        }
+    }
+
+    /**
+     * A client that joined after the first frame (the mid-battle reinforcement path) needs its own
+     * {@code COMBAT_INIT} to open an arena at all; a client already in one ignores the repeat. The
+     * frame is addressed once there is more than one pilot, so nobody else's init is disturbed.
+     */
+    private void sendLateInits(String battleId) {
+        Set<String> clients = session.clients();
+        if (clients.isEmpty()) {
+            return;
+        }
+        List<String> late = null;
+        for (String client : clients) {
+            if (!clientsWithInit.contains(client)) {
+                if (late == null) {
+                    late = new ArrayList<>();
+                }
+                late.add(client);
+            }
+        }
+        if (late == null) {
+            return;
+        }
+        for (String client : late) {
+            clientsWithInit.add(client);
+            CombatInit init = new CombatInit(
+                    battleId,
+                    initMapWidth,
+                    initMapHeight,
+                    authorityName,
+                    client,
+                    seatNetIdOf(client),
+                    initObjectives);
+            if (isSoleClient(client)) {
+                transport.sendTcp(CoopMessages.Type.COMBAT_INIT, CoopCombatNetCodec.encodeInit(init));
+            } else {
+                transport.sendTcp(client, CoopMessages.Type.COMBAT_INIT,
+                        CoopCombatNetCodec.encodeInit(init));
+            }
+            CoopLog.info(CoopLiveCombatAuthority.class,
+                    "Coop live combat: sent a late COMBAT_INIT to pilot " + client
+                            + " (seat netId=" + seatNetIdOf(client) + ")");
+        }
+    }
+
+    private int seatNetIdOf(String playerId) {
+        PilotSeat seat = seatsByPlayer.get(playerId);
+        return seat == null ? 0 : seat.netId;
+    }
+
+    /**
+     * Seats every client that does not have a live ship yet. With one client this is the old
+     * single pick (its biggest alive non-fighter hull); with several, each client is seated from
+     * its OWN hulls, so nobody is ever handed somebody else's ship.
+     */
+    private void pickInitialPilotShips(long nowMillis) {
+        for (String playerId : session.clients()) {
+            PilotSeat seat = seatsByPlayer.get(playerId);
+            if (seat != null && seat.ship.isAlive() && !seat.ship.isHulk()) {
+                continue;
+            }
+            pickInitialPilotShip(playerId, nowMillis);
+        }
+    }
+
+    private void pickInitialPilotShip(String playerId, long nowMillis) {
         ShipAPI best = null;
         int bestNetId = 0;
         float bestHp = -1f;
-        for (int netId : partnerOwnedShipNetIds) {
-            ShipAPI s = netIdToShip.get(netId);
-            if (s != null && s.isAlive() && !s.isHulk() && !s.isFighter()) {
-                if (s.getMaxHitpoints() > bestHp) {
-                    bestHp = s.getMaxHitpoints();
-                    best = s;
-                    bestNetId = netId;
+        Set<Integer> owned = ownedShipNetIdsByPlayer.get(playerId);
+        if (owned != null) {
+            for (int netId : owned) {
+                ShipAPI s = netIdToShip.get(netId);
+                if (s != null && s.isAlive() && !s.isHulk() && !s.isFighter()) {
+                    if (s.getMaxHitpoints() > bestHp) {
+                        bestHp = s.getMaxHitpoints();
+                        best = s;
+                        bestNetId = netId;
+                    }
                 }
             }
         }
         if (best != null) {
-            attachRemotePilot(best, bestNetId);
+            attachRemotePilot(playerId, best, bestNetId);
         }
     }
 
-    private void attachRemotePilot(ShipAPI ship, int netId) {
-        // A ship the local pilot is sitting in is never the partner's to fly. Without this the
-        // "partner ship" heuristic could hand the fight owner's own flagship to CoopRemotePilotShipAI
+    private ShipAPI localPlayerShip() {
+        return currentEngine == null ? null : currentEngine.getPlayerShip();
+    }
+
+    private void attachRemotePilot(String playerId, ShipAPI ship, int netId) {
+        String id = playerId == null ? "" : playerId.trim();
+        // A ship the local pilot is sitting in is never a client's to fly. Without this the
+        // "remote ship" heuristic could hand the fight owner's own flagship to CoopRemotePilotShipAI
         // and the owner lost control of it mid-battle.
-        if (ship != null && currentEngine != null && ship == currentEngine.getPlayerShip()) {
+        if (ship != null && ship == localPlayerShip()) {
             CoopLog.warn(CoopLiveCombatAuthority.class,
                     "Coop live combat: refusing to hand the local piloted ship netId=" + netId
-                            + " to the partner");
+                            + " to " + (id.isEmpty() ? "a client" : id));
             return;
         }
-        if (currentPilotedShip != null && currentPilotedShip != ship && currentPilotedShip.isAlive()) {
+        PilotSeat previous = seatsByPlayer.get(id);
+        if (previous != null && previous.ship != ship && previous.ship.isAlive()) {
             try {
-                currentPilotedShip.resetDefaultAI();
+                previous.ship.resetDefaultAI();
             } catch (RuntimeException | LinkageError ignored) {
             }
         }
-        currentPilotedShip = ship;
-        currentPilotedNetId = netId;
-        session.setPilotedShipNetId(netId);
-        activeRemoteAI = new CoopRemotePilotShipAI(ship, netId, session, clockMillis);
+        CoopRemotePilotShipAI ai = new CoopRemotePilotShipAI(ship, netId, id, session, clockMillis);
+        seatsByPlayer.put(id, new PilotSeat(id, ship, netId, ai));
+        lastSeatNetIdByPlayer.put(id, netId);
+        if (!id.isEmpty()) {
+            session.setPilotShip(id, netId);
+        }
+        // The single 1:1 seat follows the partner only, so a second client's seat cannot rewrite
+        // what the pre-R5 accessors (and the pump's status line) report.
+        if (id.isEmpty() || id.equals(session.partnerPlayerId())) {
+            session.setPilotedShipNetId(netId);
+        }
         try {
-            ship.setShipAI(activeRemoteAI);
+            ship.setShipAI(ai);
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopLiveCombatAuthority.class, "Could not attach CoopRemotePilotShipAI", ex);
         }
     }
 
-    private void maintainRemotePilotShip(String battleId, long nowMillis) {
-        // Re-attach if remote input resumed after an earlier timeout fallback
-        if (currentPilotedShip != null && currentPilotedShip.isAlive() && !currentPilotedShip.isHulk()) {
-            if (activeRemoteAI != null && activeRemoteAI.isFallbackTriggered()
-                    && session.latestPilotInputAtMillis() > 0L
-                    && nowMillis - session.latestPilotInputAtMillis() < CoopRemotePilotShipAI.INPUT_TIMEOUT_MILLIS) {
-                attachRemotePilot(currentPilotedShip, currentPilotedNetId);
-            }
+    /**
+     * Drops a seat because its client is gone from the roster. The hull goes back to the vanilla
+     * AI - a pilot that left must not leave a ship drifting under a dead input stream - and every
+     * other client's seat is untouched.
+     */
+    private void releaseSeat(String playerId, boolean handBackToAi) {
+        PilotSeat seat = seatsByPlayer.remove(playerId);
+        lastSeatNetIdByPlayer.remove(playerId);
+        session.clearPilotShip(playerId);
+        if (playerId.equals(session.partnerPlayerId())) {
+            session.setPilotedShipNetId(0);
+        }
+        if (seat == null) {
             return;
         }
-        // Current piloted ship died or hasn't spawned yet — auto-assign next alive partner ship
-        int prevId = currentPilotedNetId;
-        pickInitialPilotShip(nowMillis);
-        if (currentPilotedNetId > 0 && currentPilotedNetId != prevId) {
+        if (handBackToAi && seat.ship != null) {
+            try {
+                if (seat.ship.isAlive()) {
+                    seat.ship.resetDefaultAI();
+                }
+            } catch (RuntimeException | LinkageError ignored) {
+            }
+        }
+        CoopLog.info(CoopLiveCombatAuthority.class, "Coop live combat: released pilot seat of "
+                + (playerId.isEmpty() ? "an unnamed client" : playerId) + " (ship netId="
+                + seat.netId + ")");
+    }
+
+    /** A client removed from the roster loses its seat; the rest of the battle keeps flying. */
+    private void releaseSeatsForDepartedClients(Set<String> clients) {
+        if (seatsByPlayer.isEmpty()) {
+            return;
+        }
+        List<String> departed = null;
+        for (String playerId : seatsByPlayer.keySet()) {
+            if (!clients.contains(playerId)) {
+                if (departed == null) {
+                    departed = new ArrayList<>();
+                }
+                departed.add(playerId);
+            }
+        }
+        if (departed == null) {
+            return;
+        }
+        for (String playerId : departed) {
+            releaseSeat(playerId, true);
+            // A pilot that comes back starts a fresh arena and needs a fresh INIT.
+            clientsWithInit.remove(playerId);
+        }
+    }
+
+    private void maintainRemotePilotShips(String battleId, long nowMillis) {
+        Set<String> clients = session.clients();
+        releaseSeatsForDepartedClients(clients);
+        for (String playerId : clients) {
+            PilotSeat seat = seatsByPlayer.get(playerId);
+            // Re-attach if this client's input resumed after an earlier timeout fallback.
+            if (seat != null && seat.ship.isAlive() && !seat.ship.isHulk()) {
+                long lastInputAt = session.latestPilotInputAtMillis(playerId);
+                if (seat.ai != null && seat.ai.isFallbackTriggered()
+                        && lastInputAt > 0L
+                        && nowMillis - lastInputAt < CoopRemotePilotShipAI.INPUT_TIMEOUT_MILLIS) {
+                    attachRemotePilot(playerId, seat.ship, seat.netId);
+                }
+                continue;
+            }
+            // This client's piloted ship died or hasn't spawned yet — auto-assign its next hull.
+            Integer previousNetId = seat != null ? Integer.valueOf(seat.netId)
+                    : lastSeatNetIdByPlayer.get(playerId);
+            pickInitialPilotShip(playerId, nowMillis);
+            PilotSeat next = seatsByPlayer.get(playerId);
+            int nextNetId = next == null ? 0 : next.netId;
+            if (nextNetId > 0 && (previousNetId == null || nextNetId != previousNetId)) {
+                sendPilotSwitch(battleId, playerId, nextNetId, "");
+            }
+        }
+        // A pilot that joined after the arena opened still needs its own init to fly at all.
+        sendLateInits(battleId);
+    }
+
+    /**
+     * {@code EVT_PILOT_SWITCH} for one client. A 1:1 battle keeps the exact pre-R5 frame (no player
+     * field, unaddressed send); once two clients share the battle the frame names its addressee and
+     * is unicast, so the other pilot's HUD never jumps to a ship that is not theirs.
+     */
+    private void sendPilotSwitch(String battleId, String playerId, int netId, String shipName) {
+        String name = shipName == null ? "" : shipName;
+        if (isSoleClient(playerId)) {
             transport.sendTcp(CoopMessages.Type.COMBAT_EVENT,
                     CoopCombatNetCodec.encodeEvent(new CombatEvent(
                             battleId, CoopCombatNetCodec.EVT_PILOT_SWITCH,
-                            currentPilotedNetId, 0, 0f, 0f, 0f, 0f, 0f, "")));
+                            netId, 0, 0f, 0f, 0f, 0f, 0f, name)));
+        } else {
+            transport.sendTcp(playerId, CoopMessages.Type.COMBAT_EVENT,
+                    CoopCombatNetCodec.encodeEvent(new CombatEvent(
+                            battleId, CoopCombatNetCodec.EVT_PILOT_SWITCH,
+                            netId, 0, 0f, 0f, 0f, 0f, 0f, name, playerId)));
         }
+    }
+
+    /** True when {@code playerId} is the only client, i.e. the unaddressed pre-R5 frame is its own. */
+    private boolean isSoleClient(String playerId) {
+        Set<String> clients = session.clients();
+        if (clients.size() > 1) {
+            return false;
+        }
+        if (clients.isEmpty()) {
+            return true;
+        }
+        return playerId != null && clients.contains(playerId.trim());
     }
 
     private void processInboundEvents(CombatEngineAPI engine, String battleId, long nowMillis) {
@@ -469,7 +715,7 @@ public final class CoopLiveCombatAuthority {
         while ((ev = session.pollAuthorityEvent()) != null) {
             switch (ev.kind()) {
                 case CoopCombatNetCodec.EVT_PILOT_SWITCH ->
-                        handlePilotSwitch(battleId, ev.argInt1(), ev.argInt2());
+                        handlePilotSwitch(battleId, ev.playerId(), ev.argInt1(), ev.argInt2());
                 case CoopCombatNetCodec.EVT_PAUSE -> {
                     boolean wantPause = ev.argInt1() != 0;
                     applyingRemotePause = true;
@@ -486,20 +732,35 @@ public final class CoopLiveCombatAuthority {
         }
     }
 
-    private void handlePilotSwitch(String battleId, int deltaOrTarget, int mode) {
+    /**
+     * Moves ONE client's seat to the next alive hull it owns. {@code requestedBy} is the client that
+     * pressed the switch key; blank keeps the pre-R5 meaning of "the partner". A ship that belongs
+     * to another client is never a candidate.
+     */
+    private void handlePilotSwitch(String battleId, String requestedBy, int deltaOrTarget, int mode) {
+        String playerId = requestedBy == null || requestedBy.isBlank()
+                ? session.partnerPlayerId() : requestedBy.trim();
+        Set<String> clients = session.clients();
+        if (!clients.isEmpty() && !clients.contains(playerId)) {
+            return;
+        }
         List<Integer> alive = new ArrayList<>();
-        for (int nid : partnerOwnedShipNetIds) {
-            ShipAPI s = netIdToShip.get(nid);
-            if (s != null && s.isAlive() && !s.isHulk() && !s.isFighter()) {
-                alive.add(nid);
+        Set<Integer> owned = ownedShipNetIdsByPlayer.get(playerId);
+        if (owned != null) {
+            for (int nid : owned) {
+                ShipAPI s = netIdToShip.get(nid);
+                if (s != null && s.isAlive() && !s.isHulk() && !s.isFighter()) {
+                    alive.add(nid);
+                }
             }
         }
         if (alive.isEmpty()) {
             return;
         }
-        int idx = alive.indexOf(currentPilotedNetId);
+        int currentNetId = seatNetIdOf(playerId);
+        int idx = alive.indexOf(currentNetId);
         int nextIdx;
-        // mode 1 = the partner pressed a switch key (value is a delta); mode 0 = absolute netId.
+        // mode 1 = the client pressed a switch key (value is a delta); mode 0 = absolute netId.
         // Guessing from the value collided with netId 1, which is handed out first in every battle.
         boolean delta = mode == 1;
         if (delta && (deltaOrTarget == 1 || deltaOrTarget == -1)) {
@@ -512,11 +773,8 @@ public final class CoopLiveCombatAuthority {
         int nextNetId = alive.get(nextIdx);
         ShipAPI nextShip = netIdToShip.get(nextNetId);
         if (nextShip != null) {
-            attachRemotePilot(nextShip, nextNetId);
-            transport.sendTcp(CoopMessages.Type.COMBAT_EVENT,
-                    CoopCombatNetCodec.encodeEvent(new CombatEvent(
-                            battleId, CoopCombatNetCodec.EVT_PILOT_SWITCH,
-                            nextNetId, 0, 0f, 0f, 0f, 0f, 0f, nextShip.getName())));
+            attachRemotePilot(playerId, nextShip, nextNetId);
+            sendPilotSwitch(battleId, playerId, nextNetId, nextShip.getName());
         }
     }
 
@@ -575,7 +833,7 @@ public final class CoopLiveCombatAuthority {
     /**
      * Reports and forgets every tracked ship the engine no longer lists. Runs at
      * {@link #REMOVAL_SWEEP_INTERVAL_MILLIS}, after new spawns were assigned netIds and before
-     * {@link #maintainRemotePilotShip}, so a vanished partner hull is re-seated in the same frame.
+     * {@link #maintainRemotePilotShips}, so a vanished client hull is re-seated in the same frame.
      */
     private void sweepVanishedShips(String battleId, List<ShipAPI> presentShips, long nowMillis) {
         if (!initialized || netIdToShip.isEmpty() || nowMillis < nextRemovalSweepAtMillis) {
@@ -619,13 +877,12 @@ public final class CoopLiveCombatAuthority {
                         "Coop live combat: could not report removal of netId=" + netId, ex);
             }
             forgetShip(netId);
-            if (netId == currentPilotedNetId) {
-                // The partner's seat vanished: forget it and let maintainRemotePilotShip (this same
-                // frame) hand out the next live partner ship, the way a death already does.
-                currentPilotedShip = null;
-                currentPilotedNetId = 0;
-                activeRemoteAI = null;
-                session.setPilotedShipNetId(0);
+            // A vanished hull takes its client's seat with it; maintainRemotePilotShips (this same
+            // frame) then hands that client the next live ship it owns, the way a death already does.
+            for (PilotSeat seat : new ArrayList<>(seatsByPlayer.values())) {
+                if (seat.netId == netId) {
+                    releaseSeat(seat.playerId, false);
+                }
             }
         }
         CoopLog.info(CoopLiveCombatAuthority.class, "Coop live combat: dropped " + vanished.size()
@@ -640,7 +897,10 @@ public final class CoopLiveCombatAuthority {
         }
         shipAliveLatch.remove(netId);
         armorCache.remove(netId);
-        partnerOwnedShipNetIds.remove(netId);
+        for (Set<Integer> owned : ownedShipNetIdsByPlayer.values()) {
+            owned.remove(netId);
+        }
+        session.removeOwnedShipNetId(netId);
     }
 
     private void detectObjectiveFlips(CombatEngineAPI engine, String battleId) {

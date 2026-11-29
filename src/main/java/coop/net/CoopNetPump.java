@@ -660,6 +660,13 @@ public class CoopNetPump implements EveryFrameScript {
             new coop.combat.live.CoopLiveCombatSession();
     private coop.combat.live.CoopLiveCombatAuthority liveCombatAuthority;
     private coop.combat.live.CoopLiveCombatClient liveCombatClient;
+    /**
+     * R5-2 M2: the mirror fleet each live-combat client joined with, by player id. The authority
+     * needs "whose member ids are these" per client, and the battle bridge's static single-partner
+     * set only knows the last fleet it was told about.
+     */
+    private final java.util.Map<String, com.fs.starfarer.api.campaign.CampaignFleetAPI>
+            liveCombatMirrorByPlayer = new java.util.LinkedHashMap<>();
     private long liveCombatUdpEpoch;
     private boolean liveCombatClientSawCombatFrame;
     private com.fs.starfarer.api.campaign.BattleAPI lastOfferedBattle;
@@ -1131,7 +1138,15 @@ public class CoopNetPump implements EveryFrameScript {
                     liveCombatSession.beginAuthorityBattle(battleId);
                     ensureLiveCombatAuthority().resetState();
                 }
-                ensureLiveCombatAuthority().onFrame(engine, partnerMemberIds, nowMillis);
+                // One client takes the pre-R5 single-partner path verbatim; several need to be told
+                // apart, so each client's own mirror fleet supplies its member ids.
+                java.util.Map<String, java.util.Set<String>> memberIdsByPlayer =
+                        liveCombatMemberIdsByPlayer();
+                if (memberIdsByPlayer == null) {
+                    ensureLiveCombatAuthority().onFrame(engine, partnerMemberIds, nowMillis);
+                } else {
+                    ensureLiveCombatAuthority().onFrame(engine, memberIdsByPlayer, nowMillis);
+                }
             }
 
             @Override
@@ -1141,6 +1156,7 @@ public class CoopNetPump implements EveryFrameScript {
                         liveCombatAuthority.finishBattle();
                     }
                     liveCombatSession.endBattle();
+                    liveCombatMirrorByPlayer.clear();
                 }
             }
         });
@@ -5851,7 +5867,9 @@ public class CoopNetPump implements EveryFrameScript {
             if (liveCombatSession.role() != coop.combat.live.CoopLiveCombatSession.Role.NONE) {
                 CoopLog.info(CoopNetPump.class, "Coop live combat rx ["
                         + liveCombatSession.role() + "]: " + liveCombatSession.rxCountsSummary()
-                        + " piloted=" + liveCombatSession.pilotedShipNetId());
+                        + " piloted=" + liveCombatSession.pilotedShipNetId()
+                        + " clients=" + liveCombatSession.clients().size()
+                        + " pilots=" + liveCombatSession.pilots());
             }
         }
         // Drain UDP datagrams first so high-frequency live combat input/state/missiles/beams land immediately
@@ -9132,6 +9150,20 @@ public class CoopNetPump implements EveryFrameScript {
                 departingMirror.dispose();
             }
         }
+        // R5-2 M2: a pilot that left must not keep a seat. Its ship goes back to the vanilla AI on
+        // the authority's next frame; the pilots that stayed keep their streams and their ships.
+        boolean wasLiveCombatPartner = guestId.equals(liveCombatSession.partnerPlayerId());
+        liveCombatSession.removeClient(guestId);
+        liveCombatMirrorByPlayer.remove(guestId);
+        if (wasLiveCombatPartner) {
+            String nextLiveCombatPartner = sessionState.remotePlayerId();
+            if (nextLiveCombatPartner != null && !nextLiveCombatPartner.isBlank()
+                    && liveCombatSession.clients().contains(nextLiveCombatPartner)) {
+                // Unaddressed live-combat frames follow a pilot that is still in the battle.
+                liveCombatSession.promotePartner(nextLiveCombatPartner,
+                        sessionState.guestDisplayName(nextLiveCombatPartner));
+            }
+        }
         CoopLog.info(CoopNetPump.class, "Coop guest " + guestName + " (" + guestId
                 + ") left multi-guest session (" + reason + "); " + sessionState.guestCount()
                 + " guest(s) remain");
@@ -9300,7 +9332,8 @@ public class CoopNetPump implements EveryFrameScript {
                     case FLEET_SNAPSHOT -> applyFleetSnapshotSection(datagram.senderId(), section);
                     case NPC_FLEET_MOTION -> handleNpcFleetMotion(section, motionSections.get(i));
                     case COMBAT_INPUT, COMBAT_STATE, COMBAT_MISSILE_STATE, COMBAT_BEAMS ->
-                            handleLiveCombatDatagram(datagram.type(), section.body());
+                            handleLiveCombatDatagram(datagram.type(),
+                                    resolvePlayerIdForSenderToken(datagram.senderId()), section.body());
                     default -> { /* ignore unknown datagram types */ }
                 }
             }
@@ -11298,7 +11331,10 @@ public class CoopNetPump implements EveryFrameScript {
                         String pid = reply.partnerPlayerId().isEmpty()
                                 ? (message.senderId() == null ? sessionState.remotePlayerId() : message.senderId())
                                 : reply.partnerPlayerId();
-                        liveCombatSession.armAuthorityForPartner(pid, sessionState.guestDisplayName(pid));
+                        // R5-2 M2: arm this guest without dropping one that joined before it, and
+                        // remember which mirror fleet its ships came from.
+                        liveCombatSession.armAuthorityForClient(pid, sessionState.guestDisplayName(pid));
+                        noteLiveCombatMirror(pid, fleet);
                     }
                     coop.ui.CoopFeed.post("Co-op: " + fleet.getName() + " joined your battle ("
                                     + reply.choice().name() + ")!",
@@ -11361,7 +11397,8 @@ public class CoopNetPump implements EveryFrameScript {
             }
 
             if (reply.choice() == coop.combat.CoopAllyReinforceCoordinator.JoinChoice.JOIN_LIVE_COMBAT) {
-                liveCombatSession.armAuthorityForPartner(partnerId, partnerName);
+                liveCombatSession.armAuthorityForClient(partnerId, partnerName);
+                noteLiveCombatMirror(partnerId, midBattleMirror);
                 try {
                     if (engine.getCombatUI() != null) {
                         engine.getCombatUI().addMessage(0,
@@ -12491,9 +12528,61 @@ public class CoopNetPump implements EveryFrameScript {
     }
 
     /**
+     * R5-2 M2: whose mirror ships are whose. {@code null} means "the 1:1 path, unchanged" - one
+     * client (or none), so the caller keeps the exact pre-R5 member set the battle bridge built. A
+     * map means several clients: each is resolved from the mirror fleet its join came from, and a
+     * client with nothing to fly simply has no entry.
+     */
+    private java.util.Map<String, java.util.Set<String>> liveCombatMemberIdsByPlayer() {
+        java.util.Set<String> clients = liveCombatSession.clients();
+        if (clients.size() <= 1) {
+            return null;
+        }
+        java.util.Map<String, java.util.Set<String>> byPlayer = new java.util.LinkedHashMap<>();
+        for (String client : clients) {
+            java.util.Set<String> ids = liveCombatMemberIdsOf(client);
+            if (!ids.isEmpty()) {
+                byPlayer.put(client, ids);
+            }
+        }
+        return byPlayer;
+    }
+
+    /** Member ids of one client's mirror fleet: the recorded one, else the fleet's owner tag. */
+    private java.util.Set<String> liveCombatMemberIdsOf(String playerId) {
+        com.fs.starfarer.api.campaign.CampaignFleetAPI mirror = liveCombatMirrorByPlayer.get(playerId);
+        if (mirror == null) {
+            mirror = findPartnerMirrorFleet(playerId);
+        }
+        java.util.Set<String> ids = new java.util.LinkedHashSet<>();
+        try {
+            if (mirror != null && mirror.getFleetData() != null) {
+                for (com.fs.starfarer.api.fleet.FleetMemberAPI member
+                        : mirror.getFleetData().getMembersListCopy()) {
+                    if (member != null && member.getId() != null && !member.getId().isEmpty()) {
+                        ids.add(member.getId());
+                    }
+                }
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // A degraded mock fleet owns nothing it can name; the authority will just not seat it.
+        }
+        return ids;
+    }
+
+    /** Remembers which mirror fleet a client's live-combat seat came from (R5-2 M2). */
+    private void noteLiveCombatMirror(String playerId,
+                                      com.fs.starfarer.api.campaign.CampaignFleetAPI fleet) {
+        if (playerId == null || playerId.isBlank() || fleet == null) {
+            return;
+        }
+        liveCombatMirrorByPlayer.put(playerId.trim(), fleet);
+    }
+
+    /**
      * The live-combat transport. Package-private rather than private so the routing tests can drive
      * it against {@code RecordingNetService}: "addressed" versus "broadcast" is decided right here,
-     * and that decision is the one thing R5-2 M1 has to prove.
+     * and that decision is the one thing R5-2 has to prove.
      */
     coop.combat.live.CoopLiveCombatAuthority.Transport liveCombatTransport() {
         return new coop.combat.live.CoopLiveCombatAuthority.Transport() {
@@ -12623,6 +12712,19 @@ public class CoopNetPump implements EveryFrameScript {
                     coop.combat.live.CoopCombatNetCodec.CombatInit init =
                             coop.combat.live.CoopCombatNetCodec.decodeInit(body);
                     if (init != null) {
+                        // R5-2 M2: an INIT for another pilot is not ours. The authority addresses one
+                        // per client, so this only fires when two battles raced onto the same link;
+                        // taking it would hand us somebody else's seat and ship ids.
+                        String myPlayerId = sessionState.localPlayerId();
+                        if (myPlayerId != null && !myPlayerId.isBlank()
+                                && !init.partnerPlayerId().isBlank()
+                                && !myPlayerId.equals(init.partnerPlayerId())) {
+                            CoopLog.info(CoopNetPump.class,
+                                    "Coop live combat: COMBAT_INIT is for another pilot ("
+                                            + init.partnerPlayerId() + "), ignoring battle="
+                                            + init.battleId());
+                            return;
+                        }
                         // A duplicate INIT used to reset the client and re-arm the launch while the
                         // arena was already live: the next frame deleted every streamed ship as a
                         // "marker" and re-entered startBattle. Ignore it while our arena runs.
@@ -12661,9 +12763,9 @@ public class CoopNetPump implements EveryFrameScript {
                 case COMBAT_PROJ_HIT -> liveCombatSession.enqueueProjHits(
                         coop.combat.live.CoopCombatNetCodec.decodeProjHits(body));
                 case COMBAT_EVENT -> liveCombatSession.enqueueEvent(
-                        coop.combat.live.CoopCombatNetCodec.decodeEvent(body));
+                        coop.combat.live.CoopCombatNetCodec.decodeEvent(body), message.senderId());
                 case COMBAT_INPUT, COMBAT_STATE, COMBAT_MISSILE_STATE, COMBAT_BEAMS ->
-                        handleLiveCombatDatagram(message.type(), body);
+                        handleLiveCombatDatagram(message.type(), message.senderId(), body);
                 default -> {
                 }
             }
@@ -12672,14 +12774,14 @@ public class CoopNetPump implements EveryFrameScript {
         }
     }
 
-    private void handleLiveCombatDatagram(CoopMessages.Type type, String body) {
+    private void handleLiveCombatDatagram(CoopMessages.Type type, String senderId, String body) {
         if (body == null || body.isBlank()) {
             return;
         }
         liveCombatSession.noteRx(type.name());
         try {
             switch (type) {
-                case COMBAT_INPUT -> liveCombatSession.acceptPilotInput(
+                case COMBAT_INPUT -> liveCombatSession.acceptPilotInput(senderId,
                         coop.combat.live.CoopCombatNetCodec.decodeInput(body), clockMillis.getAsLong());
                 case COMBAT_STATE -> liveCombatSession.enqueueState(
                         coop.combat.live.CoopCombatNetCodec.decodeShipState(body));
@@ -12701,6 +12803,7 @@ public class CoopNetPump implements EveryFrameScript {
                 if (liveCombatAuthority != null) liveCombatAuthority.resetState();
                 if (liveCombatClient != null) liveCombatClient.resetState();
                 liveCombatSession.reset();
+                liveCombatMirrorByPlayer.clear();
                 liveCombatClientSawCombatFrame = false;
             }
             return;

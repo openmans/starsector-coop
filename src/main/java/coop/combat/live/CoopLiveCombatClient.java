@@ -819,6 +819,11 @@ public final class CoopLiveCombatClient {
             case CoopCombatNetCodec.EVT_SHIP_RETREATED, CoopCombatNetCodec.EVT_SHIP_REMOVED ->
                     removePuppetShip(engine, ev.argInt1());
             case CoopCombatNetCodec.EVT_PILOT_SWITCH -> {
+                // R5-2 M2: a switch addressed to another pilot is not ours to apply. Unaddressed
+                // (every pre-R5 1:1 frame) still means "the partner", as it always did.
+                if (!session.targetsLocalPlayer(ev.playerId())) {
+                    break;
+                }
                 session.setPilotedShipNetId(ev.argInt1());
                 ShipAPI next = shipsByNetId.get(ev.argInt1());
                 if (next != null) {

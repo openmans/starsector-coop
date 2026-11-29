@@ -34,6 +34,11 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
 
     private final ShipAPI ship;
     private final int shipNetId;
+    /**
+     * R5-2 M2: which client's input stream this AI follows. Null keeps the pre-R5 behaviour of
+     * reading the single partner slot, so the old constructor is still exactly the 1:1 AI.
+     */
+    private final String playerId;
     private final CoopLiveCombatSession session;
     private final LongSupplier clockMillis;
     private final ShipwideAIFlags aiFlags = new ShipwideAIFlags();
@@ -47,8 +52,14 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
 
     public CoopRemotePilotShipAI(ShipAPI ship, int shipNetId,
                                  CoopLiveCombatSession session, LongSupplier clockMillis) {
+        this(ship, shipNetId, null, session, clockMillis);
+    }
+
+    public CoopRemotePilotShipAI(ShipAPI ship, int shipNetId, String playerId,
+                                 CoopLiveCombatSession session, LongSupplier clockMillis) {
         this.ship = Objects.requireNonNull(ship, "ship");
         this.shipNetId = shipNetId;
+        this.playerId = playerId == null || playerId.isBlank() ? null : playerId.trim();
         this.session = Objects.requireNonNull(session, "session");
         this.clockMillis = clockMillis == null ? System::currentTimeMillis : clockMillis;
         this.attachedAtMillis = this.clockMillis.getAsLong();
@@ -62,6 +73,11 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
 
     public int shipNetId() {
         return shipNetId;
+    }
+
+    /** The client whose input stream this AI follows; null for the pre-R5 partner slot. */
+    public String playerId() {
+        return playerId;
     }
 
     public boolean isFallbackTriggered() {
@@ -84,8 +100,12 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
                     "Coop remote pilot resumed after a pause (ship netId=" + shipNetId + ")");
         }
         lastAdvanceAtMillis = now;
-        PilotInput input = session.latestPilotInput();
-        long lastInputAt = session.latestPilotInputAtMillis();
+        // Only this client's stream: another pilot's packet must never time this ship out, keep it
+        // alive, or steer it. Null playerId reads the single partner slot (pre-R5).
+        PilotInput input = playerId == null
+                ? session.latestPilotInput() : session.latestPilotInput(playerId);
+        long lastInputAt = playerId == null
+                ? session.latestPilotInputAtMillis() : session.latestPilotInputAtMillis(playerId);
 
         // Give the client up to 8 seconds on initial spawn to load the combat arena before timing out
         long graceAnchor = Math.max(lastInputAt > 0L ? lastInputAt : attachedAtMillis, resumeAnchorMillis);

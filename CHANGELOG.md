@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.41 (R5-2 M2: two pilots in one live battle)
+
+- **Two guests can fly the same battle at once.** Each client gets its own `COMBAT_INIT` (addressed,
+  with its own seat), its own `EVT_PILOT_SWITCH`, its own input slot, seq and timeout, and the host
+  refuses a `COMBAT_INPUT` that names a hull the sender does not own - so one pilot cannot move the
+  other's ship. A pilot joining after the arena opened gets a late addressed init.
+- **The world stream stays a single broadcast** (states, armor, projectiles, missiles, beams), so a
+  second pilot does not double the bandwidth.
+- **1:1 is untouched, byte for byte**: with one client the init is unaddressed with the old body
+  (`CI|battle-1|18000|16000|Host|guest-1|1`), the pilot switch is the old 11-field frame, and the
+  `playerId` is an optional twelfth field that is a no-op when empty. Existing live-combat tests were
+  not modified and stay green.
+- Tests: 18 new (4 900 total, 0 failures).
+
 ## 0.2.40 (R4: quiet desync detection, Russian player docs; R5: relay holds 2-3 guests)
 
 - **Quiet world desync is detected.** Every 30 s both sides send a deterministic fingerprint of the

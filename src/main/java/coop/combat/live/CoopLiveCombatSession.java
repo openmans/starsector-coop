@@ -52,11 +52,23 @@ public final class CoopLiveCombatSession {
     private boolean clientArenaLaunchRequested;
     private boolean clientArenaActive;
 
-    // Pilot control state
+    // Pilot control state (R5-2 M2: one slot per client; the single 1:1 view is the partner's)
     private int pilotedShipNetId;
-    private PilotInput latestPilotInput;
-    private long latestPilotInputAtMillis;
-    private int lastAcceptedInputSeq = -1;
+    private final Map<String, PilotInput> latestInputByPlayer = new HashMap<>();
+    private final Map<String, Long> latestInputAtMillisByPlayer = new HashMap<>();
+    private final Map<String, Integer> lastAcceptedInputSeqByPlayer = new HashMap<>();
+    /**
+     * Hulls that belong to each client, as the authority discovered them. A client may only steer
+     * one of its own ships; an input that names somebody else's netId is dropped in
+     * {@link #acceptPilotInput(String, PilotInput, long)}.
+     */
+    private final Map<String, Set<Integer>> ownedShipNetIdsByPlayer = new HashMap<>();
+    /**
+     * Client-side identity: the id the authority addresses this side by, taken from
+     * {@code COMBAT_INIT.partnerPlayerId}. Empty on an authority (it addresses others) and in the
+     * pre-R5 1:1 case, where every event is implicitly for the partner.
+     */
+    private String localPlayerId = "";
 
     // Pause synchronization
     /** What actually arrived, by message type. Zeroes are as informative as counts: they say
@@ -150,6 +162,49 @@ public final class CoopLiveCombatSession {
     }
 
     /**
+     * R5-2 M2: arms one more client for the upcoming battle without evicting the ones already
+     * registered. A 1:1 battle passes through here exactly like {@link #armAuthorityForPartner}
+     * (the first client becomes the partner), but a second guest joins the roster instead of
+     * replacing the first, which is what lets one authority serve two pilots.
+     */
+    public synchronized boolean armAuthorityForClient(String playerId, String displayName) {
+        String id = playerId == null ? "" : playerId.trim();
+        if (id.isEmpty()) {
+            return false;
+        }
+        boolean added = clientPlayerIds.add(id);
+        // The 1:1 view must always point at somebody who is actually in this battle: a stale
+        // partner id would send every unaddressed frame to a client that already left.
+        if (partnerPlayerId.isEmpty() || !clientPlayerIds.contains(partnerPlayerId)) {
+            partnerPlayerId = id;
+            partnerDisplayName = displayName == null || displayName.isBlank()
+                    ? "Partner" : displayName.trim();
+        }
+        this.liveCombatRequestedForNextBattle = true;
+        return added;
+    }
+
+    /**
+     * Makes {@code playerId} the 1:1 view of this battle without touching the roster or the arming
+     * latch. Used when the current partner leaves mid-battle and another client is still flying:
+     * the unaddressed frames follow the seat that is actually there.
+     */
+    public synchronized void promotePartner(String playerId, String displayName) {
+        String id = playerId == null ? "" : playerId.trim();
+        if (id.isEmpty()) {
+            return;
+        }
+        this.partnerPlayerId = id;
+        this.partnerDisplayName = displayName == null || displayName.isBlank()
+                ? "Partner" : displayName.trim();
+        // Keep the single 1:1 seat truthful too: it now belongs to this pilot.
+        Integer seat = pilotShipByPlayer.get(id);
+        if (seat != null) {
+            this.pilotedShipNetId = seat;
+        }
+    }
+
+    /**
      * Registers another client for this battle (R5-2 M1). Blank ids are ignored; returns whether the
      * set actually changed, so a repeated {@code JOIN} is not mistaken for a new participant.
      */
@@ -159,8 +214,9 @@ public final class CoopLiveCombatSession {
     }
 
     /**
-     * Forgets a client that left, was kicked, or whose link died, together with the ship it was
-     * assigned to: an id that no longer takes part must not keep a seat in {@link #pilots()}.
+     * Forgets a client that left, was kicked, or whose link died, together with everything that
+     * belonged to it: its pilot seat, its latest input and its hulls. Another client's state is
+     * untouched, which is what lets one pilot leave without interrupting the rest of the battle.
      */
     public synchronized boolean removeClient(String playerId) {
         String id = playerId == null ? "" : playerId.trim();
@@ -168,6 +224,10 @@ public final class CoopLiveCombatSession {
             return false;
         }
         pilotShipByPlayer.remove(id);
+        latestInputByPlayer.remove(id);
+        latestInputAtMillisByPlayer.remove(id);
+        lastAcceptedInputSeqByPlayer.remove(id);
+        ownedShipNetIdsByPlayer.remove(id);
         return clientPlayerIds.remove(id);
     }
 
@@ -195,9 +255,10 @@ public final class CoopLiveCombatSession {
         this.battleId = battleId == null ? "" : battleId.trim();
         this.liveCombatRequestedForNextBattle = false;
         this.pilotedShipNetId = 0;
-        this.latestPilotInput = null;
-        this.latestPilotInputAtMillis = 0L;
-        this.lastAcceptedInputSeq = -1;
+        this.latestInputByPlayer.clear();
+        this.latestInputAtMillisByPlayer.clear();
+        this.lastAcceptedInputSeqByPlayer.clear();
+        this.ownedShipNetIdsByPlayer.clear();
         this.remotePaused = false;
         this.pausedByName = "";
         this.pilotShipByPlayer.clear();
@@ -217,6 +278,10 @@ public final class CoopLiveCombatSession {
         this.clientPlayerIds.clear();
         this.partnerPlayerId = authorityPlayerId == null ? "" : authorityPlayerId.trim();
         this.partnerDisplayName = init.authorityName().isEmpty() ? "Partner" : init.authorityName();
+        // The INIT names the pilot it is for; that is this side's own id, and it is what tells a
+        // foreign PILOT_SWITCH apart from our own. An authority that sent no id leaves it empty,
+        // and every event is then implicitly ours - the pre-R5 behaviour.
+        this.localPlayerId = init.partnerPlayerId();
         this.pendingClientInit = init;
         this.activeClientInit = init;
         this.pilotedShipNetId = init.initialPilotNetId();
@@ -245,8 +310,8 @@ public final class CoopLiveCombatSession {
 
     /**
      * Seats the currently driven ship on the partner's seat and mirrors it into {@link #pilots()}.
-     * The single {@code pilotedShipNetId} is what the 1:1 client reads; the map is what a per-client
-     * assignment (R5-2 M2) will read. Both are written here so neither can drift from the other.
+     * The single {@code pilotedShipNetId} is what the 1:1 client reads; the map is the per-client
+     * view. Both are written here so neither can drift from the other.
      */
     public synchronized void setPilotedShipNetId(int netId) {
         this.pilotedShipNetId = netId;
@@ -259,29 +324,170 @@ public final class CoopLiveCombatSession {
         return pilotedShipNetId;
     }
 
-    public synchronized void acceptPilotInput(PilotInput input, long nowMillis) {
+    /** R5-2 M2: seats one particular client's ship, leaving every other client's seat alone. */
+    public synchronized void setPilotShip(String playerId, int netId) {
+        String id = playerId == null ? "" : playerId.trim();
+        if (id.isEmpty()) {
+            return;
+        }
+        if (netId > 0) {
+            pilotShipByPlayer.put(id, netId);
+        } else {
+            pilotShipByPlayer.remove(id);
+        }
+    }
+
+    /** R5-2 M2: forgets one client's seat without touching anybody else's. */
+    public synchronized void clearPilotShip(String playerId) {
+        String id = playerId == null ? "" : playerId.trim();
+        if (!id.isEmpty()) {
+            pilotShipByPlayer.remove(id);
+        }
+    }
+
+    /** R5-2 M2: records one hull as a client's, as a spawn frame is discovered. */
+    public synchronized void addOwnedShipNetId(String playerId, int netId) {
+        String id = playerId == null ? "" : playerId.trim();
+        if (id.isEmpty() || netId <= 0) {
+            return;
+        }
+        ownedShipNetIdsByPlayer.computeIfAbsent(id, ignored -> new LinkedHashSet<>()).add(netId);
+    }
+
+    /** R5-2 M2: a hull left the engine, so nobody owns it any more. */
+    public synchronized void removeOwnedShipNetId(int netId) {
+        for (Set<Integer> owned : ownedShipNetIdsByPlayer.values()) {
+            owned.remove(netId);
+        }
+    }
+
+    /**
+     * Whether {@code playerId} may steer {@code shipNetId}. Unknown ownership (nothing discovered
+     * for that player yet, or a caller that never registered hulls) is not a reason to drop input:
+     * only a known set that does not contain the ship is a foreign ship.
+     */
+    public synchronized boolean ownsShip(String playerId, int shipNetId) {
+        if (shipNetId <= 0) {
+            return true;
+        }
+        String id = playerId == null ? "" : playerId.trim();
+        Set<Integer> owned = ownedShipNetIdsByPlayer.get(id);
+        return owned == null || owned.isEmpty() || owned.contains(shipNetId);
+    }
+
+    /** Immutable snapshot of one client's hulls; empty when nothing is registered for it. */
+    public synchronized Set<Integer> ownedShipNetIds(String playerId) {
+        Set<Integer> owned = ownedShipNetIdsByPlayer.get(playerId == null ? "" : playerId.trim());
+        return owned == null ? Set.of() : Collections.unmodifiableSet(new LinkedHashSet<>(owned));
+    }
+
+    /**
+     * Accepts one input packet from one named client. This is the authority's gate: a packet from a
+     * client that is not in this battle, or that names a ship somebody else owns, is dropped here
+     * and never reaches an AI. Sequence numbers and liveness are per player, so one pilot's stall
+     * (or stale packet) cannot move, refresh or time out another's ship.
+     */
+    public synchronized void acceptPilotInput(String senderId, PilotInput input, long nowMillis) {
         if (input == null || role != Role.AUTHORITY) {
             return;
         }
         if (!battleId.isEmpty() && !input.battleId().isEmpty() && !battleId.equals(input.battleId())) {
             return;
         }
-        // Accept strictly newer sequence numbers (with wraparound tolerance)
-        if (lastAcceptedInputSeq >= 0 && input.seq() <= lastAcceptedInputSeq
-                && (lastAcceptedInputSeq - input.seq()) < 10000) {
+        String playerId = pilotSlotFor(senderId);
+        if (playerId == null) {
             return;
         }
-        lastAcceptedInputSeq = input.seq();
-        latestPilotInput = input;
-        latestPilotInputAtMillis = nowMillis;
+        if (!ownsShip(playerId, input.shipNetId())) {
+            return;
+        }
+        // Accept strictly newer sequence numbers per player (with wraparound tolerance)
+        int lastSeq = lastAcceptedInputSeqByPlayer.getOrDefault(playerId, -1);
+        if (lastSeq >= 0 && input.seq() <= lastSeq && (lastSeq - input.seq()) < 10000) {
+            return;
+        }
+        lastAcceptedInputSeqByPlayer.put(playerId, input.seq());
+        latestInputByPlayer.put(playerId, input);
+        latestInputAtMillisByPlayer.put(playerId, nowMillis);
     }
 
+    /**
+     * The pre-R5 call: no sender means the partner. A 1:1 battle therefore keeps its exact old
+     * behaviour, including the old tests that never knew a sender id.
+     */
+    public synchronized void acceptPilotInput(PilotInput input, long nowMillis) {
+        acceptPilotInput(partnerPlayerId, input, nowMillis);
+    }
+
+    /**
+     * Maps a wire sender to the pilot slot it feeds, or null when it is not a client of this
+     * battle. With one client (or none) every packet is that client's: the id may arrive as a
+     * sender token rather than the full player id, and 1:1 must not depend on that spelling. With
+     * several, only a registered id is accepted - that is what stops one client steering another's
+     * seat by claiming a different sender.
+     */
+    private String pilotSlotFor(String senderId) {
+        String id = senderId == null ? "" : senderId.trim();
+        if (clientPlayerIds.isEmpty()) {
+            return id.isEmpty() ? partnerPlayerId.trim() : id;
+        }
+        if (id.isEmpty()) {
+            // No sender information: unambiguous with one client (or none), unattributable with
+            // several - and guessing "the partner" would let an unsigned packet steer them.
+            return clientPlayerIds.size() == 1 ? clientPlayerIds.iterator().next() : null;
+        }
+        if (clientPlayerIds.contains(id)) {
+            return id;
+        }
+        return clientPlayerIds.size() == 1 ? clientPlayerIds.iterator().next() : null;
+    }
+
+    /** The latest input accepted from one client, or null while that client has not sent any. */
+    public synchronized PilotInput latestPilotInput(String playerId) {
+        return latestInputByPlayer.get(playerId == null ? "" : playerId.trim());
+    }
+
+    public synchronized long latestPilotInputAtMillis(String playerId) {
+        Long at = latestInputAtMillisByPlayer.get(playerId == null ? "" : playerId.trim());
+        return at == null ? 0L : at;
+    }
+
+    /**
+     * The 1:1 view of the input stream: the partner's latest packet. When no partner is known
+     * (headless tests that drive the authority directly) the anonymous slot is that view, which
+     * is exactly what the pre-R5 single slot meant.
+     */
     public synchronized PilotInput latestPilotInput() {
-        return latestPilotInput;
+        PilotInput partnerInput = latestInputByPlayer.get(partnerPlayerId.trim());
+        return partnerInput != null ? partnerInput : latestInputByPlayer.get("");
     }
 
     public synchronized long latestPilotInputAtMillis() {
-        return latestPilotInputAtMillis;
+        Long partnerAt = latestInputAtMillisByPlayer.get(partnerPlayerId.trim());
+        if (partnerAt != null) {
+            return partnerAt;
+        }
+        Long anonymous = latestInputAtMillisByPlayer.get("");
+        return anonymous == null ? 0L : anonymous;
+    }
+
+    /** R5-2 M2: the id the authority addresses this client by; empty on an authority. */
+    public synchronized String localPlayerId() {
+        return localPlayerId;
+    }
+
+    /**
+     * Whether an event's {@code playerId} is this side's business. An unaddressed event (pre-R5,
+     * and every 1:1 frame) is for whoever is here; a client that does not know its own id yet also
+     * accepts, because guessing "not mine" would freeze its arena.
+     */
+    public synchronized boolean targetsLocalPlayer(String eventPlayerId) {
+        String target = eventPlayerId == null ? "" : eventPlayerId.trim();
+        if (target.isEmpty()) {
+            return true;
+        }
+        String own = localPlayerId == null ? "" : localPlayerId.trim();
+        return own.isEmpty() || own.equals(target);
     }
 
     public synchronized void setRemotePaused(boolean paused, String byName) {
@@ -370,8 +576,37 @@ public final class CoopLiveCombatSession {
     }
 
     public synchronized void enqueueEvent(CombatEvent event) {
+        enqueueEvent(event, "");
+    }
+
+    /**
+     * R5-2 M2: stores an event together with the client that sent it. On an authority that serves
+     * more than one client the sender becomes the event's {@code playerId}, so a pilot-switch
+     * request moves that client's seat and nobody else's. A 1:1 battle is left exactly as it was:
+     * the frame carries no player, and the authority reads the partner.
+     */
+    public synchronized void enqueueEvent(CombatEvent event, String senderId) {
         if (event == null || !matchesActiveBattle(event.battleId())) {
             return;
+        }
+        if (role == Role.AUTHORITY && !event.playerId().isEmpty()) {
+            // Already addressed (authority-to-client traffic replayed here): keep it as it is.
+            offerBounded(authorityInboundEvents, event, MAX_BUFFERED_TCP);
+            return;
+        }
+        if (role == Role.AUTHORITY && clientPlayerIds.size() > 1) {
+            String sender = senderId == null ? "" : senderId.trim();
+            if (!sender.isEmpty()) {
+                if (clientPlayerIds.contains(sender)) {
+                    offerBounded(authorityInboundEvents, event.withPlayerId(sender), MAX_BUFFERED_TCP);
+                    return;
+                }
+                // Somebody who is not flying in this battle has no seat to move. A pause from a
+                // connected non-pilot is still honoured; a pilot switch from one is not.
+                if (CoopCombatNetCodec.EVT_PILOT_SWITCH.equals(event.kind())) {
+                    return;
+                }
+            }
         }
         if (role == Role.AUTHORITY) {
             offerBounded(authorityInboundEvents, event, MAX_BUFFERED_TCP);
@@ -397,13 +632,15 @@ public final class CoopLiveCombatSession {
         clientArenaLaunchRequested = false;
         clientArenaActive = false;
         pilotedShipNetId = 0;
-        latestPilotInput = null;
-        latestPilotInputAtMillis = 0L;
-        lastAcceptedInputSeq = -1;
+        latestInputByPlayer.clear();
+        latestInputAtMillisByPlayer.clear();
+        lastAcceptedInputSeqByPlayer.clear();
+        ownedShipNetIdsByPlayer.clear();
         remotePaused = false;
         pausedByName = "";
         pilotShipByPlayer.clear();
         clientPlayerIds.clear();
+        localPlayerId = "";
         clearQueuesLocked();
     }
 

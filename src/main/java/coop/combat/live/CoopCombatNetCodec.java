@@ -199,12 +199,33 @@ public final class CoopCombatNetCodec {
         }
     }
 
+    /**
+     * One reliable combat event. {@code playerId} (R5-2 M2) names the pilot the event belongs to:
+     * the addressee of an authority-to-client frame, or the author of a client-to-authority request.
+     * It is the optional 12th wire field, so an event that names nobody is byte-for-byte the pre-R5
+     * frame - which is exactly the 1:1 case.
+     */
     public record CombatEvent(String battleId, String kind, int argInt1, int argInt2,
-                              float f1, float f2, float f3, float f4, float f5, String text) {
+                              float f1, float f2, float f3, float f4, float f5, String text,
+                              String playerId) {
         public CombatEvent {
             battleId = safe(battleId);
             kind = safe(kind);
             text = safe(text);
+            playerId = safe(playerId);
+        }
+
+        /** Pre-R5 shape: an event addressed to (or sent by) nobody in particular. */
+        public CombatEvent(String battleId, String kind, int argInt1, int argInt2,
+                           float f1, float f2, float f3, float f4, float f5, String text) {
+            this(battleId, kind, argInt1, argInt2, f1, f2, f3, f4, f5, text, "");
+        }
+
+        /** The same event with a subject player; blank input (or the same id) returns {@code this}. */
+        public CombatEvent withPlayerId(String playerId) {
+            String id = safe(playerId);
+            return id.isEmpty() || id.equals(this.playerId()) ? this
+                    : new CombatEvent(battleId, kind, argInt1, argInt2, f1, f2, f3, f4, f5, text, id);
         }
     }
 
@@ -845,12 +866,15 @@ public final class CoopCombatNetCodec {
     // ---- COMBAT_EVENT ---------------------------------------------------------------------------
 
     public static String encodeEvent(CombatEvent e) {
-        return "CE|" + CoopDelimited.field(e.battleId()) + '|'
+        String body = "CE|" + CoopDelimited.field(e.battleId()) + '|'
                 + CoopDelimited.field(e.kind()) + '|'
                 + e.argInt1() + '|' + e.argInt2() + '|'
                 + fmtF(e.f1()) + '|' + fmtF(e.f2()) + '|'
                 + fmtF(e.f3()) + '|' + fmtF(e.f4()) + '|'
                 + fmtF(e.f5()) + '|' + CoopDelimited.field(e.text());
+        // The subject player is appended only when there is one: an unaddressed event keeps the
+        // exact 11-field pre-R5 body, which is the whole 1:1 invariant.
+        return e.playerId().isEmpty() ? body : body + '|' + CoopDelimited.field(e.playerId());
     }
 
     public static CombatEvent decodeEvent(String body) {
@@ -866,7 +890,8 @@ public final class CoopCombatNetCodec {
                 parseInt(f.get(3), 0), parseInt(f.get(4), 0),
                 parseFloat(f.get(5), 0f), parseFloat(f.get(6), 0f),
                 parseFloat(f.get(7), 0f), parseFloat(f.get(8), 0f),
-                parseFloat(f.get(9), 0f), f.get(10));
+                parseFloat(f.get(9), 0f), f.get(10),
+                f.size() >= 12 ? f.get(11) : "");
     }
 
     // ---- Helpers --------------------------------------------------------------------------------
