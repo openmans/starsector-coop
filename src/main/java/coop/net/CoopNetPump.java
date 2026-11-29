@@ -671,6 +671,21 @@ public class CoopNetPump implements EveryFrameScript {
      */
     private final java.util.Map<String, com.fs.starfarer.api.campaign.BattleAPI>
             lastOfferedBattleByPlayer = new java.util.LinkedHashMap<>();
+    /**
+     * Host side drop-in: when the next attempt to put a partner mirror's hulls into the local
+     * simulation is allowed. Once a second, never once a frame — the spawn itself is idempotent, but
+     * walking the reserves and the location on every 60 Hz frame is not free.
+     */
+    static final long MIRROR_DEPLOY_RETRY_MILLIS = 1000L;
+    private long nextMirrorDeployAtMillis;
+    /** One INFO line per battle saying what the first deploy attempt saw, so a silent no-op shows. */
+    private boolean mirrorDeployAttemptLogged;
+    /**
+     * The invitation the local player last answered. An {@code ALLY_JOIN_RESULT} quoting a different
+     * offer is a leftover from an earlier battle and must not close the current prompt or overwrite
+     * the line the player is reading.
+     */
+    private String lastAllyJoinOfferId = "";
     private coop.trade.CoopTradeSession activeTradeSession;
     /**
      * The engine half of {@link #activeTradeSession}: validates and applies this client's side and
@@ -1132,6 +1147,12 @@ public class CoopNetPump implements EveryFrameScript {
                                                String battleId,
                                                java.util.Set<String> partnerMemberIds,
                                                long nowMillis) {
+                // Drop-in deployment, before the live-combat role gate: a partner that accepted a
+                // pre-battle invitation has to exist in THIS simulation whether or not it also
+                // armed live piloting (tactical and AI reinforcement never arm it). Vanilla's
+                // battle.join() does not deploy an allied mirror fleet, so without this the fight
+                // runs with the owner's ships only and the authority finds nothing to seat.
+                ensurePartnerMirrorsSpawned(engine, nowMillis);
                 if (liveCombatSession.role() != coop.combat.live.CoopLiveCombatSession.Role.AUTHORITY) {
                     if (!liveCombatSession.isAuthorityArmed()) {
                         return;
@@ -1262,7 +1283,7 @@ public class CoopNetPump implements EveryFrameScript {
         // static handle is how it reaches this pump's feed. Newest pump wins, exactly like the save
         // checkpoint above — a game load replaces the previous session's feed.
         this.intelFeed.setTacticalMapHook(battleBridge::isRemoteBattleActive,
-                this::requestTacticalMapDialog);
+                () -> requestTacticalMapDialog());
         this.intelFeed.setCommsHooks(this::requestChatDialog,
                 (java.util.function.Consumer<String>) this::requestTradeDialog);
         this.intelFeed.setDialogSpectatorHook(this::isDialogSpectatorRejoinAvailable,
@@ -3957,6 +3978,40 @@ public class CoopNetPump implements EveryFrameScript {
      * is by definition one this code did not anticipate, and an every-frame stack trace at 60 Hz is
      * how a log file becomes a gigabyte.
      */
+
+    /**
+     * Drops a {@code BattleAPI} the player fleet still references but is not a participant of.
+     *
+     * <p>Vanilla keeps the reference after a battle ends or after a battle the player only watched,
+     * and {@code CampaignState.startBattle} then builds its context from
+     * {@code battle.getPlayerCombined()} - null for a battle with no player side - and dereferences
+     * the resulting null field immediately. Detaching here is the only place in our code that can see
+     * the stale reference before the player's next engage reads it.
+     */
+    private void sanitizePlayerBattleAttachment() {
+        try {
+            com.fs.starfarer.api.campaign.SectorAPI sector =
+                    com.fs.starfarer.api.Global.getSector();
+            com.fs.starfarer.api.campaign.CampaignFleetAPI player =
+                    sector == null ? null : sector.getPlayerFleet();
+            com.fs.starfarer.api.campaign.BattleAPI battle =
+                    player == null ? null : player.getBattle();
+            if (!isStalePlayerBattle(battle == null, battle == null || battle.isPlayerInvolved())) {
+                return;
+            }
+            player.setBattle(null);
+            CoopLog.info(CoopNetPump.class, "Coop detached a battle the player is not part of;"
+                    + " vanilla startBattle would have crashed on it");
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop could not detach a stale player battle", ex);
+        }
+    }
+
+    /** True only for a battle that exists and that the player is not on a side of. */
+    static boolean isStalePlayerBattle(boolean battleAbsent, boolean playerInvolved) {
+        return !battleAbsent && !playerInvolved;
+    }
+
     private void noteFrameFailure(Throwable ex) {
         frameFailureCount++;
         long now = clockMillis.getAsLong();
@@ -3974,6 +4029,13 @@ public class CoopNetPump implements EveryFrameScript {
     }
 
     private void advanceFrame(float amount) {
+        // A battle object the player fleet still points at but is not part of crashes vanilla's
+        // CampaignState.startBattle: it assigns `playerFleetForBattle = context.getPlayerFleet()` and
+        // dereferences it on the next instruction, and the context's player side is
+        // `battle.getPlayerCombined()`, which is null for a battle the player never joined. The
+        // 2026-11-29 smoke hit exactly that NullPointerException on the first engage after a drop-in
+        // session, so the attachment is cleaned before anything else can read it.
+        sanitizePlayerBattleAttachment();
         // net-fix-3: the transport's inbound frame and byte budgets are per campaign frame, and this
         // is the one call per frame that opens them. First, before any flushOutbound() below.
         service.beginFrame();
@@ -5516,7 +5578,9 @@ public class CoopNetPump implements EveryFrameScript {
                  RELIABLE_ACK -> true;
             // Scoped to the connection the drop edge just tore down, or to state it just reset.
             case STORM_CONTROL, TRADE_SYNC,
-                 ALLY_JOIN_OFFER, ALLY_JOIN_REPLY, DIALOG_SYNC, DIALOG_VOTE,
+                 // ALLY_JOIN_RESULT is the verdict on one prompt about one battle; like the reply it
+                 // answers, replaying it on the next socket describes a fight that has moved on.
+                 ALLY_JOIN_OFFER, ALLY_JOIN_REPLY, ALLY_JOIN_RESULT, DIALOG_SYNC, DIALOG_VOTE,
                  COMBAT_INIT, COMBAT_SPAWN, COMBAT_STATE, COMBAT_INPUT, COMBAT_ARMOR_DELTA,
                  COMBAT_PROJ_SPAWN, COMBAT_PROJ_HIT, COMBAT_MISSILE_STATE, COMBAT_BEAMS, COMBAT_EVENT,
                  INTERACTION_CLAIM, INTERACTION_ACCEPT, INTERACTION_REJECT, INTERACTION_RELEASE,
@@ -6352,6 +6416,7 @@ public class CoopNetPump implements EveryFrameScript {
             case CHAT_MSG -> handleChatMsg(message);
             case ALLY_JOIN_OFFER -> handleAllyJoinOffer(message);
             case ALLY_JOIN_REPLY -> handleAllyJoinReply(message);
+            case ALLY_JOIN_RESULT -> handleAllyJoinResult(message);
             case DIALOG_SYNC -> handleDialogSync(message);
             case DIALOG_VOTE -> handleDialogVote(message);
             case COMBAT_INIT, COMBAT_SPAWN, COMBAT_STATE, COMBAT_INPUT, COMBAT_ARMOR_DELTA,
@@ -11287,7 +11352,7 @@ public class CoopNetPump implements EveryFrameScript {
     }
 
     /** Host or guest: nearby partner offers to reinforce a battle within {@code coop.allyJoinRange}. */
-    private void handleAllyJoinOffer(CoopMessages.Message message) {
+    void handleAllyJoinOffer(CoopMessages.Message message) {
         if (droppedBeforeTheSession(message.type())) {
             return;
         }
@@ -11320,6 +11385,7 @@ public class CoopNetPump implements EveryFrameScript {
                                          coop.combat.CoopAllyReinforceCoordinator.JoinChoice choice) {
         allyJoinDialogs.close();
         allyReinforce.noteLocalChoice(choice);
+        lastAllyJoinOfferId = offer.offerId();
         String localId = sessionState.localPlayerId();
         coop.combat.CoopAllyReinforceCoordinator.JoinReply reply =
                 new coop.combat.CoopAllyReinforceCoordinator.JoinReply(offer.offerId(), localId, choice);
@@ -11349,24 +11415,41 @@ public class CoopNetPump implements EveryFrameScript {
         }
     }
 
-    /** Fighting side receives the partner's choice and pulls their mirror into the battle if accepted. */
+    /**
+     * Fighting side receives the partner's choice and pulls their mirror into the battle if accepted.
+     *
+     * <p><b>Every path answers.</b> The three refusals this used to take silently ({@code battle ==
+     * null} because the fight had ended, no mirror in the location, {@code join} refused) now send an
+     * {@code ALLY_JOIN_RESULT} naming the reason, and the success path sends {@code JOINED} with the
+     * number of ships. The guest had already told its own player "joining ...", so silence was
+     * indistinguishable from a join still travelling — and with the drop-in bug on top of it, it
+     * stayed that way for the whole battle.
+     */
     void handleAllyJoinReply(CoopMessages.Message message) {
         if (droppedBeforeTheSession(message.type())) {
             return;
         }
+        String partnerId = "";
+        String offerId = "";
         try {
             coop.combat.CoopAllyReinforceCoordinator.JoinReply reply =
                     coop.combat.CoopAllyReinforceCoordinator.decodeReply(CoopMessages.parseBody(message));
             if (reply == null) {
                 return;
             }
-            String partnerId = reply.partnerPlayerId().isEmpty()
+            offerId = reply.offerId();
+            partnerId = reply.partnerPlayerId().isEmpty()
                     ? (message.senderId() == null ? sessionState.remotePlayerId() : message.senderId())
                     : reply.partnerPlayerId();
             // R5-2 M3: the offer ledger is keyed by (replier, offer), so a reply can only retire
             // the invitation addressed to its sender.
             allyReinforce.consumeOutgoingOffer(partnerId, reply.offerId());
             if (!reply.choice().joinsBattle()) {
+                CoopLog.info(CoopNetPump.class, "Coop ALLY_JOIN_REPLY offer=" + offerId + " from "
+                        + describeAlly(partnerId) + ": declined; answering DECLINED");
+                sendAllyJoinResult(partnerId, offerId,
+                        coop.combat.CoopAllyReinforceCoordinator.JoinOutcome.DECLINED,
+                        "the invitation was declined");
                 coop.ui.CoopFeed.post("Co-op: partner declined to join this battle.",
                         null, coop.ui.CoopFeed.Severity.INFO);
                 return;
@@ -11376,6 +11459,16 @@ public class CoopNetPump implements EveryFrameScript {
                     sector == null ? null : sector.getPlayerFleet();
             com.fs.starfarer.api.campaign.BattleAPI battle = player == null ? null : player.getBattle();
             if (battle == null || player.getContainingLocation() == null) {
+                String detail = battle == null
+                        ? "no battle is running on this side any more"
+                        : "this side has no current location for the fight";
+                CoopLog.info(CoopNetPump.class, "Coop ALLY_JOIN_REPLY offer=" + offerId + " from "
+                        + describeAlly(partnerId) + ": " + detail + "; answering NO_BATTLE");
+                sendAllyJoinResult(partnerId, offerId,
+                        coop.combat.CoopAllyReinforceCoordinator.JoinOutcome.NO_BATTLE, detail);
+                coop.ui.CoopFeed.post("Co-op: " + displayNameFor(partnerId)
+                                + " accepted, but this battle is already over.",
+                        null, coop.ui.CoopFeed.Severity.INFO);
                 return;
             }
             // R5-2 M3: the replier's OWN mirror, not the first player-mirror in the location. The
@@ -11383,13 +11476,27 @@ public class CoopNetPump implements EveryFrameScript {
             // guest's fleet again and its own ships never entered the fight.
             CampaignFleetAPI mirror = findPartnerMirrorFleet(partnerId);
             if (mirror == null) {
-                CoopLog.info(CoopNetPump.class, "Coop ALLY_JOIN_REPLY for " + partnerId
-                        + " has no mirror fleet in this location; nobody joins");
+                String detail = "no mirror fleet for you is in this system";
+                CoopLog.info(CoopNetPump.class, "Coop ALLY_JOIN_REPLY offer=" + offerId
+                        + " for " + describeAlly(partnerId) + ": " + detail
+                        + "; answering NO_MIRROR");
+                sendAllyJoinResult(partnerId, offerId,
+                        coop.combat.CoopAllyReinforceCoordinator.JoinOutcome.NO_MIRROR, detail);
+                coop.ui.CoopFeed.post("Co-op: " + displayNameFor(partnerId)
+                                + " accepted, but their mirror fleet is not in this system.",
+                        null, coop.ui.CoopFeed.Severity.IMPORTANT);
                 return;
             }
             if (!coop.combat.CoopAllyReinforceCoordinator.joinMirrorIntoBattle(battle, mirror)) {
-                CoopLog.info(CoopNetPump.class, "Coop ALLY_JOIN_REPLY could not pull mirror "
-                        + mirror.getName() + " into the battle for " + partnerId);
+                String detail = mirror.getName() + " could not be pulled into the battle";
+                CoopLog.info(CoopNetPump.class, "Coop ALLY_JOIN_REPLY offer=" + offerId
+                        + " could not pull mirror " + mirror.getName() + " into the battle for "
+                        + describeAlly(partnerId) + "; answering JOIN_FAILED");
+                sendAllyJoinResult(partnerId, offerId,
+                        coop.combat.CoopAllyReinforceCoordinator.JoinOutcome.JOIN_FAILED, detail);
+                coop.ui.CoopFeed.post("Co-op: " + mirror.getName()
+                                + " could not join your battle (already engaged elsewhere).",
+                        null, coop.ui.CoopFeed.Severity.IMPORTANT);
                 return;
             }
             // The live-combat authority needs to know which side-0 ships belong to THIS player.
@@ -11399,11 +11506,203 @@ public class CoopNetPump implements EveryFrameScript {
                 liveCombatSession.armAuthorityForClient(partnerId,
                         sessionState.guestDisplayName(partnerId));
             }
+            int ships = mirrorShipCount(mirror);
+            // The hulls themselves go in on the first authority combat frame (and every second
+            // after, until they are all present) — see ensurePartnerMirrorsSpawned. Nothing here
+            // can spawn into an engine that does not exist yet.
+            sendAllyJoinResult(partnerId, offerId,
+                    coop.combat.CoopAllyReinforceCoordinator.JoinOutcome.JOINED,
+                    String.valueOf(ships));
             coop.ui.CoopFeed.post("Co-op: " + mirror.getName() + " joined your battle ("
-                            + reply.choice().name() + ")!",
+                            + reply.choice().name() + ", " + ships + " ship(s))!",
                     null, coop.ui.CoopFeed.Severity.IMPORTANT);
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopNetPump.class, "Failed to handle ALLY_JOIN_REPLY", ex);
+            // A handler that threw is still a refusal the guest must not be left guessing about.
+            sendAllyJoinResult(partnerId, offerId,
+                    coop.combat.CoopAllyReinforceCoordinator.JoinOutcome.JOIN_FAILED,
+                    "the fighting side failed to process the join");
+        }
+    }
+
+    /**
+     * Guest side: what the fighting side actually did with the invitation this player accepted. The
+     * local line said "joining ..." when the choice was made, so this is what turns it into an
+     * outcome — including the two cases that used to be silence: the battle ended before the reply
+     * landed, and the mirror could not be pulled in.
+     *
+     * <p>Package-private and driven directly by tests, exactly like {@link #handleAllyJoinReply}.
+     */
+    void handleAllyJoinResult(CoopMessages.Message message) {
+        if (droppedBeforeTheSession(message.type())) {
+            return;
+        }
+        try {
+            coop.combat.CoopAllyReinforceCoordinator.JoinResult result =
+                    coop.combat.CoopAllyReinforceCoordinator.decodeResult(CoopMessages.parseBody(message));
+            if (result == null) {
+                return;
+            }
+            if (!result.offerId().isEmpty() && !lastAllyJoinOfferId.isEmpty()
+                    && !result.offerId().equals(lastAllyJoinOfferId)) {
+                CoopLog.info(CoopNetPump.class, "Coop ALLY_JOIN_RESULT for offer " + result.offerId()
+                        + " ignored: this player answered " + lastAllyJoinOfferId
+                        + " (a leftover from an earlier battle)");
+                return;
+            }
+            String fighter = displayNameFor(message.senderId());
+            CoopLog.info(CoopNetPump.class, "Coop ALLY_JOIN_RESULT offer=" + result.offerId()
+                    + " outcome=" + result.outcome() + " detail=" + result.detail()
+                    + " from " + describeAlly(message.senderId()));
+            switch (result.outcome()) {
+                case JOINED -> {
+                    int ships = parseCountOrZero(result.detail());
+                    String en = ships > 0
+                            ? "Co-op: fleet is in the fight (" + ships + " ship(s))."
+                            : "Co-op: fleet is in the fight.";
+                    String ru = ships > 0
+                            ? "Кооп: флот в бою (" + ships + " кораблей)."
+                            : "Кооп: флот в бою.";
+                    coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(en, ru),
+                            null, coop.ui.CoopFeed.Severity.IMPORTANT);
+                }
+                case NO_BATTLE -> {
+                    coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                                    "Co-op: " + fighter + "'s battle is already over — nothing to join.",
+                                    "Кооп: бой " + fighter + " уже кончился — входить некуда."),
+                            null, coop.ui.CoopFeed.Severity.IMPORTANT);
+                    // The prompt, if it is somehow still up, is now lying about the state.
+                    if (allyJoinDialogs.isRequested()) {
+                        allyJoinDialogs.close();
+                    }
+                }
+                case NO_MIRROR -> coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                                "Co-op: your mirror fleet was not found in " + fighter + "'s system.",
+                                "Кооп: ваш зеркальный флот не найден в системе " + fighter + "."),
+                        null, coop.ui.CoopFeed.Severity.IMPORTANT);
+                case JOIN_FAILED -> coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                                "Co-op: your fleet could not join " + fighter + "'s battle"
+                                        + (result.detail().isEmpty() ? "" : " (" + result.detail() + ")") + ".",
+                                "Кооп: ваш флот не смог войти в бой " + fighter
+                                        + (result.detail().isEmpty() ? "" : " (" + result.detail() + ")") + "."),
+                        null, coop.ui.CoopFeed.Severity.IMPORTANT);
+                case DECLINED -> coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                                "Co-op: " + fighter + " noted that you are staying out of this battle.",
+                                "Кооп: " + fighter + " учёл, что вы не участвуете в этом бою."),
+                        null, coop.ui.CoopFeed.Severity.INFO);
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Failed to handle ALLY_JOIN_RESULT", ex);
+        }
+    }
+
+    /** Host side: one answer to one accepted invitation, unicast to its player when we can address it. */
+    private void sendAllyJoinResult(String partnerId, String offerId,
+                                    coop.combat.CoopAllyReinforceCoordinator.JoinOutcome outcome,
+                                    String detail) {
+        try {
+            CoopMessages.Message result = CoopMessages.allyJoinResult(
+                    sessionState.sessionId(), service.nextSeq(), clockMillis.getAsLong(),
+                    coop.combat.CoopAllyReinforceCoordinator.encodeResult(
+                            new coop.combat.CoopAllyReinforceCoordinator.JoinResult(
+                                    offerId, outcome, detail)));
+            if (service.role() == CoopConnectionRole.HOST
+                    && partnerId != null && !partnerId.isBlank()) {
+                service.sendTo(partnerId, result);
+            } else {
+                service.send(result);
+            }
+            service.flushOutbound();
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class,
+                    "Co-op could not send ALLY_JOIN_RESULT (" + outcome + ")", ex);
+        }
+    }
+
+    /** "player=guest-a", or "the partner" when there is no id to name. */
+    private static String describeAlly(String playerId) {
+        return playerId == null || playerId.isBlank() ? "the partner" : "player=" + playerId;
+    }
+
+    /** Ships in a mirror fleet, mothballed hulls excluded; 0 when the roster cannot be read. */
+    private static int mirrorShipCount(CampaignFleetAPI mirror) {
+        int count = 0;
+        try {
+            if (mirror == null || mirror.getFleetData() == null
+                    || mirror.getFleetData().getMembersListCopy() == null) {
+                return 0;
+            }
+            for (com.fs.starfarer.api.fleet.FleetMemberAPI member
+                    : mirror.getFleetData().getMembersListCopy()) {
+                if (member != null && !member.isMothballed()) {
+                    count++;
+                }
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // diagnostic/cosmetic only
+        }
+        return count;
+    }
+
+    private static int parseCountOrZero(String raw) {
+        try {
+            return Math.max(0, Integer.parseInt(raw == null ? "" : raw.trim()));
+        } catch (NumberFormatException ex) {
+            return 0;
+        }
+    }
+
+    /**
+     * Host side drop-in: makes every joining partner's mirrored ships exist in this engine.
+     *
+     * <p>Called on every authority combat frame and gated inside: the spawn is idempotent (hull ids
+     * already in {@code engine.getShips()} are skipped), so the only thing that keeps repeating is
+     * the decision, and that runs at most once a second and only while something is still missing or
+     * no client has a pilot seat at all. Package-private so the pump test can drive it without a
+     * live combat engine.
+     *
+     * @return how many ships this call spawned across all owners
+     */
+    int ensurePartnerMirrorsSpawned(com.fs.starfarer.api.combat.CombatEngineAPI engine, long nowMillis) {
+        if (engine == null) {
+            return 0;
+        }
+        try {
+            java.util.List<String> owners = coop.combat.CoopBattleBridge.mirrorDeployTargets(
+                    liveCombatSession.clients());
+            boolean anyMissing = false;
+            int missingTotal = 0;
+            for (String owner : owners) {
+                int missing = coop.combat.CoopBattleBridge
+                        .missingPartnerMirrorMemberIds(engine, owner).size();
+                if (missing > 0) {
+                    anyMissing = true;
+                    missingTotal += missing;
+                }
+            }
+            boolean pilotsEmpty = liveCombatSession.pilots().isEmpty();
+            if (!mirrorDeployAttemptLogged && (anyMissing || pilotsEmpty)) {
+                mirrorDeployAttemptLogged = true;
+                CoopLog.info(CoopNetPump.class, "Co-op drop-in: authority frame with pilots="
+                        + liveCombatSession.pilots() + " clients=" + liveCombatSession.clients()
+                        + " owners=" + owners + " missingMirrorShips=" + missingTotal
+                        + (anyMissing ? "" : " (every mirror hull is already in the engine)"));
+            }
+            if (!anyMissing && !pilotsEmpty) {
+                return 0;
+            }
+            if (nowMillis < nextMirrorDeployAtMillis) {
+                return 0;
+            }
+            nextMirrorDeployAtMillis = nowMillis + MIRROR_DEPLOY_RETRY_MILLIS;
+            int spawned = 0;
+            for (String owner : owners) {
+                spawned += coop.combat.CoopBattleBridge.deployPartnerMirrorIfMissing(engine, owner);
+            }
+            return spawned;
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Co-op drop-in deployment failed", ex);
+            return 0;
         }
     }
 
@@ -11439,22 +11738,11 @@ public class CoopNetPump implements EveryFrameScript {
             if (midBattleMirror != null) {
                 coop.combat.CoopBattleBridge.notePartnerMirrorFleet(partnerId, midBattleMirror);
             }
-            // Check whether partner's allied ships are already deployed in this battle
-            boolean hasAlliedShip = false;
-            java.util.List<com.fs.starfarer.api.combat.ShipAPI> existing = engine.getShips();
-            if (existing != null) {
-                for (com.fs.starfarer.api.combat.ShipAPI s : existing) {
-                    if (s != null && s.getOwner() == 0 && s.isAlly() && !s.isFighter()) {
-                        hasAlliedShip = true;
-                        break;
-                    }
-                }
-            }
-
-            // If fighter entered combat before partner clicked Join, hot-deploy partner's mirror ships now
-            if (!hasAlliedShip) {
-                hotDeployPartnerMirrorIntoCombat(engine, partnerId);
-            }
+            // If the fighter entered combat before the partner clicked Join, put the partner's
+            // mirrored hulls into this engine now. Idempotent: a hull that is already in the sim is
+            // skipped, and this used to be skipped entirely whenever any allied ship existed — which
+            // is always, because the owner's own fleet is allied too.
+            int deployed = coop.combat.CoopBattleBridge.deployPartnerMirrorIfMissing(engine, partnerId);
 
             if (reply.choice() == coop.combat.CoopAllyReinforceCoordinator.JoinChoice.JOIN_LIVE_COMBAT) {
                 liveCombatSession.armAuthorityForClient(partnerId, partnerName);
@@ -11469,6 +11757,11 @@ public class CoopNetPump implements EveryFrameScript {
                 } catch (RuntimeException | LinkageError ignored) {
                 }
             }
+            // The pre-battle handler cannot answer a mid-battle join (it runs on campaign frames),
+            // so the answer is produced here: the guest is still sitting on its "joining ..." line.
+            sendAllyJoinResult(partnerId, reply.offerId(),
+                    coop.combat.CoopAllyReinforceCoordinator.JoinOutcome.JOINED,
+                    String.valueOf(deployed));
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopNetPump.class, "Failed to handle mid-battle ALLY_JOIN_REPLY", ex);
         }
@@ -11499,46 +11792,6 @@ public class CoopNetPump implements EveryFrameScript {
             return null;
         }
         return null;
-    }
-
-    private void hotDeployPartnerMirrorIntoCombat(com.fs.starfarer.api.combat.CombatEngineAPI engine,
-                                                  String partnerId) {
-        try {
-            CampaignFleetAPI partnerMirror = findPartnerMirrorFleet(partnerId);
-            if (partnerMirror == null || partnerMirror.getFleetData() == null) {
-                return;
-            }
-            com.fs.starfarer.api.combat.CombatFleetManagerAPI fm = engine.getFleetManager(0);
-            if (fm == null) {
-                return;
-            }
-            java.util.List<com.fs.starfarer.api.fleet.FleetMemberAPI> members =
-                    partnerMirror.getFleetData().getMembersListCopy();
-            if (members == null || members.isEmpty()) {
-                return;
-            }
-            float spawnY = -(engine.getMapHeight() * 0.42f);
-            int deployed = 0;
-            for (com.fs.starfarer.api.fleet.FleetMemberAPI member : members) {
-                if (member == null || member.isMothballed()) {
-                    continue;
-                }
-                if (deployed >= 10) {
-                    break;
-                }
-                float spawnX = (deployed - 2) * 320f;
-                com.fs.starfarer.api.combat.ShipAPI spawned = fm.spawnFleetMember(
-                        member, new org.lwjgl.util.vector.Vector2f(spawnX, spawnY), 90f, 0f);
-                if (spawned != null) {
-                    spawned.setAlly(true);
-                    deployed++;
-                }
-            }
-            CoopLog.info(CoopNetPump.class, "Coop hot-deployed " + deployed
-                    + " partner mirror ship(s) into ongoing combat for partnerId=" + partnerId);
-        } catch (RuntimeException | LinkageError ex) {
-            CoopLog.warn(CoopNetPump.class, "Could not hot-deploy partner ships into ongoing combat", ex);
-        }
     }
 
     /** Bidirectional in-game co-op text chat message (host relays to other guests). */
@@ -12293,10 +12546,28 @@ public class CoopNetPump implements EveryFrameScript {
         markDialogs.tick();
     }
 
-    /** Phase 22: opens the opt-in tactical map dialog while a partner battle is active. */
-    private void requestTacticalMapDialog() {
-        if (!battleBridge.isRemoteBattleActive() || !tacticalMapMayRequest()) {
-            return;
+    /**
+     * Phase 22: opens the opt-in tactical map dialog while a partner battle is active.
+     *
+     * <p>Returns whether the request actually reached the dialog arbiter. The one-shot "open the map
+     * when combat starts" latch is consumed by the caller only on {@code true} — it used to be
+     * consumed first, so a request refused by the arbiter (an ally-join prompt or a higher-ranked
+     * dialog on screen) burned the latch and the tactical joiner never got a map at all.
+     */
+    private boolean requestTacticalMapDialog() {
+        if (!battleBridge.isRemoteBattleActive()) {
+            CoopLog.info(CoopNetPump.class,
+                    "Co-op tactical map not opened: no partner battle is running");
+            return false;
+        }
+        if (!tacticalMapMayRequest()) {
+            CoopLog.info(CoopNetPump.class,
+                    "Co-op tactical map not opened: another coop dialog owns the screen"
+                            + " (allyJoin=" + allyJoinDialogs.isRequested()
+                            + " reconnect=" + reconnectDialogs.isRequested()
+                            + " desync=" + desyncDialogs.isRequested()
+                            + " lobby=" + lobbyDialogs.isRequested() + ")");
+            return false;
         }
         coop.ui.CoopTacticalMapDialogPlugin plugin = new coop.ui.CoopTacticalMapDialogPlugin(
                 battleBridge::remoteStatus,
@@ -12305,6 +12576,7 @@ public class CoopNetPump implements EveryFrameScript {
         activeTacticalMapDialog = plugin;
         battleBridge.setOrderAckListener(plugin::onOrderAck);
         tacticalMapDialogs.request(plugin);
+        return true;
     }
 
     private void onTacticalMapDialogClosed() {
@@ -12328,21 +12600,62 @@ public class CoopNetPump implements EveryFrameScript {
                 lobbyDialogs.isRequested() ? coop.ui.CoopDialogArbiter.LOBBY : null,
                 connectingDialogs.isRequested() ? coop.ui.CoopDialogArbiter.CONNECTING : null,
                 markDialogs.isRequested() ? coop.ui.CoopDialogArbiter.MARK : null,
-                allyRecoveryDialogs.isRequested() ? coop.ui.CoopDialogArbiter.ALLY_RECOVERY : null);
+                allyRecoveryDialogs.isRequested() ? coop.ui.CoopDialogArbiter.ALLY_RECOVERY : null,
+                // The invitation prompt outranks the map: answering it is what put the player into
+                // this battle, and a tactical map opened over it cannot be dismissed back to it.
+                allyJoinDialogs.isRequested() ? coop.ui.CoopDialogArbiter.ALLY_JOIN : null);
+    }
+
+    /**
+     * The one-shot tactical-map latch, spent only on a request that actually landed. Returns whether
+     * the auto-open fired this frame; package-private because the latch's one-shot semantics are
+     * exactly what a refund test needs to drive.
+     */
+    boolean tickTacticalMapAutoOpen() {
+        if (!battleBridge.isRemoteBattleActive() || tacticalMapDialogs.isRequested()
+                || !allyReinforce.isAutoOpenTacticalMapPending()) {
+            return false;
+        }
+        if (!requestTacticalMapDialog()) {
+            // Refused this frame (another dialog owns the screen). Keep the latch: the next frame
+            // where the arbiter allows it is the frame the tactical joiner gets its map.
+            return false;
+        }
+        allyReinforce.consumeAutoOpenTacticalMap();
+        CoopLog.info(CoopNetPump.class,
+                "Co-op tactical map auto-opened for a tactical-join reply; the latch is spent");
+        return true;
     }
 
     private void tickTacticalMapDialog() {
-        if (battleBridge.isRemoteBattleActive()
-                && !tacticalMapDialogs.isRequested()
-                && allyReinforce.consumeAutoOpenTacticalMap()) {
-            requestTacticalMapDialog();
-        }
+        tickTacticalMapAutoOpen();
         if (tacticalMapDialogs.isRequested()
                 && (!battleBridge.isRemoteBattleActive() || !tacticalMapMayRequest())) {
             closeTacticalMapDialog();
             return;
         }
         tacticalMapDialogs.tick();
+    }
+
+    // ---- test seams -------------------------------------------------------------------------------
+    // The one-shot map latch lives on the coordinator, "is a partner battle running" lives on the
+    // bridge, and the offer the player answered is written by the invitation dialog. None of the
+    // three can be driven headlessly through the real UI, and all three are load bearing here.
+
+    coop.combat.CoopAllyReinforceCoordinator allyReinforceForTest() {
+        return allyReinforce;
+    }
+
+    coop.combat.CoopBattleBridge battleBridgeForTest() {
+        return battleBridge;
+    }
+
+    void noteLastAllyJoinOfferForTest(String offerId) {
+        lastAllyJoinOfferId = offerId == null ? "" : offerId;
+    }
+
+    java.util.Set<String> liveCombatClientsForTest() {
+        return liveCombatSession.clients();
     }
 
     private boolean allyJoinMayRequest() {
@@ -12841,12 +13154,30 @@ public class CoopNetPump implements EveryFrameScript {
                         }
                         // A duplicate INIT used to reset the client and re-arm the launch while the
                         // arena was already live: the next frame deleted every streamed ship as a
-                        // "marker" and re-entered startBattle. Ignore it while our arena runs.
+                        // "marker" and re-entered startBattle. Ignore it while our arena runs —
+                        // unless it is the authority retrying with a seat we never had (its mirror
+                        // hulls were not in its sim when the first INIT went out), which is a seat
+                        // upgrade, not a reset.
                         if (liveCombatSession.isClientArenaActive()
                                 && init.battleId().equals(liveCombatSession.battleId())) {
+                            int seat = init.initialPilotNetId();
+                            if (seat > 0 && liveCombatSession.pilotedShipNetId() <= 0) {
+                                liveCombatSession.setPilotedShipNetId(seat);
+                                CoopLog.info(CoopNetPump.class,
+                                        "Coop live combat: took a late pilot seat netId=" + seat
+                                                + " on battle=" + init.battleId()
+                                                + " without resetting the arena");
+                                coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                                                "A ship was assigned to you mid-battle (netId " + seat + ").",
+                                                "Вам выдали корабль по ходу боя (netId " + seat + ")."),
+                                        com.fs.starfarer.api.util.Misc.getPositiveHighlightColor(),
+                                        coop.ui.CoopFeed.Severity.IMPORTANT);
+                                return;
+                            }
                             CoopLog.info(CoopNetPump.class,
                                     "Coop live combat: duplicate COMBAT_INIT ignored battle="
-                                            + init.battleId());
+                                            + init.battleId() + " seat=" + seat
+                                            + " currentSeat=" + liveCombatSession.pilotedShipNetId());
                             return;
                         }
                         if (liveCombatSession.role()

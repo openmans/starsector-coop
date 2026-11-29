@@ -90,6 +90,38 @@ public final class CoopAllyReinforceCoordinator {
         }
     }
 
+    /**
+     * What the fighting side did with an accepted invitation. The three failure outcomes exist
+     * because the old handler simply returned: the guest had accepted, was told locally that it was
+     * "joining", and then heard nothing at all — indistinguishable from a join that is still
+     * travelling. {@link #DECLINED} is sent as well, so both sides' logs carry the same verdict.
+     */
+    public enum JoinOutcome {
+        /** The mirror fleet is in the fight; the detail carries how many of its ships are in the sim. */
+        JOINED,
+        /** The fight was already over (or never existed) on the fighting side. */
+        NO_BATTLE,
+        /** No mirror fleet for the replier could be found in the fighting side's location. */
+        NO_MIRROR,
+        /** The mirror exists but the battle refused to take it (already engaged elsewhere, threw). */
+        JOIN_FAILED,
+        /** The replier declined; the fighting side acknowledges it so the guest's line can settle. */
+        DECLINED;
+
+        public boolean joined() {
+            return this == JOINED;
+        }
+    }
+
+    /** {@code offerId|outcome|detail} — the {@code ALLY_JOIN_RESULT} body. */
+    public record JoinResult(String offerId, JoinOutcome outcome, String detail) {
+        public JoinResult {
+            offerId = clean(offerId);
+            Objects.requireNonNull(outcome, "outcome");
+            detail = detail == null ? "" : detail.trim();
+        }
+    }
+
     private final Map<String, JoinOffer> outgoingOffers = new LinkedHashMap<>();
     private boolean autoOpenTacticalMapPending;
     private boolean liveCombatRequested;
@@ -227,6 +259,16 @@ public final class CoopAllyReinforceCoordinator {
         return v;
     }
 
+    /**
+     * Whether the one-shot "open the tactical map when combat starts" latch is still armed. The pump
+     * reads this before trying, and only consumes the latch once the open has actually been handed to
+     * the dialog arbiter — a consumed latch plus a refused request left the tactical joiner with no
+     * map and no second chance.
+     */
+    public synchronized boolean isAutoOpenTacticalMapPending() {
+        return autoOpenTacticalMapPending;
+    }
+
     public synchronized boolean isLiveCombatRequested() {
         return liveCombatRequested;
     }
@@ -334,6 +376,33 @@ public final class CoopAllyReinforceCoordinator {
                     ? JoinChoice.JOIN_LIVE_COMBAT
                     : JoinChoice.valueOf(rawChoice);
             return new JoinReply(f.get(0), f.get(1), choice);
+        } catch (IllegalArgumentException ex) {
+            return null;
+        }
+    }
+
+    public static String encodeResult(JoinResult result) {
+        Objects.requireNonNull(result, "result");
+        return CoopDelimited.field(result.offerId()) + "|"
+                + result.outcome().name() + "|"
+                + CoopDelimited.field(result.detail());
+    }
+
+    /**
+     * Reads an {@code ALLY_JOIN_RESULT} body. An outcome this build does not know is {@code null}
+     * rather than an exception: a newer peer's vocabulary must not turn into a failed dispatch.
+     */
+    public static JoinResult decodeResult(String body) {
+        if (body == null || body.isBlank()) {
+            return null;
+        }
+        List<String> f = CoopDelimited.split(body);
+        if (f.size() < 2) {
+            return null;
+        }
+        try {
+            JoinOutcome outcome = JoinOutcome.valueOf(f.get(1).trim());
+            return new JoinResult(f.get(0), outcome, f.size() >= 3 ? f.get(2) : "");
         } catch (IllegalArgumentException ex) {
             return null;
         }

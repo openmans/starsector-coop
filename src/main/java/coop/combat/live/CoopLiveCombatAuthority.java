@@ -157,6 +157,15 @@ public final class CoopLiveCombatAuthority {
     private List<ObjectiveInit> initObjectives = List.of();
     private final IdentityHashMap<DamagingProjectileAPI, TrackedProj> trackedProjs = new IdentityHashMap<>();
     private final Map<String, Integer> objectiveOwnerCache = new HashMap<>();
+    /** One diagnostic line per battle: what the mirror roster looked like against what the engine has. */
+    private boolean discoveryDiagnosticsLogged;
+    /** And one more the moment the first remote-owned hull is actually matched. */
+    private boolean firstOwnedShipLogged;
+    /** Wall clock of the authority's first combat frame, for the "nobody matched" warning. */
+    private long battleStartedAtMillis;
+    private boolean noOwnedShipsWarned;
+    /** Clients whose COMBAT_INIT is being held back for want of a seat; logged once each. */
+    private final Set<String> lateInitWaitingLogged = new LinkedHashSet<>();
 
     /** One client's seat: the hull it flies and the AI that turns its input into ship commands. */
     private static final class PilotSeat {
@@ -207,11 +216,17 @@ public final class CoopLiveCombatAuthority {
             // 2. First frame: send COMBAT_INIT before COMBAT_SPAWN
             if (!initialized) {
                 initialized = true;
+                battleStartedAtMillis = nowMillis;
                 lastPausedState = engine.isPaused();
                 pickInitialPilotShips(nowMillis);
                 List<ObjectiveInit> objs = captureObjectives(engine);
                 sendCombatInits(engine, battleId, objs);
             }
+
+            // 2b. A roster that was empty or unmatched on the first frame is exactly the drop-in
+            // failure: the guest is streamed an arena with no hull of its own. Say so once, at the
+            // point where a human reading the log needs it (five seconds in), not on every frame.
+            maybeWarnNoOwnedShips(battleId, memberIdsByPlayer, nowMillis);
 
             // 3. Emit newly spawned ships reliably over TCP
             for (ShipSpawn sp : newSpawns) {
@@ -305,6 +320,11 @@ public final class CoopLiveCombatAuthority {
         seatsByPlayer.clear();
         lastSeatNetIdByPlayer.clear();
         clientsWithInit.clear();
+        discoveryDiagnosticsLogged = false;
+        firstOwnedShipLogged = false;
+        battleStartedAtMillis = 0L;
+        noOwnedShipsWarned = false;
+        lateInitWaitingLogged.clear();
         initObjectives = List.of();
         initMapWidth = 14_000f;
         initMapHeight = 14_000f;
@@ -331,6 +351,18 @@ public final class CoopLiveCombatAuthority {
             return List.of();
         }
         List<ShipSpawn> spawns = new ArrayList<>();
+        int mirrorMembers = 0;
+        if (memberIdsByPlayer != null) {
+            for (Set<String> ids : memberIdsByPlayer.values()) {
+                if (ids != null) {
+                    mirrorMembers += ids.size();
+                }
+            }
+        }
+        int matchedThisFrame = 0;
+        int owner0NonFighter = 0;
+        String firstSample = "none";
+        String firstOwnedSample = "";
         for (ShipAPI ship : allShips) {
             if (ship == null || shipToNetId.containsKey(ship)) {
                 continue;
@@ -340,8 +372,21 @@ public final class CoopLiveCombatAuthority {
             netIdToShip.put(netId, ship);
             shipAliveLatch.put(netId, ship.isAlive() && !ship.isHulk());
 
-            FleetMemberAPI member = ship.getFleetMember();
-            String memberId = member != null && member.getId() != null ? member.getId() : "";
+            // The member id is the one thing that links an engine hull back to a player's mirror
+            // fleet. getFleetMemberId() is the direct answer; on a hull the engine never bound (and
+            // on every test proxy) it is null, and without the fallback the ship silently matched
+            // nobody, which is how a deployed mirror could still produce pilots={}.
+            String memberId = shipMemberId(ship);
+            boolean fighter = safeIsFighter(ship);
+            int owner = safeOwner(ship);
+            if (!fighter && owner == 0) {
+                owner0NonFighter++;
+                if ("none".equals(firstSample)) {
+                    firstSample = "memberId=" + (memberId.isEmpty() ? "<none>" : memberId)
+                            + " hull=" + safeHullId(ship) + " name=" + safeShipName(ship)
+                            + " netId=" + netId;
+                }
+            }
             // Only a mirror ship of some remote player counts. `ship.isAlly()` is true for the fight
             // owner's own fleet as well, so using it as an OR made every friendly ship "the
             // partner's" and the pilot pick landed on the owner's flagship. With more than one
@@ -349,7 +394,7 @@ public final class CoopLiveCombatAuthority {
             // wins, and the owners' iteration order is the caller's (registration order in the pump).
             boolean remoteOwned = false;
             String ownerPlayerId = "";
-            if (!ship.isFighter() && ship.getOwner() == 0 && memberIdsByPlayer != null) {
+            if (!fighter && owner == 0 && memberIdsByPlayer != null && !memberId.isEmpty()) {
                 for (Map.Entry<String, Set<String>> entry : memberIdsByPlayer.entrySet()) {
                     Set<String> memberIds = entry.getValue();
                     if (memberIds != null && !memberIds.isEmpty() && memberIds.contains(memberId)) {
@@ -360,6 +405,11 @@ public final class CoopLiveCombatAuthority {
                 }
             }
             if (remoteOwned) {
+                matchedThisFrame++;
+                if (firstOwnedSample.isEmpty()) {
+                    firstOwnedSample = "owner=" + (ownerPlayerId.isEmpty() ? "<1:1>" : ownerPlayerId)
+                            + " memberId=" + memberId + " netId=" + netId;
+                }
                 // R5-2 M2: the spawn carries its owner, so the authority records the hull under that
                 // player and the session can refuse input aimed at somebody else's ship.
                 ownedShipNetIdsByPlayer
@@ -425,7 +475,128 @@ public final class CoopLiveCombatAuthority {
                     ship.getCurrentCR(),
                     ship.isFighter(), isModule, parentNetId));
         }
+        if (!discoveryDiagnosticsLogged) {
+            discoveryDiagnosticsLogged = true;
+            // One line per battle, and the one that answers "why is pilots={}": it says how many
+            // member ids the mirror rosters claim, how many hulls in this engine matched one, and
+            // what the side-0 hulls actually look like. matched=0 means the mirror was never
+            // deployed into this sim (or deployed without member ids), not that ownership failed.
+            CoopLog.info(CoopLiveCombatAuthority.class,
+                    "Coop live combat discovery: battle=" + battleId
+                            + " mirror members=" + mirrorMembers
+                            + " matched=" + matchedThisFrame
+                            + " owner0NonFighter=" + owner0NonFighter
+                            + " firstSample=" + firstSample
+                            + " owners=" + (memberIdsByPlayer == null ? "{}" : memberIdsByPlayer.keySet()));
+        }
+        if (!firstOwnedShipLogged && !firstOwnedSample.isEmpty()) {
+            firstOwnedShipLogged = true;
+            CoopLog.info(CoopLiveCombatAuthority.class,
+                    "Coop live combat discovery: first remote-owned hull matched (" + firstOwnedSample
+                            + "); a pilot seat is now possible");
+        }
         return spawns;
+    }
+
+    /**
+     * The member id of an engine hull, with the member itself as the fallback. Mirrors
+     * {@code CoopBattleBridge.memberIdOf}: deployment asks "is this hull already here?" by the same
+     * id that ownership asks "whose hull is this?".
+     */
+    private static String shipMemberId(ShipAPI ship) {
+        try {
+            String direct = ship.getFleetMemberId();
+            if (direct != null && !direct.isBlank()) {
+                return direct.trim();
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // fall through to the member
+        }
+        try {
+            FleetMemberAPI member = ship.getFleetMember();
+            if (member != null && member.getId() != null) {
+                return member.getId().trim();
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // no member either
+        }
+        return "";
+    }
+
+    private static boolean safeIsFighter(ShipAPI ship) {
+        try {
+            return ship.isFighter();
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    private static int safeOwner(ShipAPI ship) {
+        try {
+            return ship.getOwner();
+        } catch (RuntimeException | LinkageError ex) {
+            return -1;
+        }
+    }
+
+    private static String safeHullId(ShipAPI ship) {
+        try {
+            return ship.getHullSpec() != null && ship.getHullSpec().getHullId() != null
+                    ? ship.getHullSpec().getHullId() : "";
+        } catch (RuntimeException | LinkageError ex) {
+            return "";
+        }
+    }
+
+    private static String safeShipName(ShipAPI ship) {
+        try {
+            return ship.getName() == null ? "" : ship.getName();
+        } catch (RuntimeException | LinkageError ex) {
+            return "";
+        }
+    }
+
+    /**
+     * Five seconds into a battle, a client with a non-empty mirror roster and no hull of its own in
+     * this engine is the drop-in failure: the fleet joined the campaign battle, nobody deployed it
+     * into the sim, and the streamed arena will have nothing for that player to fly. Warned once per
+     * battle — the state does not recover by itself, so repeating it is noise.
+     */
+    private void maybeWarnNoOwnedShips(String battleId, Map<String, Set<String>> memberIdsByPlayer,
+                                       long nowMillis) {
+        if (noOwnedShipsWarned || battleStartedAtMillis <= 0L
+                || memberIdsByPlayer == null || memberIdsByPlayer.isEmpty()) {
+            return;
+        }
+        if (nowMillis - battleStartedAtMillis < 5_000L) {
+            return;
+        }
+        StringBuilder silent = new StringBuilder();
+        for (Map.Entry<String, Set<String>> entry : memberIdsByPlayer.entrySet()) {
+            Set<String> ids = entry.getValue();
+            if (ids == null || ids.isEmpty()) {
+                continue;
+            }
+            Set<Integer> owned = ownedShipNetIdsByPlayer.get(entry.getKey());
+            if (owned == null || owned.isEmpty()) {
+                if (silent.length() > 0) {
+                    silent.append(", ");
+                }
+                silent.append(entry.getKey() == null || entry.getKey().isEmpty()
+                        ? "<1:1>" : entry.getKey());
+                silent.append(" (").append(ids.size()).append(" mirror member(s))");
+            }
+        }
+        if (silent.length() == 0) {
+            return;
+        }
+        noOwnedShipsWarned = true;
+        CoopLog.warn(CoopLiveCombatAuthority.class,
+                "Coop live combat: " + (nowMillis - battleStartedAtMillis) + " ms into battle "
+                        + battleId + " no hull was matched for " + silent
+                        + " — the mirror fleet is not in this engine, so it will stay an observer."
+                        + " pilots=" + session.pilots() + " owned=" + ownedShipNetIdsByPlayer
+                        + " (drop-in deployment is CoopNetPump.ensurePartnerMirrorsSpawned)");
     }
 
     /**
@@ -443,7 +614,12 @@ public final class CoopLiveCombatAuthority {
         if (clients.size() <= 1 && (clients.isEmpty() || clients.contains(partner))) {
             String only = partner.isEmpty() && !clients.isEmpty()
                     ? clients.iterator().next() : partner;
-            if (!only.isEmpty()) {
+            int seatNetId = seatNetIdOf(only);
+            // Only a usable seat counts as "initialised". A first-frame INIT with seat 0 is still
+            // sent — that is the pre-R5 1:1 frame, unchanged — but it must not retire the client:
+            // when its hull is deployed a second later (the drop-in path), sendLateInits has to be
+            // able to hand it the real seat.
+            if (!only.isEmpty() && seatNetId > 0) {
                 clientsWithInit.add(only);
             }
             CombatInit init = new CombatInit(
@@ -452,22 +628,35 @@ public final class CoopLiveCombatAuthority {
                     initMapHeight,
                     authorityName,
                     partner,
-                    seatNetIdOf(only),
+                    seatNetId,
                     initObjectives);
             transport.sendTcp(CoopMessages.Type.COMBAT_INIT, CoopCombatNetCodec.encodeInit(init));
+            CoopLog.info(CoopLiveCombatAuthority.class,
+                    "Coop live combat: COMBAT_INIT battle=" + battleId
+                            + " seatNetId=" + seatNetId
+                            + " recipient=" + (only.isEmpty() ? "<broadcast>" : only)
+                            + (seatNetId > 0 ? "" : " (no seat yet; another INIT follows once a hull"
+                            + " of that client exists)"));
             return;
         }
         for (String client : clients) {
-            clientsWithInit.add(client);
+            int seatNetId = seatNetIdOf(client);
+            if (seatNetId > 0) {
+                clientsWithInit.add(client);
+            }
             CombatInit init = new CombatInit(
                     battleId,
                     initMapWidth,
                     initMapHeight,
                     authorityName,
                     client,
-                    seatNetIdOf(client),
+                    seatNetId,
                     initObjectives);
             transport.sendTcp(client, CoopMessages.Type.COMBAT_INIT, CoopCombatNetCodec.encodeInit(init));
+            CoopLog.info(CoopLiveCombatAuthority.class,
+                    "Coop live combat: COMBAT_INIT battle=" + battleId
+                            + " seatNetId=" + seatNetId + " recipient=" + client
+                            + (seatNetId > 0 ? "" : " (no seat yet; will be re-sent)"));
         }
     }
 
@@ -475,6 +664,11 @@ public final class CoopLiveCombatAuthority {
      * A client that joined after the first frame (the mid-battle reinforcement path) needs its own
      * {@code COMBAT_INIT} to open an arena at all; a client already in one ignores the repeat. The
      * frame is addressed once there is more than one pilot, so nobody else's init is disturbed.
+     *
+     * <p><b>A client without a seat is not initialised.</b> Sending an INIT with seat 0 and marking
+     * the client as done is what turned a mirror whose hulls had not arrived yet into a permanent
+     * observer: the frame went out once, the client's arena opened empty, and no later frame ever
+     * produced a seat INIT again. Held clients are retried on every frame until a seat exists.
      */
     private void sendLateInits(String battleId) {
         Set<String> clients = session.clients();
@@ -494,6 +688,17 @@ public final class CoopLiveCombatAuthority {
             return;
         }
         for (String client : late) {
+            int seatNetId = seatNetIdOf(client);
+            if (seatNetId <= 0) {
+                if (lateInitWaitingLogged.add(client)) {
+                    CoopLog.info(CoopLiveCombatAuthority.class,
+                            "Coop live combat: holding COMBAT_INIT for pilot " + client
+                                    + " until it has a seat (no hull of its own discovered yet)"
+                                    + " battle=" + battleId);
+                }
+                continue;
+            }
+            lateInitWaitingLogged.remove(client);
             clientsWithInit.add(client);
             CombatInit init = new CombatInit(
                     battleId,
@@ -501,7 +706,7 @@ public final class CoopLiveCombatAuthority {
                     initMapHeight,
                     authorityName,
                     client,
-                    seatNetIdOf(client),
+                    seatNetId,
                     initObjectives);
             if (isSoleClient(client)) {
                 transport.sendTcp(CoopMessages.Type.COMBAT_INIT, CoopCombatNetCodec.encodeInit(init));
@@ -511,7 +716,7 @@ public final class CoopLiveCombatAuthority {
             }
             CoopLog.info(CoopLiveCombatAuthority.class,
                     "Coop live combat: sent a late COMBAT_INIT to pilot " + client
-                            + " (seat netId=" + seatNetIdOf(client) + ")");
+                            + " (seat netId=" + seatNetId + ") battle=" + battleId);
         }
     }
 

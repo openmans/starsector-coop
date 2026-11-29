@@ -101,6 +101,10 @@ public final class CoopLiveCombatClient {
     /** First streamed ship and the first-frame stamp: the two numbers a stuck-arena log needs. */
     private boolean firstSpawnLogged;
     private boolean noSpawnWarned;
+    /** One line per arena when the authority never gave us a seat — the observer story, told once. */
+    private boolean noSeatLogged;
+    /** How long after the arena opens to keep quiet about a missing seat (the INIT may still follow). */
+    private static final long NO_SEAT_LOG_AFTER_MILLIS = 2_000L;
     private long arenaStartedAtMillis;
     private long nextInputAtMillis;
     /** Null means "unknown": the arena then only warns, it never leaves on its own. */
@@ -161,6 +165,10 @@ public final class CoopLiveCombatClient {
                 spawnShipFromNet(engine, sp);
             }
             noteEmptyArena(engine, nowMillis);
+            // The seat is decided on the authority's side; if it never arrived, say so once with
+            // the number that explains it (initialPilotNetId=0) instead of silently showing an arena
+            // the player cannot control.
+            noteNoSeatOnce(nowMillis);
 
             // 2. Apply latest authoritative ship states
             ShipStateBatch batch;
@@ -272,6 +280,9 @@ public final class CoopLiveCombatClient {
 
     public void resetState() {
         arenaInitialized = false;
+        noSeatLogged = false;
+        firstSpawnLogged = false;
+        noSpawnWarned = false;
         nextInputAtMillis = 0L;
         lastStateTickSeq = -1;
         lastMissileTickSeq = -1;
@@ -348,6 +359,28 @@ public final class CoopLiveCombatClient {
         noSpawnWarned = true;
         CoopLog.warn(CoopLiveCombatClient.class, "Coop puppet arena has received no streamed ships in "
                 + (nowMillis - arenaStartedAtMillis) + " ms; the authoritative side may not be streaming");
+    }
+
+    /**
+     * One line per arena when no pilot seat ever arrived. {@code initialPilotNetId=0} in the INIT is
+     * the authority saying "I have no hull of yours in my engine"; the arena still opens (so the
+     * battle is watchable), and without this line the only symptom is a ship that will not answer
+     * the keyboard.
+     */
+    private void noteNoSeatOnce(long nowMillis) {
+        if (noSeatLogged || !arenaInitialized || session.pilotedShipNetId() > 0) {
+            return;
+        }
+        long age = arenaStartedAtMillis <= 0L || nowMillis < arenaStartedAtMillis
+                ? -1L : nowMillis - arenaStartedAtMillis;
+        if (age >= 0L && age < NO_SEAT_LOG_AFTER_MILLIS) {
+            return;
+        }
+        noSeatLogged = true;
+        CoopLog.info(CoopLiveCombatClient.class, "Coop live combat client: observer - no seat"
+                + " (initialPilotNetId=0, battle=" + session.battleId()
+                + ", age=" + (age < 0L ? "unknown" : age + " ms") + ");"
+                + " the authority never assigned a ship of this player's mirror fleet");
     }
 
     /**

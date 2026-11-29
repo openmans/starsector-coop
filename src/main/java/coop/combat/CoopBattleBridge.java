@@ -384,6 +384,12 @@ public final class CoopBattleBridge {
     /** Forgets every remote player's mirror membership; the battle is over. */
     public static void clearPartnerMirrorFleet() {
         partnerMirrorMemberIdsByPlayer = java.util.Map.of();
+        deployedMirrorMemberIds = java.util.Set.of();
+    }
+
+    /** Forgets which mirror hulls this process has already spawned; a new battle deploys afresh. */
+    public static void resetMirrorDeployLatch() {
+        deployedMirrorMemberIds = java.util.Set.of();
     }
 
     /** Forgets one player's mirror membership, e.g. when that guest leaves the session mid-battle. */
@@ -536,6 +542,316 @@ public final class CoopBattleBridge {
             return 0f;
         }
     }
+
+    // ---- drop-in deployment: the mirror has to exist in THIS engine -------------------------------
+
+    /**
+     * Deploys at most this many of one player's mirror hulls per call. Same cap the mid-battle
+     * hot-deploy used: a mirror is a fleet, not a fleet engagement, and a runaway roster must not
+     * turn into a hundred ships appearing on the owner's side.
+     */
+    public static final int MAX_MIRROR_DEPLOY_PER_CALL = 10;
+
+    /**
+     * Member ids this battle has already spawned into the engine, whoever asked. It is the second
+     * half of idempotency and the only half that survives an unreadable hull id: a hull the engine
+     * cannot name back to us (the exact shape that made a deployed mirror invisible) would otherwise
+     * look missing forever and be spawned again every second. A hull that died is in here too, which
+     * is deliberate — a dead mirror ship must not come back.
+     */
+    private static volatile java.util.Set<String> deployedMirrorMemberIds = java.util.Set.of();
+
+    /**
+     * The id a {@link com.fs.starfarer.api.combat.ShipAPI} was spawned from.
+     *
+     * <p>{@code getFleetMemberId()} is the direct answer and the one the stream carries, but it is
+     * null on a hull the engine never bound to a member and on every test proxy, so the member
+     * itself is the fallback. Both the deployment idempotency check and the live-combat ownership
+     * match use this, which is what makes "is this ship already here?" and "whose ship is this?"
+     * agree.
+     */
+    static String memberIdOf(ShipAPI ship) {
+        if (ship == null) {
+            return "";
+        }
+        try {
+            String direct = ship.getFleetMemberId();
+            if (direct != null && !direct.isBlank()) {
+                return direct.trim();
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // fall through to the member
+        }
+        try {
+            FleetMemberAPI member = ship.getFleetMember();
+            if (member != null && member.getId() != null) {
+                return member.getId().trim();
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // no member either
+        }
+        return "";
+    }
+
+    private static String memberIdOf(FleetMemberAPI member) {
+        try {
+            return member == null || member.getId() == null ? "" : member.getId().trim();
+        } catch (RuntimeException | LinkageError ex) {
+            return "";
+        }
+    }
+
+    /** Member ids of every ship already in the engine, fighters and modules included. */
+    public static java.util.Set<String> engineShipMemberIds(CombatEngineAPI engine) {
+        java.util.Set<String> ids = new LinkedHashSet<>();
+        if (engine == null) {
+            return ids;
+        }
+        try {
+            List<ShipAPI> ships = engine.getShips();
+            if (ships == null) {
+                return ids;
+            }
+            for (ShipAPI ship : ships) {
+                String id = memberIdOf(ship);
+                if (!id.isEmpty()) {
+                    ids.add(id);
+                }
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // degraded mock engine
+        }
+        return ids;
+    }
+
+    /**
+     * The mirror members of {@code playerId} that are NOT in the engine yet. Empty means the drop-in
+     * is complete: every hull of that player's mirror fleet exists in this simulation.
+     */
+    public static java.util.Set<String> missingPartnerMirrorMemberIds(CombatEngineAPI engine,
+                                                                     String playerId) {
+        java.util.Set<String> mirror = partnerMirrorMemberIds(playerId);
+        if (mirror.isEmpty()) {
+            return java.util.Set.of();
+        }
+        java.util.Set<String> missing = new LinkedHashSet<>(mirror);
+        missing.removeAll(engineShipMemberIds(engine));
+        return missing;
+    }
+
+    /** Every player id the bridge holds a mirror membership set for, anonymous slot included. */
+    public static java.util.Set<String> partnerMirrorPlayerIds() {
+        return new LinkedHashSet<>(partnerMirrorMemberIdsByPlayer.keySet());
+    }
+
+    /**
+     * Who to deploy a mirror for on an authority combat frame.
+     *
+     * <p>The session roster is the answer whenever it has anybody in it (armed live-combat clients —
+     * the 1:1 partner included). A pre-battle join that never armed live combat (tactical or AI
+     * reinforcement) has an empty roster but a recorded mirror, so the recorded owners are the
+     * answer then; and with nothing recorded at all the anonymous 1:1 slot is asked, which is what
+     * resolves to "the partner's mirror" for a pre-R5 session.
+     */
+    public static List<String> mirrorDeployTargets(java.util.Set<String> sessionClients) {
+        java.util.Set<String> targets = new LinkedHashSet<>();
+        if (sessionClients != null) {
+            for (String client : sessionClients) {
+                if (client != null && !client.isBlank()) {
+                    targets.add(client.trim());
+                }
+            }
+        }
+        if (!targets.isEmpty()) {
+            return List.copyOf(targets);
+        }
+        for (String key : partnerMirrorPlayerIds()) {
+            if (key != null && !key.isBlank()) {
+                targets.add(key);
+            }
+        }
+        if (targets.isEmpty()) {
+            targets.add("");
+        }
+        return List.copyOf(targets);
+    }
+
+    /**
+     * Idempotent drop-in deployment: puts every hull of {@code playerId}'s mirror fleet that is not
+     * in this engine into it, on side 0, allied.
+     *
+     * <p>The pre-battle ally-join path used to stop at {@code battle.join(mirror)} and trust vanilla
+     * to deploy the fleet; it does not, and the fight then ran with the owner's ships only, the
+     * authority found no {@code ownerPlayerId} hulls, {@code pilots} stayed empty and the guest was
+     * left as a campaign observer. This is the mid-battle hot-deploy (which did work) lifted out of
+     * the pump, keyed by member id and made safe to call every second: a hull already in
+     * {@code engine.getShips()} is skipped, so the second call spawns nothing.
+     *
+     * <p>Member objects come from the battle's side-0 reserves first and from the campaign mirror
+     * fleets in the current location second — the reserves are the in-engine answer, the campaign
+     * fleets are what the old hot-deploy used and still covers a mirror whose members were never
+     * added to the reserves.
+     *
+     * @return how many ships were actually spawned (0 when nothing was missing or nothing could be
+     *         spawned); logs one INFO line with the count when it deployed something
+     */
+    public static int deployPartnerMirrorIfMissing(CombatEngineAPI engine, String playerId) {
+        if (engine == null) {
+            return 0;
+        }
+        java.util.Set<String> missing = missingPartnerMirrorMemberIds(engine, playerId);
+        if (missing.isEmpty()) {
+            return 0;
+        }
+        // Never spawn the same member twice in one battle, even if the engine cannot name the hull
+        // back to us on the next pass.
+        missing.removeAll(deployedMirrorMemberIds);
+        if (missing.isEmpty()) {
+            return 0;
+        }
+        Map<String, FleetMemberAPI> candidates = new LinkedHashMap<>();
+        collectReserveMembers(engine, missing, candidates);
+        collectCampaignMirrorMembers(playerId, missing, candidates);
+        if (candidates.isEmpty()) {
+            return 0;
+        }
+        int deployed = 0;
+        try {
+            com.fs.starfarer.api.combat.CombatFleetManagerAPI fm = engine.getFleetManager(0);
+            if (fm == null) {
+                return 0;
+            }
+            float mapHeight = 14_000f;
+            try {
+                mapHeight = engine.getMapHeight();
+            } catch (RuntimeException | LinkageError ignored) {
+                // default geometry
+            }
+            float spawnY = -(mapHeight * 0.42f);
+            for (FleetMemberAPI member : candidates.values()) {
+                if (deployed >= MAX_MIRROR_DEPLOY_PER_CALL) {
+                    break;
+                }
+                if (safeMothballed(member)) {
+                    continue;
+                }
+                float spawnX = (deployed - 2) * 320f;
+                ShipAPI spawned = fm.spawnFleetMember(member,
+                        new org.lwjgl.util.vector.Vector2f(spawnX, spawnY), 90f, 0f);
+                if (spawned != null) {
+                    try {
+                        spawned.setAlly(true);
+                    } catch (RuntimeException | LinkageError ignored) {
+                        // ally-ness is cosmetic here; the ship is in the sim either way
+                    }
+                    markDeployed(memberIdOf(member));
+                    deployed++;
+                }
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopBattleBridge.class,
+                    "Coop live combat: could not deploy partner mirror ships for "
+                            + describePlayer(playerId), ex);
+            return deployed;
+        }
+        if (deployed > 0) {
+            CoopLog.info(CoopBattleBridge.class, "Coop live combat: deployed " + deployed
+                    + " ship(s) into this engine for " + describePlayer(playerId)
+                    + " (mirror members=" + partnerMirrorMemberIds(playerId).size()
+                    + " missing=" + missing.size() + " candidates=" + candidates.size()
+                    + (playerId == null || playerId.isBlank() ? ", 1:1 slot" : "") + ")");
+        }
+        return deployed;
+    }
+
+    private static String describePlayer(String playerId) {
+        return playerId == null || playerId.isBlank() ? "the partner" : "player=" + playerId;
+    }
+
+    /** Remembers one spawned member id, copy-on-write so the set is never mutated in place. */
+    private static void markDeployed(String memberId) {
+        if (memberId == null || memberId.isBlank()) {
+            return;
+        }
+        java.util.Set<String> next = new LinkedHashSet<>(deployedMirrorMemberIds);
+        if (next.add(memberId)) {
+            deployedMirrorMemberIds = java.util.Collections.unmodifiableSet(next);
+        }
+    }
+
+    private static boolean safeMothballed(FleetMemberAPI member) {
+        try {
+            return member == null || member.isMothballed();
+        } catch (RuntimeException | LinkageError ex) {
+            return true;
+        }
+    }
+
+    private static void collectReserveMembers(CombatEngineAPI engine, java.util.Set<String> wanted,
+                                              Map<String, FleetMemberAPI> out) {
+        try {
+            com.fs.starfarer.api.combat.CombatFleetManagerAPI fm = engine.getFleetManager(0);
+            if (fm == null) {
+                return;
+            }
+            List<FleetMemberAPI> reserves = fm.getReservesCopy();
+            if (reserves == null) {
+                return;
+            }
+            for (FleetMemberAPI member : reserves) {
+                String id = memberIdOf(member);
+                if (!id.isEmpty() && wanted.contains(id) && !out.containsKey(id)) {
+                    out.put(id, member);
+                }
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // A reserve list that cannot be read is not an error: the campaign scan may still answer.
+        }
+    }
+
+    private static void collectCampaignMirrorMembers(String playerId, java.util.Set<String> wanted,
+                                                     Map<String, FleetMemberAPI> out) {
+        try {
+            com.fs.starfarer.api.campaign.SectorAPI sector = Global.getSector();
+            com.fs.starfarer.api.campaign.CampaignFleetAPI player =
+                    sector == null ? null : sector.getPlayerFleet();
+            LocationAPI location = player == null ? null : player.getContainingLocation();
+            if (location == null || location.getFleets() == null) {
+                return;
+            }
+            for (CampaignFleetAPI fleet : location.getFleets()) {
+                if (fleet == null || fleet == player || fleet.getMemoryWithoutUpdate() == null) {
+                    continue;
+                }
+                if (!fleet.getMemoryWithoutUpdate().getBoolean(CoopMirrorTags.PLAYER_MIRROR_TAG)) {
+                    continue;
+                }
+                String ownerId = fleet.getMemoryWithoutUpdate().getString(
+                        CoopMirrorTags.PLAYER_MIRROR_OWNER_ID);
+                if (ownerId != null && !ownerId.isBlank()
+                        && playerId != null && !playerId.isBlank()
+                        && !ownerId.trim().equals(playerId.trim())) {
+                    continue;
+                }
+                if (fleet.getFleetData() == null) {
+                    continue;
+                }
+                List<FleetMemberAPI> members = fleet.getFleetData().getMembersListCopy();
+                if (members == null) {
+                    continue;
+                }
+                for (FleetMemberAPI member : members) {
+                    String id = memberIdOf(member);
+                    if (!id.isEmpty() && wanted.contains(id) && !out.containsKey(id)) {
+                        out.put(id, member);
+                    }
+                }
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // No sector yet (title screen, teardown): the reserves were the only source.
+        }
+    }
+
 
     // ---- pure decision helpers (unit-tested) -----------------------------------------------------
 
@@ -1072,6 +1388,9 @@ public final class CoopBattleBridge {
         localBattleActive = true;
         localBattleEndSent = false;
         sawCombatFrame = engine != null;
+        // A new fight deploys the mirrors afresh: the previous battle's "already spawned" latch must
+        // not suppress a hull that is legitimately in this one too.
+        resetMirrorDeployLatch();
         localBattleId = session.sessionId() + "-" + service.nextSeq();
         localEnemySummary = enemySummary == null ? "" : enemySummary;
         localBattleBeganAtMillis = clock.getAsLong();
@@ -1593,6 +1912,20 @@ public final class CoopBattleBridge {
         String coopFleetId = pendingEngage.coopFleetId();
         pendingEngage = null;
 
+        // A fleet already fighting somebody else gives the vanilla dialog a battle with no player
+        // side: CampaignState.startBattle then reads context.getPlayerFleet() == null and throws.
+        // Joining first is what vanilla does for its own engagements; if the join is refused there is
+        // no dialog to open, because every option in it leads to that crash.
+        if (!joinPlayerToStagedBattle(mirror, player)) {
+            CoopLog.warn(CoopBattleBridge.class, "Coop ENGAGE_GUEST dropped: the fleet is in a"
+                    + " battle the player cannot join (coopFleetId=" + coopFleetId + ")");
+            coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                    "Co-op: the allied fleet is in a fight you cannot join.",
+                    "Кооп: союзный флот в бою, к которому нельзя присоединиться."),
+                    null, coop.ui.CoopFeed.Severity.IMPORTANT);
+            autosave.cancel();
+            return;
+        }
         String staged = CoopEngageDialogStaging.stage(mirror);
         CoopLog.info(CoopBattleBridge.class, "Coop ENGAGE_GUEST staging "
                 + CoopEngageDialogStaging.describePreconditions(mirror, player)
@@ -1623,6 +1956,50 @@ public final class CoopBattleBridge {
      * handoff never dies silently: the host has already decided this fleet caught the guest, and a
      * dropped handoff would leave a hostile sitting on top of the guest with nothing happening.
      */
+
+    /**
+     * Makes sure the player is on a side of {@code other}'s battle before a dialog is opened for it.
+     *
+     * <p>Opening the vanilla fleet dialog against a fleet that is already engaged produces a
+     * {@code FleetEncounterContext} whose battle has no player side; the "engage" option then calls
+     * {@code startBattle} with {@code getPlayerCombined() == null} and vanilla throws an NPE on
+     * {@code playerFleetForBattle.getFleetData()}. Joining up front is the difference between an
+     * ordinary encounter and a crash.
+     *
+     * @return true when there is nothing to do (no battle, or the player is already in it) or the
+     *         join succeeded; false only when a battle exists that refused the player.
+     */
+    static boolean joinPlayerToStagedBattle(CampaignFleetAPI other, CampaignFleetAPI player) {
+        if (other == null || player == null) {
+            return true;
+        }
+        BattleAPI battle;
+        boolean involved;
+        try {
+            battle = other.getBattle();
+            involved = battle != null && battle.isPlayerInvolved();
+        } catch (RuntimeException | LinkageError ex) {
+            // A fleet that cannot even answer "are you in a battle" is not a reason to withhold the
+            // dialog: leave vanilla's own path exactly as it was.
+            return true;
+        }
+        if (battle == null || involved) {
+            return true;
+        }
+        try {
+            boolean joined = battle.join(player);
+            if (joined) {
+                CoopLog.info(CoopBattleBridge.class, "Coop joined the player to "
+                        + other.getName() + "'s running battle before opening its dialog");
+            }
+            return joined;
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopBattleBridge.class,
+                    "Coop could not join the player to a running battle", ex);
+            return false;
+        }
+    }
+
     private void startBattleFallback(CampaignUIAPI ui, CampaignFleetAPI player, CampaignFleetAPI mirror,
                                      String fleetName, String coopFleetId, String failure) {
         CoopLog.warn(CoopBattleBridge.class, "Coop ENGAGE_GUEST could not open the vanilla encounter"

@@ -374,6 +374,15 @@ public final class CoopMessages {
         ALLY_JOIN_OFFER,
         /** Partner &rarr; fighting player: chosen participation mode (tactical / live piloting / AI / decline). */
         ALLY_JOIN_REPLY,
+        /**
+         * Fighting player &rarr; partner: what actually became of the accepted invitation
+         * ({@code JOINED} / {@code NO_BATTLE} / {@code NO_MIRROR} / {@code JOIN_FAILED} /
+         * {@code DECLINED}), with a human-readable detail. The fighting side used to answer a
+         * request to join with silence whenever the battle had already ended or the mirror could not
+         * be pulled in, which left the guest on a local "joining ..." line forever with no way to
+         * tell a slow join from a refused one.
+         */
+        ALLY_JOIN_RESULT,
         /** Speaking player (Host or Guest) &rarr; partner(s): live BG3-style dialog mirror & cursor snapshot. */
         DIALOG_SYNC,
         /** Spectating partner &rarr; speaking player: BG3-style option vote recommendation. */
@@ -503,6 +512,10 @@ public final class CoopMessages {
                   ABILITY_ACTIVATE, DIALOG_BEGIN,
                   BATTLE_BEGIN, BATTLE_STATUS, BATTLE_END, BATTLE_RESULT,
                   BATTLE_ORDER, BATTLE_ORDER_ACK, ENGAGE_GUEST, ALLY_JOIN_OFFER, ALLY_JOIN_REPLY,
+                  // The answer to one already-answered invitation: it describes a battle that has
+                  // either started or ended, so a replay on a later socket would name a fight
+                  // nobody can join any more. The guest's dialog is the only consumer.
+                  ALLY_JOIN_RESULT,
                   DIALOG_SYNC, DIALOG_VOTE,
                   COMBAT_INIT, COMBAT_SPAWN, COMBAT_STATE, COMBAT_INPUT, COMBAT_ARMOR_DELTA,
                   COMBAT_PROJ_SPAWN, COMBAT_PROJ_HIT, COMBAT_MISSILE_STATE, COMBAT_BEAMS, COMBAT_EVENT,
@@ -2959,6 +2972,14 @@ public final class CoopMessages {
 
     public static Message allyJoinReply(String sessionId, long seq, long sentAtMillis, String body) {
         return bodyMessage(Type.ALLY_JOIN_REPLY, sessionId, seq, sentAtMillis, body);
+    }
+
+    /**
+     * Fighting player &rarr; partner: the outcome of an accepted join request. Body
+     * {@code offerId|outcome|detail}; see {@code CoopAllyReinforceCoordinator.JoinResult}.
+     */
+    public static Message allyJoinResult(String sessionId, long seq, long sentAtMillis, String body) {
+        return bodyMessage(Type.ALLY_JOIN_RESULT, sessionId, seq, sentAtMillis, body);
     }
 
     public static Message dialogSync(String sessionId, long seq, long sentAtMillis, String body) {

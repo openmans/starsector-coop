@@ -10,7 +10,34 @@
   map, the tactical map and the chat.
 - **The feed says who is holding the world.** When a guest's screen pause engages or lifts, the host
   gets one line: `Coop: <name> is on a screen - the world waits.` / `...is back - the world runs again.`
-- Tests: 5 new (`CoopIntelPagesTest`), 4 917 total.
+- **A dropped-in partner's ships now actually appear in the host's battle.** The pre-battle ally
+  join only registered the mirror fleet with `BattleAPI` and left the spawning to vanilla, which does
+  not deploy a joined ally in every case: the 2026-11-29 smoke had `BATTLE_STATUS … ships=9` - the
+  host's own ships and nothing else - so the live-combat authority never found a hull to seat the
+  guest on (`pilots={}` for the whole fight, the guest stayed an observer, and the partner's ships
+  fought under vanilla AI where the host could see their damage but not the ships themselves). The
+  authority now spawns the missing mirror members itself on the first combat frame - idempotent by
+  member id, capped per call, retried at most once a second while the seats are empty - which is the
+  same `spawnFleetMember` path the mid-battle join already used.
+- **A join is never silently dropped.** `handleAllyJoinReply` used to `return` with no log and no
+  message when the host was no longer in a battle, when the partner's mirror was not in the system, or
+  when the join was refused; the guest was left with its own "joining …" line forever. Every outcome
+  now logs and answers with a new `ALLY_JOIN_RESULT` (`JOINED` / `NO_BATTLE` / `NO_MIRROR` /
+  `JOIN_FAILED` / `DECLINED`); `NO_BATTLE` closes the guest's prompt and says the battle is over.
+- **The seat is no longer lost.** `COMBAT_INIT` names its seat in the log even for a single client, a
+  late seat is sent instead of being marked done at zero, the discovery step matches ship ids through
+  `getFleetMemberId()` (with the member object as a fallback), and one line per battle reports
+  `mirror members=N matched=M owner0NonFighter=K` plus a WARN when a client's mirror is known but no
+  hull of it is ever owned.
+- **The tactical-map latch survives a refusal.** It is spent only after the request actually lands,
+  and the ally-join prompt now blocks the map instead of being silently overridden by it.
+- **A stale battle can no longer crash the next engage.** Vanilla's `CampaignState.startBattle` takes
+  its player fleet from `battle.getPlayerCombined()`; for a battle the player never joined that is
+  null and the very next instruction throws (`NullPointerException: this.playerFleetForBattle is
+  null`, the 2026-11-29 autobattle crash). The pump detaches a battle the player is not part of, and
+  a staged encounter tries to join the player first instead of opening a dialog whose every option
+  leads to that crash.
+- Tests: 40 new (28 drop-in + 5 coop pages + 7 stale-battle), 4 952 total.
 
 ## 0.2.42 (R5-2 M3: the third pilot can actually be invited)
 

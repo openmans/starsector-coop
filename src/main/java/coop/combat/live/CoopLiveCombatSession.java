@@ -10,6 +10,7 @@ import coop.combat.live.CoopCombatNetCodec.ProjectileHitBatch;
 import coop.combat.live.CoopCombatNetCodec.ProjectileSpawnBatch;
 import coop.combat.live.CoopCombatNetCodec.ShipSpawn;
 import coop.combat.live.CoopCombatNetCodec.ShipStateBatch;
+import coop.util.CoopLog;
 
 import java.util.ArrayDeque;
 import java.util.Collections;
@@ -289,6 +290,13 @@ public final class CoopLiveCombatSession {
         this.clientArenaActive = false;
         this.remotePaused = false;
         this.pausedByName = "";
+        // The seat number is the first thing to read in a log where the guest stayed an observer:
+        // 0 means the authority had no hull of ours in its engine when it opened the arena.
+        CoopLog.info(CoopLiveCombatSession.class, "COMBAT_INIT initialPilotNetId="
+                + init.initialPilotNetId() + " battle=" + init.battleId()
+                + " localPlayerId=" + (this.localPlayerId.isEmpty() ? "<unnamed>" : this.localPlayerId)
+                + " authority=" + (this.partnerPlayerId.isEmpty() ? "<unnamed>" : this.partnerPlayerId)
+                + (init.initialPilotNetId() > 0 ? "" : " (no seat: the arena will open as an observer)"));
     }
 
     public synchronized CombatInit consumePendingClientLaunch() {

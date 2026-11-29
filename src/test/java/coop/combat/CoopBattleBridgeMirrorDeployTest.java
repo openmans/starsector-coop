@@ -1,0 +1,346 @@
+package coop.combat;
+
+import com.fs.starfarer.api.Global;
+import com.fs.starfarer.api.campaign.CampaignFleetAPI;
+import com.fs.starfarer.api.campaign.FleetDataAPI;
+import com.fs.starfarer.api.campaign.LocationAPI;
+import com.fs.starfarer.api.campaign.SectorAPI;
+import com.fs.starfarer.api.campaign.rules.MemoryAPI;
+import com.fs.starfarer.api.combat.CombatEngineAPI;
+import com.fs.starfarer.api.combat.CombatFleetManagerAPI;
+import com.fs.starfarer.api.combat.ShipAPI;
+import com.fs.starfarer.api.fleet.FleetMemberAPI;
+import coop.fleet.CoopMirrorTags;
+import coop.testing.ProxyDefaults;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.lwjgl.util.vector.Vector2f;
+
+import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import static coop.testing.ProxyDefaults.defaultValue;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * The drop-in half of an allied battle: the partner's mirror fleet has to exist in the FIGHTING
+ * side's simulation. {@code battle.join(mirror)} makes it part of the campaign battle and deploys
+ * nothing, which is how the guest ended up streamed an arena with no hull and {@code pilots={}}.
+ *
+ * <p>Every claim here is about the idempotency rule: a hull that is already in
+ * {@code engine.getShips()} is never spawned twice, and the member id is read the same way the
+ * ownership match reads it ({@code getFleetMemberId()} first, the member object second).
+ */
+class CoopBattleBridgeMirrorDeployTest {
+
+    private final List<ShipAPI> engineShips = new ArrayList<>();
+    private final List<FleetMemberAPI> reserves = new ArrayList<>();
+    private final List<String> spawnedMemberIds = new ArrayList<>();
+    private final List<CampaignFleetAPI> locationFleets = new ArrayList<>();
+    /** When true the engine lists a hull it cannot name, the shape that defeats the id check. */
+    private boolean hideSpawnedShips;
+
+    @BeforeEach
+    void setUp() {
+        CoopBattleBridge.clearPartnerMirrorFleet();
+    }
+
+    @AfterEach
+    void tearDown() {
+        Global.setSector(null);
+        CoopBattleBridge.clearPartnerMirrorFleet();
+    }
+
+    @Test
+    void everyMissingMirrorHullIsDeployedOnceAndTheSecondCallSpawnsNothing() {
+        noteMirror("guest-a", "m-1", "m-2");
+        reserves.add(member("m-1"));
+        reserves.add(member("m-2"));
+
+        CombatEngineAPI engine = engine();
+
+        assertEquals(2, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a"),
+                "both missing mirror hulls are spawned into this engine");
+        assertEquals(List.of("m-1", "m-2"), spawnedMemberIds);
+        assertEquals(2, engineShips.size());
+
+        assertEquals(0, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a"),
+                "a hull already in engine.getShips() is never spawned a second time");
+        assertEquals(2, spawnedMemberIds.size());
+    }
+
+    @Test
+    void onlyTheHullsThatAreAbsentAreSpawned() {
+        noteMirror("guest-a", "m-1", "m-2");
+        reserves.add(member("m-1"));
+        reserves.add(member("m-2"));
+        engineShips.add(shipWithMemberId("m-1"));
+
+        CombatEngineAPI engine = engine();
+
+        assertEquals(1, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a"));
+        assertEquals(List.of("m-2"), spawnedMemberIds,
+                "the hull the engine already lists is skipped by member id");
+    }
+
+    @Test
+    void aHullThatOnlyKnowsItsMemberObjectStillCountsAsPresent() {
+        noteMirror("guest-a", "m-1", "m-2");
+        reserves.add(member("m-1"));
+        reserves.add(member("m-2"));
+        // No getFleetMemberId() answer - exactly the shape that made a deployed mirror invisible.
+        engineShips.add(shipWithoutFleetMemberId("m-1"));
+
+        CombatEngineAPI engine = engine();
+
+        assertEquals(Set.of("m-2"), CoopBattleBridge.missingPartnerMirrorMemberIds(engine, "guest-a"),
+                "the member object is the fallback id");
+        assertEquals(1, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a"));
+        assertEquals(List.of("m-2"), spawnedMemberIds);
+    }
+
+    @Test
+    void theCampaignMirrorFleetIsTheSourceWhenTheReservesHaveNothing() {
+        // The old hot-deploy path, kept: a mirror whose members never made it into the reserves is
+        // still deployable from the campaign fleet in the current location.
+        CampaignFleetAPI mirror = noteMirror("guest-a", "m-1", "m-2");
+        locationFleets.add(mirror);
+        installSector();
+
+        CombatEngineAPI engine = engine();
+
+        assertEquals(2, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a"));
+        assertEquals(List.of("m-1", "m-2"), spawnedMemberIds);
+    }
+
+    @Test
+    void aHullTheEngineCannotNameBackIsNotSpawnedAgain() {
+        noteMirror("guest-a", "m-1");
+        reserves.add(member("m-1"));
+        hideSpawnedShips = true; // the engine lists the hull but cannot say which member it is
+
+        CombatEngineAPI engine = engine();
+
+        assertEquals(1, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a"));
+        assertEquals(0, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a"),
+                "the deployed latch is what keeps an unreadable hull from being spawned every second");
+        assertEquals(List.of("m-1"), spawnedMemberIds);
+    }
+
+    @Test
+    void aMirrorWithNoSourceAnywhereSpawnsNothingAndDoesNotThrow() {
+        noteMirror("guest-a", "m-1");
+
+        CombatEngineAPI engine = engine();
+
+        assertEquals(0, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a"),
+                "no reserve and no campaign fleet: nothing can be spawned");
+        assertTrue(spawnedMemberIds.isEmpty());
+        assertEquals(Set.of("m-1"), CoopBattleBridge.missingPartnerMirrorMemberIds(engine, "guest-a"),
+                "and the hull is still reported missing, so a later frame retries");
+    }
+
+    @Test
+    void oneCallDeploysAtMostTheCapAndTheNextCallTakesTheRest() {
+        List<String> ids = new ArrayList<>();
+        for (int i = 0; i < CoopBattleBridge.MAX_MIRROR_DEPLOY_PER_CALL + 2; i++) {
+            ids.add("m-" + i);
+            reserves.add(member("m-" + i));
+        }
+        noteMirror("guest-a", ids.toArray(new String[0]));
+
+        CombatEngineAPI engine = engine();
+
+        assertEquals(CoopBattleBridge.MAX_MIRROR_DEPLOY_PER_CALL,
+                CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a"));
+        assertEquals(2, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a"),
+                "the remainder is deployed by a later attempt, not lost");
+        assertEquals(ids.size(), engineShips.size());
+    }
+
+    @Test
+    void deployTargetsPreferTheSessionRosterThenTheRecordedMirrorsThenTheOneToOneSlot() {
+        assertEquals(List.of(""), CoopBattleBridge.mirrorDeployTargets(Set.of()),
+                "nothing recorded anywhere: ask the anonymous 1:1 slot");
+
+        noteMirror("guest-a", "m-1");
+        assertEquals(List.of("guest-a"), CoopBattleBridge.mirrorDeployTargets(Set.of()),
+                "a pre-battle join that never armed live combat still has a named mirror");
+
+        assertEquals(List.of("guest-b"), CoopBattleBridge.mirrorDeployTargets(Set.of("guest-b")),
+                "the live-combat roster is the answer when it is not empty");
+    }
+
+    // ---- fixtures -------------------------------------------------------------------------------
+
+    /** Records one mirror fleet's membership the way the pump does, and returns the fleet proxy. */
+    private CampaignFleetAPI noteMirror(String playerId, String... memberIds) {
+        List<FleetMemberAPI> members = new ArrayList<>();
+        for (String id : memberIds) {
+            members.add(member(id));
+        }
+        CampaignFleetAPI fleet = fleet(playerId, members);
+        CoopBattleBridge.notePartnerMirrorFleet(playerId, fleet);
+        return fleet;
+    }
+
+    private void installSector() {
+        Object location = Proxy.newProxyInstance(
+                LocationAPI.class.getClassLoader(),
+                new Class<?>[]{LocationAPI.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getFleets" -> new ArrayList<>(locationFleets);
+                    case "getName" -> "Corvus";
+                    case "toString" -> "location";
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == args[0];
+                    default -> ProxyDefaults.defaultValue(method.getReturnType());
+                });
+        CampaignFleetAPI player = (CampaignFleetAPI) Proxy.newProxyInstance(
+                CampaignFleetAPI.class.getClassLoader(),
+                new Class<?>[]{CampaignFleetAPI.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getContainingLocation" -> location;
+                    case "getLocation" -> new Vector2f(0f, 0f);
+                    case "toString" -> "player";
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == args[0];
+                    default -> ProxyDefaults.defaultValue(method.getReturnType());
+                });
+        SectorAPI sector = (SectorAPI) Proxy.newProxyInstance(
+                SectorAPI.class.getClassLoader(),
+                new Class<?>[]{SectorAPI.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getPlayerFleet" -> player;
+                    case "toString" -> "sector";
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == args[0];
+                    default -> ProxyDefaults.defaultValue(method.getReturnType());
+                });
+        Global.setSector(sector);
+    }
+
+    private static CampaignFleetAPI fleet(String playerId, List<FleetMemberAPI> members) {
+        Map<String, Object> values = new LinkedHashMap<>();
+        values.put(CoopMirrorTags.PLAYER_MIRROR_TAG, Boolean.TRUE);
+        values.put(CoopMirrorTags.PLAYER_MIRROR_OWNER_ID, playerId);
+        MemoryAPI memory = (MemoryAPI) Proxy.newProxyInstance(
+                MemoryAPI.class.getClassLoader(),
+                new Class<?>[]{MemoryAPI.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getBoolean" -> Boolean.TRUE.equals(values.get((String) args[0]));
+                    case "getString" -> (String) values.get((String) args[0]);
+                    case "get" -> values.get((String) args[0]);
+                    case "contains" -> values.containsKey((String) args[0]);
+                    case "toString" -> "memory";
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == args[0];
+                    default -> ProxyDefaults.defaultValue(method.getReturnType());
+                });
+        FleetDataAPI data = (FleetDataAPI) Proxy.newProxyInstance(
+                FleetDataAPI.class.getClassLoader(),
+                new Class<?>[]{FleetDataAPI.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getMembersListCopy" -> List.copyOf(members);
+                    case "toString" -> "fleetData";
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == args[0];
+                    default -> ProxyDefaults.defaultValue(method.getReturnType());
+                });
+        return (CampaignFleetAPI) Proxy.newProxyInstance(
+                CampaignFleetAPI.class.getClassLoader(),
+                new Class<?>[]{CampaignFleetAPI.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getMemoryWithoutUpdate" -> memory;
+                    case "getFleetData" -> data;
+                    case "getName" -> "Mirror " + playerId;
+                    case "getLocation" -> new Vector2f(800f, 0f);
+                    case "toString" -> "mirror:" + playerId;
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == args[0];
+                    default -> ProxyDefaults.defaultValue(method.getReturnType());
+                });
+    }
+
+    private static FleetMemberAPI member(String id) {
+        return (FleetMemberAPI) Proxy.newProxyInstance(
+                CoopBattleBridgeMirrorDeployTest.class.getClassLoader(),
+                new Class<?>[]{FleetMemberAPI.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getId" -> id;
+                    case "isMothballed" -> false;
+                    case "toString" -> "member:" + id;
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == args[0];
+                    default -> defaultValue(method.getReturnType());
+                });
+    }
+
+    private ShipAPI shipWithMemberId(String id) {
+        return ship(id, null);
+    }
+
+    private ShipAPI shipWithoutFleetMemberId(String memberId) {
+        return ship(null, member(memberId));
+    }
+
+    /** A hull proxy: {@code fleetMemberId} null models getFleetMemberId() returning null. */
+    private static ShipAPI ship(String fleetMemberId, FleetMemberAPI member) {
+        return (ShipAPI) Proxy.newProxyInstance(
+                CoopBattleBridgeMirrorDeployTest.class.getClassLoader(),
+                new Class<?>[]{ShipAPI.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getFleetMemberId" -> fleetMemberId;
+                    case "getFleetMember" -> member;
+                    case "isAlive" -> true;
+                    case "isHulk" -> false;
+                    case "toString" -> "ship:" + (fleetMemberId != null ? fleetMemberId : member);
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == args[0];
+                    default -> defaultValue(method.getReturnType());
+                });
+    }
+
+    /** The engine, its side-0 fleet manager and the spawn seam the bridge writes through. */
+    private CombatEngineAPI engine() {
+        CombatFleetManagerAPI fm = (CombatFleetManagerAPI) Proxy.newProxyInstance(
+                CombatEngineAPI.class.getClassLoader(),
+                new Class<?>[]{CombatFleetManagerAPI.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getReservesCopy" -> List.copyOf(reserves);
+                    case "spawnFleetMember" -> {
+                        FleetMemberAPI member = (FleetMemberAPI) args[0];
+                        String id = member.getId();
+                        spawnedMemberIds.add(id);
+                        ShipAPI spawned = ship(id, member);
+                        engineShips.add(spawned);
+                        yield spawned;
+                    }
+                    case "getDeployedCopyDFM" -> List.of();
+                    case "toString" -> "fleetManager";
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == args[0];
+                    default -> defaultValue(method.getReturnType());
+                });
+        return (CombatEngineAPI) Proxy.newProxyInstance(
+                CombatEngineAPI.class.getClassLoader(),
+                new Class<?>[]{CombatEngineAPI.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getShips" -> hideSpawnedShips && !engineShips.isEmpty()
+                            ? List.of(ship(null, null)) : List.copyOf(engineShips);
+                    case "getFleetManager" -> fm;
+                    case "getMapHeight" -> 14_000f;
+                    case "getMapWidth" -> 18_000f;
+                    case "toString" -> "engine";
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == args[0];
+                    default -> defaultValue(method.getReturnType());
+                });
+    }
+}
