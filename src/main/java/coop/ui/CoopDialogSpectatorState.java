@@ -139,7 +139,18 @@ public final class CoopDialogSpectatorState {
 
     private static final long VOTE_BANNER_TTL_MILLIS = 12_000L;
 
+    /**
+     * How long a spectator window may outlive the last update from the speaker.
+     *
+     * <p>The speaker repeats its dialog at least every 1.5 s while it is still open, so two seconds of
+     * silence means the window is showing a picture of a conversation that no longer exists — which is
+     * exactly how the observation window turned into a dead end when the partner dropped.
+     */
+    public static final long REMOTE_DIALOG_TTL_MILLIS = 2_000L;
+
     private volatile SyncPayload remoteDialog;
+    /** Wall clock of the last OPEN sync accepted from the speaker; 0 = never stamped. */
+    private volatile long remoteDialogAtMillis;
     private volatile String dismissedDialogId = "";
     private volatile String manualRejoinDialogId = "";
     private volatile int localVotedIndex = -1;
@@ -192,6 +203,16 @@ public final class CoopDialogSpectatorState {
     }
 
     public synchronized void applyRemoteSync(SyncPayload payload) {
+        applyRemoteSync(payload, 0L);
+    }
+
+    /**
+     * Takes in one sync from the speaker.
+     *
+     * @param nowMillis the wall clock the sync arrived on, or 0 when the caller has none (which
+     *                  leaves the staleness clock unstamped, so nothing can be judged stale)
+     */
+    public synchronized void applyRemoteSync(SyncPayload payload, long nowMillis) {
         if (payload == null) {
             return;
         }
@@ -199,6 +220,7 @@ public final class CoopDialogSpectatorState {
             if (remoteDialog != null && (payload.dialogId().isEmpty()
                     || payload.dialogId().equals(remoteDialog.dialogId()))) {
                 remoteDialog = null;
+                remoteDialogAtMillis = 0L;
                 dismissedDialogId = "";
                 manualRejoinDialogId = "";
             }
@@ -211,7 +233,71 @@ public final class CoopDialogSpectatorState {
             manualRejoinDialogId = "";
         }
         remoteDialog = payload;
+        if (nowMillis > 0L) {
+            remoteDialogAtMillis = nowMillis;
+        }
     }
+
+    /**
+     * Forgets the partner's dialog outright — the disconnect and grace-window path. Separate from
+     * {@link #applyRemoteSync} because there is no speaker left to send the "closed" frame, and a
+     * window left pointing at a dialog nobody is having is the dead end this exists to prevent.
+     */
+    public synchronized void clearRemoteDialog() {
+        remoteDialog = null;
+        remoteDialogAtMillis = 0L;
+        dismissedDialogId = "";
+        manualRejoinDialogId = "";
+    }
+
+    /** When the last OPEN sync from the speaker arrived, or 0 when none was stamped. */
+    public long remoteDialogAtMillis() {
+        return remoteDialogAtMillis;
+    }
+
+    /**
+     * True when the dialog on screen has not been refreshed by the speaker for longer than
+     * {@link #REMOTE_DIALOG_TTL_MILLIS}. Never true for a dialog that was never stamped, so the
+     * headless path and the tests can build state without a clock.
+     */
+    public boolean remoteDialogStale(long nowMillis) {
+        SyncPayload current = remoteDialog;
+        if (current == null || !current.open()) {
+            return false;
+        }
+        long stamp = remoteDialogAtMillis;
+        if (stamp <= 0L || nowMillis <= 0L) {
+            return false;
+        }
+        return nowMillis - stamp >= REMOTE_DIALOG_TTL_MILLIS;
+    }
+
+    /**
+     * The one decision the spectator window closes by: the window must not stay open over a
+     * conversation that ended, that its speaker abandoned, or that stopped being refreshed.
+     *
+     * <p>Pure, so all three events are testable without a sector, a socket or a GL context:
+     * <ul>
+     *   <li>the speaker said the dialog is closed — {@code remoteDialog} is already null;</li>
+     *   <li>the partner is gone (disconnect or the reconnect grace window) — {@code partnerPresent}
+     *       false;</li>
+     *   <li>nothing has arrived from the speaker for the TTL.</li>
+     * </ul>
+     *
+     * @param nowMillis      wall clock
+     * @param partnerPresent whether the peer is still in the session
+     */
+    public boolean shouldSpectatorClose(long nowMillis, boolean partnerPresent) {
+        SyncPayload current = remoteDialog;
+        if (current == null || !current.open()) {
+            return true;
+        }
+        if (!partnerPresent) {
+            return true;
+        }
+        return remoteDialogStale(nowMillis);
+    }
+
 
     public SyncPayload activeRemoteDialog() {
         return remoteDialog;
@@ -371,6 +457,7 @@ public final class CoopDialogSpectatorState {
 
     public synchronized void reset() {
         remoteDialog = null;
+        remoteDialogAtMillis = 0L;
         dismissedDialogId = "";
         manualRejoinDialogId = "";
         localVotedIndex = -1;

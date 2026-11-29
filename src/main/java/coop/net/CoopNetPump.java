@@ -963,6 +963,13 @@ public class CoopNetPump implements EveryFrameScript {
     private final CoopTimeLock timeLock;
     private final CoopSharedPauseCoordinator pauseCoordinator = new CoopSharedPauseCoordinator();
     /**
+     * The last pause banner this client posted to the feed. A repeated guest screen heartbeat carries
+     * the same description, so the signature being unchanged is exactly "nothing new to say".
+     */
+    private String lastPostedPauseBanner = "";
+    /** Amber, the same colour the HUD uses for a paused world: the feed line explains that colour. */
+    private static final java.awt.Color PAUSE_FEED_COLOR = new java.awt.Color(255, 215, 120);
+    /**
      * Phase 7b: forces vanilla's toggle fast-forward mode + the shared 2x multiplier for the life of
      * the session, and owns the field write that mirrors the host's fast-forward onto the guest.
      * Constructing it touches no engine state; it resolves its handles lazily on first enforcement.
@@ -1287,6 +1294,10 @@ public class CoopNetPump implements EveryFrameScript {
         // list is what the host clicks on, so a row older than the frame it is drawn on is a row the
         // host aims at the wrong guest.
         this.intelFeed.setPlayerHooks(this::intelPlayerRows, this::kickGuest);
+        // Phase 31: the manual escape hatch for a pause the other side is holding. Its availability is
+        // read live, like the Players list, because a button that is one frame stale is a button the
+        // player presses for nothing.
+        this.intelFeed.setPauseReleaseHook(this::isPauseHeldByPartner, this::releasePartnerPause);
         this.sessionState.setMaxGuests(this.service.peerCapacity());
         coop.ui.CoopSessionIntelFeed.install(this.intelFeed);
         // Phase 28: same static-handle argument. The options page is constructed by the intel screen
@@ -4144,6 +4155,10 @@ public class CoopNetPump implements EveryFrameScript {
         // snapshot resumes applying this frame rather than the next one.
         tickAllyBattle();
         t = profiler.split(SECTION_BATTLE_BRIDGE, t);
+        // Phase 31: BEFORE the pause is applied, so the frame that notices the abandoned screen is the
+        // frame the world runs again. It reads no output of syncSharedPause - only the intents and the
+        // peer's silence - so nothing is lost by asking first.
+        tickAbandonedGuestPause(clockMillis.getAsLong());
         syncSharedPause();
         // Phase 28 M2: immediately behind it, because syncGuestSharedPauseIntent is where the
         // guest's apply boundary is crossed and the host is waiting to be told that it was.
@@ -5773,6 +5788,10 @@ public class CoopNetPump implements EveryFrameScript {
             // again, and a stale high-water mark would eat its first several pause presses. Nothing
             // older can still be in flight -- the connection that carried them is gone.
             pauseCoordinator.resetGuestIntentWatermark();
+            // Phase 31: same argument for the screen level, which is also edge-triggered from this
+            // side. The host forgot every intent it held, so a level that has not changed here has
+            // still never reached that host - the next frame re-sends it.
+            pauseCoordinator.resetGuestScreenIntentBookkeeping();
             // Every clock sample spans a stalled link, so none of them says anything about drift.
             clockReconciler.clearSamples();
             // Phase 20 M4: both roles owe the peer a roster on a resume, and neither may trust the
@@ -7785,8 +7804,17 @@ public class CoopNetPump implements EveryFrameScript {
             // very next frame, so a scripted "pause" on the guest was a no-op that reported success.
             boolean screenOpen = bridgePauseIntent || dialogOrMenu || (coreTab && optionsPolicy.appliedBool(
                     coop.config.CoopOptionsRegistry.PAUSE_ON_GUEST_SCREENS));
-            if (pauseCoordinator.updateGuestScreenLevel(screenOpen)) {
-                sendPauseIntent(CoopMessages.PauseSource.SCREEN, screenOpen);
+            boolean changed = pauseCoordinator.updateGuestScreenLevel(screenOpen);
+            // Phase 31: the level is repeated until the host has it, not only when it flips. One lost
+            // "closed" used to leave the host paused forever with nothing on either screen to explain
+            // it; a repeat a second makes the host's idempotent apply heal any desync within a second,
+            // and a repeat is also the guest's heartbeat - the host drops an abandoned screen pause
+            // after ten seconds of silence, and this is what keeps a live guest from looking dead.
+            long now = clockMillis.getAsLong();
+            if (changed || pauseCoordinator.guestScreenIntentDue(now)) {
+                PauseExplanation why = describeGuestPause();
+                pauseCoordinator.markGuestScreenLevelSent(now);
+                sendPauseIntent(CoopMessages.PauseSource.SCREEN, screenOpen, why.reason(), why.target());
             }
         } catch (RuntimeException | LinkageError ex) {
             // No sector / UI yet; leave the screen level as-is.
@@ -7798,7 +7826,8 @@ public class CoopNetPump implements EveryFrameScript {
             if (!allowed) {
                 coop.ui.CoopFeed.post("Coop: Host has disabled manual guest pause.", null);
             }
-            sendPauseIntent(CoopMessages.PauseSource.KEY, pauseCoordinator.desiredKeyPause());
+            sendPauseIntent(CoopMessages.PauseSource.KEY, pauseCoordinator.desiredKeyPause(),
+                    CoopMessages.PauseReason.KEY, "");
         }
         // Phase 25: guest Shift press toggles global fast-forward immediately.
         if (pauseCoordinator.consumeGuestFastForwardKeyPress()) {
@@ -7817,16 +7846,107 @@ public class CoopNetPump implements EveryFrameScript {
         log("outbound", message);
     }
 
-    private void sendPauseIntent(CoopMessages.PauseSource source, boolean paused) {
+    /**
+     * Puts one pause intent on the wire, with the optional explanation of WHY when the caller has one.
+     *
+     * <p>An intent whose reason is {@code NONE} and whose target is blank is built by the shipped
+     * single-argument codec path, so it is byte-for-byte the frame the protocol has always sent: the
+     * explanation is an addition, never a replacement.
+     */
+    private void sendPauseIntent(CoopMessages.PauseSource source, boolean paused,
+                                 CoopMessages.PauseReason reason, String target) {
         CoopMessages.Message message = CoopMessages.pauseIntent(
                 sessionState.sessionId(),
                 service.nextSeq(),
                 clockMillis.getAsLong(),
                 source,
                 paused,
-                pauseCoordinator.nextLocalSeq());
+                pauseCoordinator.nextLocalSeq(),
+                reason,
+                target);
         service.send(message);
         log("outbound", message);
+    }
+
+    /** What the guest is looking at, as the {@code PAUSE_INTENT} explanation: reason plus named target. */
+    private record PauseExplanation(CoopMessages.PauseReason reason, String target) {
+        static PauseExplanation none() {
+            return new PauseExplanation(CoopMessages.PauseReason.NONE, "");
+        }
+    }
+
+    /**
+     * Describes the screen the guest is holding the world still with, at the moment the intent is set.
+     *
+     * <p>Best-effort by design: this rides a cosmetic field, and a campaign battle whose fleet query
+     * throws must cost the explanation, never the pause itself. Order matches what the player would
+     * say out loud — a fight first, then the conversation or market they have open, then the menu,
+     * then the core tab.
+     */
+    private static PauseExplanation describeGuestPause() {
+        try {
+            SectorAPI sector = Global.getSector();
+            if (sector == null) {
+                return PauseExplanation.none();
+            }
+            com.fs.starfarer.api.campaign.CampaignUIAPI ui = sector.getCampaignUI();
+            String opponent = "";
+            try {
+                opponent = battleOpponentName(sector.getPlayerFleet());
+            } catch (RuntimeException | LinkageError ignored) {
+                // No fleet to ask, or no battle: the dialog/menu/tab below is the answer instead.
+            }
+            if (!opponent.isEmpty()) {
+                return new PauseExplanation(CoopMessages.PauseReason.COMBAT, opponent);
+            }
+            com.fs.starfarer.api.campaign.InteractionDialogAPI dialog =
+                    ui == null ? null : ui.getCurrentInteractionDialog();
+            if (dialog != null) {
+                com.fs.starfarer.api.campaign.SectorEntityToken target = dialog.getInteractionTarget();
+                com.fs.starfarer.api.campaign.econ.MarketAPI market =
+                        target == null ? null : target.getMarket();
+                // A docked market dialog is a trade screen to the player, and saying "торговля со
+                // станцией «Jangala»" is more use than "диалог с «Jangala»".
+                if (market != null && market.getName() != null && !market.getName().trim().isEmpty()) {
+                    return new PauseExplanation(CoopMessages.PauseReason.TRADE, market.getName().trim());
+                }
+                String name = target == null || target.getName() == null ? "" : target.getName().trim();
+                return new PauseExplanation(CoopMessages.PauseReason.DIALOG, name);
+            }
+            if (ui != null && ui.isShowingMenu()) {
+                return new PauseExplanation(CoopMessages.PauseReason.SCREEN, "MENU");
+            }
+            com.fs.starfarer.api.campaign.CoreUITabId tab = ui == null ? null : ui.getCurrentCoreTab();
+            if (tab != null) {
+                return new PauseExplanation(CoopMessages.PauseReason.SCREEN, tab.name());
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // A description that cannot be read is not a reason to lose the pause.
+        }
+        return PauseExplanation.none();
+    }
+
+    /** The name of the fleet the local player is fighting, or {@code ""} when not in a battle. */
+    private static String battleOpponentName(com.fs.starfarer.api.campaign.CampaignFleetAPI fleet) {
+        try {
+            com.fs.starfarer.api.campaign.BattleAPI battle = fleet == null ? null : fleet.getBattle();
+            if (battle == null) {
+                return "";
+            }
+            java.util.List<com.fs.starfarer.api.campaign.CampaignFleetAPI> others =
+                    battle.getOtherSideFor(fleet);
+            if (others == null) {
+                return "";
+            }
+            for (com.fs.starfarer.api.campaign.CampaignFleetAPI other : others) {
+                if (other != null && other.getName() != null && !other.getName().trim().isEmpty()) {
+                    return other.getName().trim();
+                }
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // No battle, or an engine that will not answer: the caller falls back to the dialog.
+        }
+        return "";
     }
 
     /**
@@ -7904,29 +8024,53 @@ public class CoopNetPump implements EveryFrameScript {
                 payload.requiredString("source"));
         boolean paused = Boolean.parseBoolean(payload.requiredString("paused"));
         long intentSeq = payload.requiredLong("intentSeq");
+        // Optional since the reason field exists: an older peer's frame, or one built with nothing to
+        // explain, decodes as NONE with an empty target and behaves exactly as before.
+        CoopMessages.PauseReason reason = CoopMessages.parsePauseReason(
+                payload.optionalString("reason", ""));
+        String target = payload.optionalString("target", "");
         boolean applied = source == CoopMessages.PauseSource.SCREEN
-                ? pauseCoordinator.applyGuestScreenPauseIntent(message.senderId(), paused, intentSeq)
+                ? pauseCoordinator.applyGuestScreenPauseIntent(
+                        message.senderId(), paused, intentSeq,
+                        // NONE is stored as no explanation at all: it is what an older peer's frame
+                        // decodes to, and "NONE" would read as a reason in the HUD.
+                        reason == CoopMessages.PauseReason.NONE ? "" : reason.name(), target)
                 : pauseCoordinator.applyGuestKeyPauseToggle(message.senderId(), paused, intentSeq);
         if (applied) {
             CoopLog.info(CoopNetPump.class, "Coop guest pause intent applied source=" + source
-                    + " paused=" + paused + " intentSeq=" + intentSeq);
-            // A frozen world with no explanation reads as a stuck pause: say who is holding it.
-            if (source == CoopMessages.PauseSource.SCREEN) {
-                String partner = partnerNameForFeed(message.senderId());
-                if (paused) {
-                    coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
-                                    "Coop: " + partner + " is on a screen - the world waits.",
-                                    "Coop: " + partner + " в меню - мир ждёт."),
-                            null);
-                } else {
-                    coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
-                                    "Coop: " + partner + " is back - the world runs again.",
-                                    "Coop: " + partner + " вернулся - мир идёт."),
-                            null);
-                }
-            }
+                    + " paused=" + paused + " intentSeq=" + intentSeq
+                    + (reason == CoopMessages.PauseReason.NONE ? "" : " reason=" + reason + " target=" + target));
+            // One feed line per CHANGE of who holds the pause and why — never one per message. Since
+            // the guest repeats its screen level once a second, keying on the message would write a
+            // line a second into the log; keying on the description writes one when the story changes.
+            publishPauseChange(message.senderId());
         }
     }
+
+    /**
+     * Posts the current pause banner to the feed when it differs from the last one posted.
+     *
+     * <p>The banner is the signature: it already names the holder, the reason and the target, so two
+     * consecutive heartbeats of the same pause produce the same string and therefore no line.
+     */
+    private void publishPauseChange(String senderId) {
+        String line = pauseBannerLine(senderId);
+        if (line.equals(lastPostedPauseBanner)) {
+            return;
+        }
+        boolean wasPaused = !lastPostedPauseBanner.isEmpty();
+        lastPostedPauseBanner = line;
+        if (!line.isEmpty()) {
+            coop.ui.CoopFeed.post(line, PAUSE_FEED_COLOR, coop.ui.CoopFeed.Severity.IMPORTANT);
+        } else if (wasPaused) {
+            String partner = partnerNameForFeed(senderId);
+            coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                            "Coop: " + partner + " is back - the world runs again.",
+                            "Coop: " + partner + " вернулся - мир идёт."),
+                    null);
+        }
+    }
+
 
 
     /** A guest's display name for feed lines, falling back to a neutral label. */
@@ -7942,6 +8086,165 @@ public class CoopNetPump implements EveryFrameScript {
         }
         return coop.ui.CoopUiLang.tr("the other player", "партнёр");
     }
+
+    // ---- Phase 31: who holds the pause, why, and how to get it back -------------------------------
+
+    /**
+     * The HUD's pause banner, or {@code ""} when nobody is holding the world still.
+     *
+     * <p>This is the answer to "the game is frozen and I cannot tell why": the holder, and what they
+     * have open. It rides its own HUD row so the link line keeps its old wording; the two together
+     * read "paused by guest's screen" over "Пауза · клиент Артур · бой с «Пиратский крейсер»".
+     *
+     * <p>Host side only, and that is a consequence of where the information lives: the reason arrives
+     * on the guest's {@code PAUSE_INTENT}, which only the host receives. A guest reads the holder
+     * from {@code TIME_SNAPSHOT.pausedBy} on the role line, as before.
+     */
+    public String pauseBannerLine() {
+        return pauseBannerLine("");
+    }
+
+    /**
+     * Same banner, but naming the fed-back holder from {@code senderId} when the caller is handling a
+     * message from them (a guest with several guests connected). An empty id falls back to the roster.
+     */
+    private String pauseBannerLine(String senderId) {
+        if (!isGameplaySessionActive() || !pauseCoordinator.effectivePaused()) {
+            return "";
+        }
+        // A reconnect hold is the session's pause, not a player's: the status row already says
+        // "guest disconnected, holding", and naming a player there would be a lie.
+        if (pauseCoordinator.reconnectHold()) {
+            return "";
+        }
+        String holder = hostPauseHolder();
+        if (holder.isEmpty()) {
+            return "";
+        }
+        boolean hostSide = CoopHudState.HOLDER_HOST.equals(holder)
+                || CoopHudState.HOLDER_COMBAT.equals(holder);
+        String name = "";
+        if (!hostSide) {
+            String id = senderId == null || senderId.isBlank()
+                    ? pauseCoordinator.guestScreenSenderId() : senderId;
+            if (id != null && !id.isBlank()) {
+                String fromRoster = partnerNameForFeed(id);
+                name = fromRoster == null ? "" : fromRoster.trim();
+            }
+            if (name.isEmpty()) {
+                String remote = remoteDisplayName();
+                name = remote == null ? "" : remote.trim();
+            }
+        }
+        String author = hostSide
+                ? coop.ui.CoopUiLang.tr("host", "хост")
+                : name.isEmpty()
+                        ? coop.ui.CoopUiLang.tr("guest", "клиент")
+                        : coop.ui.CoopUiLang.tr("guest " + name, "клиент " + name);
+
+        CoopMessages.PauseReason reason;
+        String target = "";
+        switch (holder) {
+            case CoopHudState.HOLDER_GUEST_SCREEN -> {
+                reason = CoopMessages.parsePauseReason(pauseCoordinator.guestScreenReason());
+                if (reason == CoopMessages.PauseReason.NONE) {
+                    // An old peer's frame carries no reason: the source token is still the truth.
+                    reason = CoopMessages.PauseReason.SCREEN;
+                }
+                target = pauseCoordinator.guestScreenTarget();
+            }
+            case CoopHudState.HOLDER_GUEST -> reason = CoopMessages.PauseReason.KEY;
+            case CoopHudState.HOLDER_COMBAT -> reason = CoopMessages.PauseReason.COMBAT;
+            default -> reason = CoopMessages.PauseReason.NONE;
+        }
+        return coop.ui.CoopSessionStatus.formatPauseBanner(author, reason, target, " · ");
+    }
+
+    /**
+     * Whether the pause this client observes is being held by the OTHER side — which is the only case
+     * the "release the partner's pause" control can act on.
+     */
+    public boolean isPauseHeldByPartner() {
+        if (!isGameplaySessionActive() || !service.isConnected()) {
+            return false;
+        }
+        if (service.role() == CoopConnectionRole.HOST) {
+            return pauseCoordinator.guestScreenPauseIntent()
+                    || (pauseCoordinator.allowGuestPause() && pauseCoordinator.guestKeyPauseIntent());
+        }
+        if (service.role() == CoopConnectionRole.GUEST) {
+            String fromHost = latestTimeSnapshot == null ? "" : latestTimeSnapshot.pausedBy();
+            return fromHost != null && fromHost.equals(CoopHudState.HOLDER_HOST);
+        }
+        return false;
+    }
+
+    /**
+     * Drops the pause the partner is holding, from the Intel page's button.
+     *
+     * <p>On the host this clears the guests' screen and manual pause intents directly — the host is
+     * the authority and does not need anyone's permission. On a guest it sends the manual-pause toggle
+     * that already means "let the world run", which the host honours when {@code allowGuestPause} is
+     * on. Neither can clear combat or the reconnect hold: those are correctness holds, not choices.
+     *
+     * @return true when something was actually released
+     */
+    public boolean releasePartnerPause() {
+        if (!isGameplaySessionActive()) {
+            return false;
+        }
+        if (service.role() == CoopConnectionRole.HOST) {
+            boolean held = pauseCoordinator.guestScreenPauseIntent()
+                    || (pauseCoordinator.allowGuestPause() && pauseCoordinator.guestKeyPauseIntent());
+            if (!held) {
+                return false;
+            }
+            pauseCoordinator.forceClearGuestScreenPauseIntent();
+            pauseCoordinator.forceClearGuestKeyPauseIntent();
+            CoopLog.info(CoopNetPump.class, "Coop host released the partner's pause from the intel page");
+            publishPauseChange("");
+            return true;
+        }
+        if (service.role() == CoopConnectionRole.GUEST && service.isConnected() && isPauseHeldByPartner()) {
+            pauseCoordinator.recordGuestPauseKeyPress();
+            CoopLog.info(CoopNetPump.class, "Coop guest asked the host to release the shared pause");
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Host only: release a screen pause whose owner has stopped talking.
+     *
+     * <p>The heartbeat ({@link CoopSharedPauseCoordinator#SCREEN_INTENT_HEARTBEAT_MILLIS}) is what
+     * makes silence meaningful: a live guest repeats its level once a second, so
+     * {@link CoopSharedPauseCoordinator#ABANDONED_SCREEN_PAUSE_MILLIS} of silence means the screen is
+     * not being held by anybody any more. Without this the world stayed frozen behind a screen whose
+     * owner had already gone — and the reconnect grace window, which owns the clock in that case, is
+     * not always what the player is looking at.
+     */
+    private void tickAbandonedGuestPause(long nowMillis) {
+        if (service.role() != CoopConnectionRole.HOST
+                || !isGameplaySessionActive()
+                || !service.isConnected()
+                || pauseCoordinator.reconnectHold()
+                || !pauseCoordinator.guestScreenPauseIntent()) {
+            return;
+        }
+        long silence = linkQuality.tcpSilenceMillis(nowMillis);
+        if (!CoopSharedPauseCoordinator.shouldReleaseAbandonedScreenPause(true, silence)) {
+            return;
+        }
+        pauseCoordinator.forceClearGuestScreenPauseIntent();
+        lastPostedPauseBanner = "";
+        CoopLog.warn(CoopNetPump.class, "Coop released an abandoned guest screen pause after "
+                + silence + " ms of silence from the peer");
+        coop.ui.CoopFeed.post(
+                coop.ui.CoopUiLang.tr("Partner is not answering - the pause is released.",
+                        "Партнёр не отвечает — пауза снята."),
+                PAUSE_FEED_COLOR, coop.ui.CoopFeed.Severity.IMPORTANT);
+    }
+
 
     private void handleFfIntent(CoopMessages.Message message) {
         if (service.role() != CoopConnectionRole.HOST || !isGameplaySessionActive()) {
@@ -8035,6 +8338,9 @@ public class CoopNetPump implements EveryFrameScript {
         pauseCoordinator.reset();
         hostSharedPauseInitialized = false;
         hostEffectivePauseApplied = false;
+        // The feed signature belongs to the session that just ended; carrying it over would silence
+        // the first pause line of the next one.
+        lastPostedPauseBanner = "";
     }
 
     private void maybeApplyTimeSnapshot() {
@@ -9230,6 +9536,9 @@ public class CoopNetPump implements EveryFrameScript {
         boolean wasPrimary = guestId.equals(sessionState.remotePlayerId());
         sessionState.hostRemoveGuest(guestId);
         pauseCoordinator.removeGuest(guestId);
+        // Phase 31: whatever banner that guest's pause put on the HUD is gone with them, and the
+        // signature must not silence the next pause line the feed posts.
+        lastPostedPauseBanner = "";
         interactionGate.releaseAllForPlayer(guestId);
         lobbyRoster.remove(guestId);
         peerPlayerNames.remove(guestId);
@@ -13453,6 +13762,20 @@ public class CoopNetPump implements EveryFrameScript {
                 return;
             }
             long now = clockMillis.getAsLong();
+            // Phase 31: the observation window must never outlive the conversation it shows. The
+            // speaker closing it and the peer vanishing are handled where they happen; this is the
+            // third event - the speaker stopped refreshing it - and it is the one that used to leave
+            // the host staring at an empty dialog until Esc happened to work.
+            if (dialogSpectatorDialogs.isRequested()
+                    && dialogSpectatorState.shouldSpectatorClose(now, true)) {
+                if (dialogSpectatorState.remoteDialogStale(now)) {
+                    CoopLog.info(CoopNetPump.class,
+                            "Coop closed the dialog spectator: no update from the partner for "
+                                    + coop.ui.CoopDialogSpectatorState.REMOTE_DIALOG_TTL_MILLIS + " ms");
+                    dialogSpectatorState.clearRemoteDialog();
+                }
+                dialogSpectatorDialogs.close();
+            }
             com.fs.starfarer.api.campaign.CampaignFleetAPI localFleet = sector.getPlayerFleet();
             com.fs.starfarer.api.campaign.LocationAPI localLoc =
                     localFleet == null ? null : localFleet.getContainingLocation();
@@ -13629,7 +13952,7 @@ public class CoopNetPump implements EveryFrameScript {
                     && payload.speakerId().equals(sessionState.localPlayerId())) {
                 return;
             }
-            dialogSpectatorState.applyRemoteSync(payload);
+            dialogSpectatorState.applyRemoteSync(payload, clockMillis.getAsLong());
             if (!payload.open() && dialogSpectatorDialogs.isRequested()) {
                 dialogSpectatorDialogs.close();
             }

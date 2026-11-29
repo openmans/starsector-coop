@@ -22,11 +22,34 @@ public final class CoopSharedPauseCoordinator {
 
     private static final String DEFAULT_GUEST_KEY = "guest";
 
+    /**
+     * How often an unchanged guest screen level is put back on the wire.
+     *
+     * <p>Screen intents used to be edge-triggered: one "screen open" and one "screen closed" for the
+     * whole visit. One lost or one missed "closed" then held the host's world paused forever, with
+     * nothing on either screen able to say why — the exact stuck state live testing found. A repeat
+     * of the current level every second makes any desync self-heal within a second, because the host
+     * applies the repeat idempotently.
+     */
+    public static final long SCREEN_INTENT_HEARTBEAT_MILLIS = 1_000L;
+
+    /**
+     * How long a guest screen pause may outlive the guest's own messages before the host drops it.
+     *
+     * <p>With {@link #SCREEN_INTENT_HEARTBEAT_MILLIS} a live guest speaks at least once a second, so
+     * ten seconds of silence means the guest is gone or wedged; a pause nobody can release is worse
+     * than a pause the guest re-asserts a second later if it turns out to be alive.
+     */
+    public static final long ABANDONED_SCREEN_PAUSE_MILLIS = 10_000L;
+
     // ---- Host authority state ----
     private boolean hostPauseIntent;
     private boolean allowGuestPause = true;
     private final Map<String, Boolean> guestKeyPauseIntents = new HashMap<>();
     private final Map<String, Boolean> guestScreenPauseIntents = new HashMap<>();
+    /** Optional explanation that rode the guest's last SCREEN intent; cleared with the intent. */
+    private final Map<String, String> guestScreenReasons = new HashMap<>();
+    private final Map<String, String> guestScreenTargets = new HashMap<>();
     private final Map<String, Long> appliedGuestSeqs = new HashMap<>();
     private boolean eitherInCombat;
     private boolean liveWorldInCombat;
@@ -39,6 +62,14 @@ public final class CoopSharedPauseCoordinator {
 
     // ---- Guest local outgoing state ----
     private boolean guestScreenLevel;
+    /** True until the current screen level has been put on the wire at least once. */
+    private boolean guestScreenIntentUnsent = true;
+    /** Set by {@link #resetGuestScreenIntentBookkeeping()}: the level must go out even unchanged. */
+    private boolean guestScreenIntentResendRequested;
+    /** When the current level was last sent; the heartbeat is measured from here. */
+    private long guestScreenIntentSentAtMillis;
+    /** The level that was last sent, so a change is still an immediate send. */
+    private boolean guestScreenIntentSentLevel;
     private boolean pendingGuestKeyPress;
     private long localSeqCounter;
 
@@ -131,6 +162,23 @@ public final class CoopSharedPauseCoordinator {
 
     /** Records a guest's screen-open pause intent with per-sender last-writer-wins debounce. */
     public synchronized boolean applyGuestScreenPauseIntent(String senderId, boolean paused, long seq) {
+        return applyGuestScreenPauseIntent(senderId, paused, seq, null, null);
+    }
+
+    /**
+     * Records a guest's screen-open pause intent, with the optional explanation that rode it.
+     *
+     * <p><b>Idempotent by construction.</b> The guest repeats its current level once a second
+     * (see {@link #SCREEN_INTENT_HEARTBEAT_MILLIS}); every repeat carries a newer {@code seq}, so it
+     * is applied, and the only thing it does is set the same boolean and the same two description
+     * strings. The effective pause therefore cannot flap, which is what lets the host's feed and HUD
+     * key their output on a change of description rather than on every message.
+     *
+     * @param reason the {@code PAUSE_INTENT} reason token, or null when the frame carried none
+     * @param target the named target (fleet, market, tab), or null
+     */
+    public synchronized boolean applyGuestScreenPauseIntent(String senderId, boolean paused, long seq,
+                                                            String reason, String target) {
         String key = normalizeSender(senderId);
         if (seq <= appliedGuestSeqs.getOrDefault(key, Long.MIN_VALUE)) {
             return false;
@@ -138,10 +186,47 @@ public final class CoopSharedPauseCoordinator {
         appliedGuestSeqs.put(key, seq);
         if (paused) {
             guestScreenPauseIntents.put(key, Boolean.TRUE);
+            guestScreenReasons.put(key, reason == null ? "" : reason.trim());
+            guestScreenTargets.put(key, target == null ? "" : target.trim());
         } else {
             guestScreenPauseIntents.remove(key);
+            guestScreenReasons.remove(key);
+            guestScreenTargets.remove(key);
         }
         return true;
+    }
+
+    /**
+     * The explanation that last rode the held screen pause: reason token first (empty when none),
+     * then the first named target. Both are empty whenever no guest is on a screen, so a caller can
+     * read them without checking the holder first.
+     */
+    public synchronized String guestScreenReason() {
+        for (String value : guestScreenReasons.values()) {
+            if (value != null && !value.isEmpty()) {
+                return value;
+            }
+        }
+        return "";
+    }
+
+    public synchronized String guestScreenTarget() {
+        for (String value : guestScreenTargets.values()) {
+            if (value != null && !value.isEmpty()) {
+                return value;
+            }
+        }
+        return "";
+    }
+
+    /** The sender whose screen intent is holding the pause, or {@code ""} when none is. */
+    public synchronized String guestScreenSenderId() {
+        for (String key : guestScreenPauseIntents.keySet()) {
+            if (key != null && !key.isEmpty()) {
+                return key;
+            }
+        }
+        return "";
     }
 
     /** Clears all pause intents and seq watermark belonging to one departing guest (Phase 27). */
@@ -149,6 +234,8 @@ public final class CoopSharedPauseCoordinator {
         String key = normalizeSender(senderId);
         guestKeyPauseIntents.remove(key);
         guestScreenPauseIntents.remove(key);
+        guestScreenReasons.remove(key);
+        guestScreenTargets.remove(key);
         appliedGuestSeqs.remove(key);
     }
 
@@ -163,6 +250,43 @@ public final class CoopSharedPauseCoordinator {
     /** Clears all guest seq watermarks (single-guest resume or full reconnect). */
     public synchronized void resetGuestIntentWatermark() {
         appliedGuestSeqs.clear();
+    }
+
+    /**
+     * Host override: drop every guest's screen pause (and its explanation), keeping the seq
+     * watermarks so an older repeated frame cannot resurrect what was just released.
+     *
+     * <p>Used by the emergency release (a guest that has gone silent) and by the manual "release the
+     * partner's pause" control. A guest that is actually still on a screen re-asserts within
+     * {@link #SCREEN_INTENT_HEARTBEAT_MILLIS}, which is the right outcome: the release is aimed at a
+     * pause nobody is holding any more.
+     */
+    public synchronized void forceClearGuestScreenPauseIntent() {
+        guestScreenPauseIntents.clear();
+        guestScreenReasons.clear();
+        guestScreenTargets.clear();
+    }
+
+    /** Clears one guest's screen pause and explanation without touching its seq watermark. */
+    public synchronized void forceClearGuestScreenPauseIntent(String senderId) {
+        String key = normalizeSender(senderId);
+        guestScreenPauseIntents.remove(key);
+        guestScreenReasons.remove(key);
+        guestScreenTargets.remove(key);
+    }
+
+    /**
+     * Whether an abandoned guest screen pause should be released: the pause is held by a SCREEN
+     * intent and the peer has not sent a single message for longer than the silence threshold.
+     *
+     * <p>Pure, and static, so the decision is testable without a sector, a socket or a clock.
+     *
+     * @param guestScreenPauseHeld whether a guest's screen intent is holding the pause
+     * @param peerSilenceMillis    how long since any message arrived from the peer, in millis
+     */
+    public static boolean shouldReleaseAbandonedScreenPause(boolean guestScreenPauseHeld,
+                                                            long peerSilenceMillis) {
+        return guestScreenPauseHeld && peerSilenceMillis >= ABANDONED_SCREEN_PAUSE_MILLIS;
     }
 
     /** Clears one guest's seq watermark on that peer's resume (Phase 27). */
@@ -311,6 +435,54 @@ public final class CoopSharedPauseCoordinator {
         return guestScreenLevel;
     }
 
+    /**
+     * Whether the current screen level still has to go out this frame: immediately when it changed
+     * since the last send, otherwise once every {@link #SCREEN_INTENT_HEARTBEAT_MILLIS}, and once
+     * more after {@link #resetGuestScreenIntentBookkeeping()}.
+     *
+     * <p>Pure w.r.t. the wire: it only reads the send bookkeeping, so the pump can ask it every frame
+     * and still emit one message per second instead of sixty. A level that has never been sent is
+     * deliberately NOT due: a session starting with nothing open sends nothing, exactly as before the
+     * heartbeat existed.
+     */
+    public synchronized boolean guestScreenIntentDue(long nowMillis) {
+        if (guestScreenIntentResendRequested) {
+            return true;
+        }
+        if (guestScreenIntentSentLevel != guestScreenLevel) {
+            // A change since the last send is always news — including the very first change of a
+            // session, whose "last send" is the level the session started at.
+            return true;
+        }
+        if (guestScreenIntentUnsent) {
+            // Nothing has ever been sent and the level is still the one the session started with:
+            // a session that begins with nothing open sends nothing, exactly as before the heartbeat.
+            return false;
+        }
+        return nowMillis - guestScreenIntentSentAtMillis >= SCREEN_INTENT_HEARTBEAT_MILLIS;
+    }
+
+    /** Records that the current screen level has just been put on the wire. */
+    public synchronized void markGuestScreenLevelSent(long nowMillis) {
+        guestScreenIntentUnsent = false;
+        guestScreenIntentResendRequested = false;
+        guestScreenIntentSentAtMillis = nowMillis;
+        guestScreenIntentSentLevel = guestScreenLevel;
+    }
+
+    /**
+     * Forgets the send bookkeeping, so the next frame re-sends whatever the level is.
+     *
+     * <p>Called on a session resume: the host has forgotten the peer's intents and seq watermark, and
+     * a level that "has not changed" from this side has not been delivered to that host at all.
+     */
+    public synchronized void resetGuestScreenIntentBookkeeping() {
+        guestScreenIntentUnsent = true;
+        guestScreenIntentResendRequested = true;
+        guestScreenIntentSentAtMillis = 0L;
+        guestScreenIntentSentLevel = guestScreenLevel;
+    }
+
     public synchronized void setObservedPaused(boolean paused) {
         observedPaused = paused;
     }
@@ -329,6 +501,8 @@ public final class CoopSharedPauseCoordinator {
         allowGuestPause = true;
         guestKeyPauseIntents.clear();
         guestScreenPauseIntents.clear();
+        guestScreenReasons.clear();
+        guestScreenTargets.clear();
         appliedGuestSeqs.clear();
         eitherInCombat = false;
         liveWorldInCombat = false;
@@ -337,6 +511,9 @@ public final class CoopSharedPauseCoordinator {
         observedFastForward = false;
         pendingGuestFfKeyPress = false;
         guestScreenLevel = false;
+        guestScreenIntentUnsent = true;
+        guestScreenIntentSentAtMillis = 0L;
+        guestScreenIntentSentLevel = false;
         pendingGuestKeyPress = false;
         localSeqCounter = 0L;
         observedPaused = false;

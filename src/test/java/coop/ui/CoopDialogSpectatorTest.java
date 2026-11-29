@@ -260,4 +260,141 @@ class CoopDialogSpectatorTest {
         assertFalse(state.requestReopenDismissed());
         assertEquals("", state.spectatorRejoinBanner("corvus"));
     }
+
+    // ---- the window must never be a dead end -------------------------------------------------------
+
+    /** Minimal open/closed payload; the auto-close rules only look at the id and the open flag. */
+    private static CoopDialogSpectatorState.SyncPayload payload(String dialogId, boolean open) {
+        return new CoopDialogSpectatorState.SyncPayload(
+                dialogId, "guest-1", "Артур", "corvus", "DIALOG", open, "Jangala", "",
+                open ? List.of("Welcome to Jangala.") : List.of(),
+                open ? List.of(new CoopDialogSpectatorState.OptionView("Open market", true)) : List.of(),
+                List.of(), List.of(), -1, 0.5f, 0.5f, -1, "");
+    }
+
+    /** A dialog whose option panel records what was added to it, and nothing else. */
+    private static InteractionDialogAPI fakeDialog(java.util.List<Object> addedOptions) {
+        com.fs.starfarer.api.campaign.OptionPanelAPI options =
+                (com.fs.starfarer.api.campaign.OptionPanelAPI) java.lang.reflect.Proxy.newProxyInstance(
+                        com.fs.starfarer.api.campaign.OptionPanelAPI.class.getClassLoader(),
+                        new Class<?>[] {com.fs.starfarer.api.campaign.OptionPanelAPI.class},
+                        (proxy, method, args) -> {
+                            if ("addOption".equals(method.getName()) && args != null && args.length >= 2) {
+                                addedOptions.add(args[1]);
+                            }
+                            return defaultValue(method.getReturnType());
+                        });
+        return (InteractionDialogAPI) java.lang.reflect.Proxy.newProxyInstance(
+                InteractionDialogAPI.class.getClassLoader(),
+                new Class<?>[] {InteractionDialogAPI.class},
+                (proxy, method, args) -> "getOptionPanel".equals(method.getName())
+                        ? options : defaultValue(method.getReturnType()));
+    }
+
+    private static Object defaultValue(Class<?> type) {
+        if (type == boolean.class) {
+            return false;
+        }
+        if (type == int.class) {
+            return 0;
+        }
+        if (type == long.class) {
+            return 0L;
+        }
+        if (type == float.class) {
+            return 0f;
+        }
+        if (type == double.class) {
+            return 0d;
+        }
+        if (type == short.class) {
+            return (short) 0;
+        }
+        if (type == byte.class) {
+            return (byte) 0;
+        }
+        if (type == char.class) {
+            return (char) 0;
+        }
+        return null;
+    }
+
+    @Test
+    void theSpectatorWindowAlwaysCarriesACloseOption() {
+        CoopUiLang.setRussian(true);
+        assertEquals("Закрыть окно наблюдения (Esc)", CoopDialogSpectatorPlugin.closeOptionLabel());
+        CoopUiLang.setRussian(false);
+        assertEquals("Close the observation window (Esc)", CoopDialogSpectatorPlugin.closeOptionLabel());
+        CoopUiLang.setRussian(true);
+
+        // init() must put that option on the dialog's own option panel - not only inside the custom
+        // panel, which is the half that used to be empty when the window became a dead end.
+        java.util.List<Object> added = new java.util.ArrayList<>();
+        CoopDialogSpectatorPlugin plugin =
+                new CoopDialogSpectatorPlugin(new CoopDialogSpectatorState(), null, null);
+        plugin.init(fakeDialog(added));
+
+        assertTrue(added.contains(CoopDialogSpectatorPlugin.OPTION_CLOSE_ID),
+                "the close option must be on the panel, got " + added);
+    }
+
+    @Test
+    void choosingTheCloseOptionDismissesTheWindow() {
+        java.util.concurrent.atomic.AtomicInteger closed = new java.util.concurrent.atomic.AtomicInteger();
+        CoopDialogSpectatorPlugin plugin = new CoopDialogSpectatorPlugin(
+                new CoopDialogSpectatorState(), null, closed::incrementAndGet);
+
+        assertFalse(plugin.isDismissedForTest());
+        plugin.optionSelected(CoopDialogSpectatorPlugin.closeOptionLabel(),
+                CoopDialogSpectatorPlugin.OPTION_CLOSE_ID);
+
+        assertTrue(plugin.isDismissedForTest());
+        assertEquals(1, closed.get(), "the controller is told to stop asking for the slot");
+    }
+
+    @Test
+    void theObservationWindowAutoClosesOnTheThreeAbandonmentEvents() {
+        CoopDialogSpectatorState state = new CoopDialogSpectatorState();
+        long opened = 10_000L;
+        state.applyRemoteSync(payload("dlg-1", true), opened);
+
+        // (1) being refreshed: the window stays.
+        assertFalse(state.shouldSpectatorClose(opened + 500L, true));
+        assertFalse(state.remoteDialogStale(opened + 500L));
+
+        // (2) nothing has arrived for two seconds: the conversation on screen is over.
+        long ttl = CoopDialogSpectatorState.REMOTE_DIALOG_TTL_MILLIS;
+        assertFalse(state.remoteDialogStale(opened + ttl - 1L));
+        assertTrue(state.remoteDialogStale(opened + ttl));
+        assertTrue(state.shouldSpectatorClose(opened + ttl, true));
+
+        // A refresh re-arms it.
+        state.applyRemoteSync(payload("dlg-1", true), opened + ttl);
+        assertFalse(state.shouldSpectatorClose(opened + ttl + 100L, true));
+
+        // (3) the partner dropped: the disconnect and the reconnect grace window both land here.
+        assertTrue(state.shouldSpectatorClose(opened + ttl + 100L, false));
+
+        // (1 again) the speaker said the dialog is closed.
+        state.applyRemoteSync(payload("dlg-1", false), opened + ttl + 200L);
+        assertNull(state.activeRemoteDialog());
+        assertTrue(state.shouldSpectatorClose(opened + ttl + 200L, true));
+
+        // An abandoned payload can also be dropped outright rather than waited out.
+        state.applyRemoteSync(payload("dlg-2", true), opened + ttl + 300L);
+        assertTrue(state.hasActiveRemoteDialog());
+        state.clearRemoteDialog();
+        assertFalse(state.hasActiveRemoteDialog());
+        assertTrue(state.shouldSpectatorClose(opened + ttl + 300L, true));
+    }
+
+    @Test
+    void aDialogThatWasNeverStampedIsNeverJudgedStale() {
+        // The headless and test paths carry no clock; a missing stamp must not close a live window.
+        CoopDialogSpectatorState state = new CoopDialogSpectatorState();
+        state.applyRemoteSync(payload("dlg-1", true));
+        assertEquals(0L, state.remoteDialogAtMillis());
+        assertFalse(state.remoteDialogStale(System.currentTimeMillis()));
+        assertFalse(state.shouldSpectatorClose(System.currentTimeMillis(), true));
+    }
 }

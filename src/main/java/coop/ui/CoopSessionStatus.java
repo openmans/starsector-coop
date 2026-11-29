@@ -1,5 +1,7 @@
 package coop.ui;
 
+import coop.net.CoopMessages;
+
 /**
  * R4: one frame's worth of <em>session health</em> for the second HUD row — ping, jitter (the
  * "quality" number), datagram loss, the transport, the state-stream rate, the combat tick's dropped
@@ -64,6 +66,98 @@ public record CoopSessionStatus(boolean active,
     public static final String VERDICT_WARN = "warn";
     /** One of the doctor's thresholds is met: RTT or loss past the degraded line. */
     public static final String VERDICT_DEGRADED = "degraded";
+
+    /**
+     * The shared-pause banner: who is holding the world still and what exactly they are doing.
+     *
+     * <p>Lives here, next to the other HUD wording, because it has to be formattable in a unit test
+     * with no sector and no GL — and because {@code "paused by guest's screen"} was the answer to
+     * "the game is frozen" that told a player nothing about which of them did it or why.
+     *
+     * <p>Shapes (RU / EN):
+     * <pre>
+     * Пауза · клиент Артур · бой с «Пиратский крейсер»     Paused · guest Artur · fighting "Pirate Cruiser"
+     * Пауза · клиент Артур · торговля со станцией «X»      Paused · guest Artur · trade at "X"
+     * Пауза · клиент Артур · экран флота                   Paused · guest Artur · fleet screen
+     * Пауза · хост · ручная пауза                          Paused · host · manual pause
+     * Пауза · хост                                          Paused · host
+     * </pre>
+     *
+     * @param authorLabel the already-localized holder ("хост", "клиент Артур"); blank means nobody
+     * @param reason      what they are doing; null or {@link CoopMessages.PauseReason#NONE} draws the
+     *                    author alone rather than guessing
+     * @param target      the named target (enemy fleet, market, core tab id, or {@code MENU}), or
+     *                    null/blank when the reason does not name one
+     * @param separator   {@link CoopHudState#SEPARATOR_DOT} or {@link CoopHudState#SEPARATOR_PIPE};
+     *                    null or blank falls back to the pipe, which every bitmap font has
+     * @return the banner, or {@code ""} when nobody holds the pause
+     */
+    public static String formatPauseBanner(String authorLabel, CoopMessages.PauseReason reason,
+                                           String target, String separator) {
+        String author = authorLabel == null ? "" : authorLabel.trim();
+        CoopMessages.PauseReason why = reason == null ? CoopMessages.PauseReason.NONE : reason;
+        if (author.isEmpty() && why == CoopMessages.PauseReason.NONE) {
+            return "";
+        }
+        String sep = separator == null || separator.isEmpty()
+                ? CoopHudState.SEPARATOR_PIPE
+                : separator;
+        String name = target == null ? "" : target.trim();
+        StringBuilder line = new StringBuilder(64);
+        line.append(CoopUiLang.tr("Paused", "Пауза"));
+        if (!author.isEmpty()) {
+            line.append(sep).append(author);
+        }
+        String phrase = pausePhrase(why, name);
+        if (!phrase.isEmpty()) {
+            line.append(sep).append(phrase);
+        }
+        return line.toString();
+    }
+
+    /**
+     * The "what they are doing" half of {@link #formatPauseBanner}. Each reason owns its own grammar:
+     * a named entity is quoted («…» / "…"), a core tab is a noun phrase of its own, and an un-named
+     * target degrades to the generic wording rather than an empty pair of quotes.
+     */
+    static String pausePhrase(CoopMessages.PauseReason reason, String target) {
+        String name = target == null ? "" : target.trim();
+        boolean named = !name.isEmpty();
+        return switch (reason == null ? CoopMessages.PauseReason.NONE : reason) {
+            case NONE -> "";
+            case KEY -> CoopUiLang.tr("manual pause", "ручная пауза");
+            case COMBAT -> named
+                    ? CoopUiLang.tr("fighting \"" + name + "\"", "бой с «" + name + "»")
+                    : CoopUiLang.tr("combat", "бой");
+            case DIALOG -> named
+                    ? CoopUiLang.tr("dialog with \"" + name + "\"", "диалог с «" + name + "»")
+                    : CoopUiLang.tr("dialog", "диалог");
+            case TRADE -> named
+                    ? CoopUiLang.tr("trade at \"" + name + "\"", "торговля со станцией «" + name + "»")
+                    : CoopUiLang.tr("trade", "торговля");
+            case SCREEN -> screenPhrase(name, named);
+        };
+    }
+
+    /**
+     * Core tabs (and the in-game menu) as words. The wire carries the {@code CoreUITabId} name, which
+     * is engine vocabulary — {@code FLEET}, not "экран флота" — so the translation belongs here, next
+     * to the other wording, and an unknown tab lands as a quoted name rather than disappearing.
+     */
+    private static String screenPhrase(String name, boolean named) {
+        if (!named) {
+            return CoopUiLang.tr("screen", "экран");
+        }
+        return switch (name.toUpperCase(java.util.Locale.ROOT)) {
+            case "FLEET" -> CoopUiLang.tr("fleet screen", "экран флота");
+            case "CHARACTER" -> CoopUiLang.tr("character screen", "экран персонажа");
+            case "REFIT" -> CoopUiLang.tr("refit screen", "переоборудование");
+            case "CARGO" -> CoopUiLang.tr("cargo hold", "трюм");
+            case "INTEL" -> CoopUiLang.tr("intel screen", "интеллект");
+            case "MENU" -> CoopUiLang.tr("menu", "меню");
+            default -> CoopUiLang.tr("screen \"" + name + "\"", "экран «" + name + "»");
+        };
+    }
 
     /**
      * RTT at or above this is degraded. Mirrors {@code CoopLinkQuality.DEGRADED_RTT_MILLIS}, which is

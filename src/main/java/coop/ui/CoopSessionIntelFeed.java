@@ -77,6 +77,8 @@ public final class CoopSessionIntelFeed {
     private volatile java.util.function.BooleanSupplier dialogSpectatorRejoinAvailable;
     private volatile java.util.function.Supplier<String> dialogSpectatorRejoinLabel;
     private volatile Runnable dialogSpectatorRejoinOpener;
+    private volatile java.util.function.BooleanSupplier pauseReleaseAvailable;
+    private volatile java.util.function.BooleanSupplier pauseReleaseAction;
 
     /** Wall-clock timestamp plus the line; the display age is derived at snapshot time. */
     private record EventEntry(long atMillis, String line) {
@@ -354,6 +356,61 @@ public final class CoopSessionIntelFeed {
             } catch (RuntimeException | LinkageError ignored) {
                 // UI button must never crash the intel or comm dialog.
             }
+        }
+    }
+
+    /**
+     * Registers the pump hooks behind the "release the partner's pause" control.
+     *
+     * <p>Two hooks rather than one, exactly like the Kick row: whether the button belongs on the page
+     * is a different question from what pressing it does, and the pump answers both from live state.
+     *
+     * @param available true while the pause this client sees is held by the other side
+     * @param release   the action; answers whether anything was actually released
+     */
+    public void setPauseReleaseHook(java.util.function.BooleanSupplier available,
+                                    java.util.function.BooleanSupplier release) {
+        this.pauseReleaseAvailable = available;
+        this.pauseReleaseAction = release;
+    }
+
+    /**
+     * Whether the "release the partner's pause" control belongs on the page at all.
+     *
+     * <p>Only while the OTHER side is holding the pause: a control that is visible when it would do
+     * nothing teaches the player to ignore it, and this one exists to be reached for in exactly the
+     * moment the world is frozen and nobody can say why.
+     */
+    public static boolean isPauseReleaseAvailable() {
+        CoopSessionIntelFeed feed = active;
+        if (feed == null || feed.currentRole() == CoopConnectionRole.NONE) {
+            return false;
+        }
+        java.util.function.BooleanSupplier check = feed.pauseReleaseAvailable;
+        if (check == null) {
+            return false;
+        }
+        try {
+            return check.getAsBoolean();
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    /** Asks the pump to drop the pause the partner is holding. False when nothing was released. */
+    public static boolean requestReleasePartnerPause() {
+        CoopSessionIntelFeed feed = active;
+        if (feed == null || feed.currentRole() == CoopConnectionRole.NONE) {
+            return false;
+        }
+        java.util.function.BooleanSupplier release = feed.pauseReleaseAction;
+        if (release == null) {
+            return false;
+        }
+        try {
+            return release.getAsBoolean();
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
         }
     }
 

@@ -445,4 +445,50 @@ class CoopSessionIntelFeedTest {
 
         assertFalse(CoopSessionIntelFeed.requestKick("guest-a"));
     }
+
+    // ---- Phase 31: the "release the partner's pause" control ---------------------------------------
+
+    @Test
+    void thePauseReleaseControlIsOfferedOnlyWhileThePartnerHoldsThePause() {
+        java.util.concurrent.atomic.AtomicBoolean held = new java.util.concurrent.atomic.AtomicBoolean(false);
+        CoopSessionIntelFeed.install(feed);
+        try {
+            assertFalse(CoopSessionIntelFeed.isPauseReleaseAvailable(), "no feed role, no control");
+
+            feed.publishSession(CoopConnectionRole.HOST, "session active", "Host");
+            assertFalse(CoopSessionIntelFeed.isPauseReleaseAvailable(),
+                    "no pump hook, no control");
+
+            feed.setPauseReleaseHook(held::get, () -> true);
+            assertFalse(CoopSessionIntelFeed.isPauseReleaseAvailable(),
+                    "the host is not holding anybody else's pause");
+
+            held.set(true);
+            assertTrue(CoopSessionIntelFeed.isPauseReleaseAvailable());
+            assertTrue(CoopSessionIntelFeed.requestReleasePartnerPause());
+
+            feed.setPauseReleaseHook(null, null);
+            assertFalse(CoopSessionIntelFeed.isPauseReleaseAvailable(), "the hook can be withdrawn");
+        } finally {
+            CoopSessionIntelFeed.uninstall();
+        }
+    }
+
+    @Test
+    void aBreakingPauseReleaseHookAnswersFalseRatherThanPropagating() {
+        CoopSessionIntelFeed.install(feed);
+        try {
+            feed.publishSession(CoopConnectionRole.HOST, "session active", "Host");
+            feed.setPauseReleaseHook(() -> {
+                throw new IllegalStateException("no pause state");
+            }, () -> {
+                throw new IllegalStateException("transport gone");
+            });
+
+            assertFalse(CoopSessionIntelFeed.isPauseReleaseAvailable());
+            assertFalse(CoopSessionIntelFeed.requestReleasePartnerPause());
+        } finally {
+            CoopSessionIntelFeed.uninstall();
+        }
+    }
 }

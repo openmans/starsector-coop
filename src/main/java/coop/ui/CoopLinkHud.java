@@ -149,6 +149,12 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
     private String cachedNetFaultLine = "";
     /** The transient notice, or {@code ""}; read on the refresh tick like everything else here. */
     private String cachedNoticeLine = "";
+    /**
+     * Phase 31: the pause banner naming the holder and what they are doing, or {@code ""} when the
+     * world is running. Its own row because the role line's {@code paused by …} segment is the link
+     * vocabulary ("guest's screen"), and this is the sentence a player actually needs.
+     */
+    private String cachedPauseBanner = "";
     /** Live BG3-style partner dialog vote banner shown top-center over the speaker's open dialog. */
     private String cachedVoteBanner = "";
     /** Clickable top-center prompt shown when the player closed the spectator window while partner is still in a dialog. */
@@ -315,6 +321,15 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
         }
 
         int row = cachedLine.isEmpty() ? 0 : 1;
+        if (!cachedPauseBanner.isEmpty()) {
+            // Directly under the role line, because it explains the amber that line is already drawn
+            // in: "paused by guest's screen" over "Пауза · клиент Артур · бой с «Пиратский крейсер»".
+            float bannerWidth = font.width(cachedPauseBanner);
+            HudAnchor bannerAnchor = anchor(corner, screenWidth, screenHeight, bannerWidth, lineHeight);
+            font.draw(cachedPauseBanner, bannerAnchor.x(),
+                    rowY(corner, bannerAnchor.y(), lineHeight, row), PAUSED_COLOR);
+            row++;
+        }
         if (!cachedStatusLine.isEmpty()) {
             // R4: directly under the role line, because the two together are the session readout;
             // the netfault countdown and the marker notice stack below them.
@@ -408,6 +423,12 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
         cachedBadge = state.roleBadge();
         cachedPaused = state.paused();
         cachedLine = CoopHudState.formatLine(state, separator);
+        // Own row, own try: a banner that cannot be read must cost the banner, not the role line.
+        try {
+            cachedPauseBanner = pump.pauseBannerLine();
+        } catch (Throwable ex) {
+            cachedPauseBanner = "";
+        }
         refreshStatusRow();
         // 100 ms is well inside a one-second countdown step, so the armed line never skips a number.
         cachedNetFaultLine = CoopHudState.formatNetFaultLine(state);

@@ -333,4 +333,177 @@ class CoopSharedPauseCoordinatorTest {
         assertTrue(coordinator.applyGuestFastForwardIntent("guest-1", true, 3L));
         assertTrue(coordinator.effectiveFastForward());
     }
+
+    // ---- the screen heartbeat and the abandoned-pause release -------------------------------------
+
+    @Test
+    void anUnchangedScreenLevelIsRepeatedOncePerSecondNotOncePerFrame() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+
+        assertTrue(coordinator.updateGuestScreenLevel(true));
+        assertTrue(coordinator.guestScreenIntentDue(0L), "a changed level goes out at once");
+        coordinator.markGuestScreenLevelSent(0L);
+
+        int sends = 0;
+        // Sixty frames of one second: the level has not changed, and the second has not elapsed.
+        for (long t = 16L; t < 1000L; t += 16L) {
+            if (coordinator.guestScreenIntentDue(t)) {
+                sends++;
+                coordinator.markGuestScreenLevelSent(t);
+            }
+        }
+        assertEquals(0, sends, "being asked every frame must not put a frame on the wire");
+
+        // Three seconds of frames: one repeat per second, and the repeats are what heals a desync.
+        for (long t = 1000L; t < 4000L; t += 16L) {
+            if (coordinator.guestScreenIntentDue(t)) {
+                sends++;
+                coordinator.markGuestScreenLevelSent(t);
+            }
+        }
+        assertEquals(3, sends);
+    }
+
+    @Test
+    void aLevelThatWasNeverSentIsNotRepeatedUntilItChanges() {
+        // A session that starts with nothing open must send nothing, exactly as before the heartbeat:
+        // the first frame of a fresh guest is not news.
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        assertFalse(coordinator.guestScreenIntentDue(0L));
+        assertFalse(coordinator.guestScreenIntentDue(10_000L));
+
+        assertTrue(coordinator.updateGuestScreenLevel(true));
+        assertTrue(coordinator.guestScreenIntentDue(10_000L), "opening a screen is news");
+    }
+
+    @Test
+    void aResumeRepeatsTheCurrentLevelEvenThoughItDidNotChange() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.updateGuestScreenLevel(true);
+        coordinator.markGuestScreenLevelSent(1000L);
+        assertFalse(coordinator.guestScreenIntentDue(1000L));
+
+        // The host forgot every intent it held, so "unchanged here" has still never reached it.
+        coordinator.resetGuestScreenIntentBookkeeping();
+        assertTrue(coordinator.guestScreenIntentDue(1000L));
+
+        coordinator.markGuestScreenLevelSent(1000L);
+        assertFalse(coordinator.guestScreenIntentDue(1100L), "once, not once per frame");
+    }
+
+    @Test
+    void aRepeatedScreenLevelAppliesIdempotently() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+
+        // The same level three times with increasing seqs: the host's state must not move, and the
+        // explanation must ride along so the HUD keeps naming the right screen.
+        assertTrue(coordinator.applyGuestScreenPauseIntent("guest-1", true, 1L, "COMBAT", "Pirate"));
+        assertTrue(coordinator.applyGuestScreenPauseIntent("guest-1", true, 2L, "COMBAT", "Pirate"));
+        assertTrue(coordinator.applyGuestScreenPauseIntent("guest-1", true, 3L, "COMBAT", "Pirate"));
+
+        assertTrue(coordinator.guestScreenPauseIntent());
+        assertTrue(coordinator.effectivePaused());
+        assertEquals("guest-1", coordinator.guestScreenSenderId());
+        assertEquals("COMBAT", coordinator.guestScreenReason());
+        assertEquals("Pirate", coordinator.guestScreenTarget());
+
+        // A change of reason is applied just as idempotently, and the release clears the description.
+        assertTrue(coordinator.applyGuestScreenPauseIntent("guest-1", true, 4L, "TRADE", "Jangala"));
+        assertEquals("TRADE", coordinator.guestScreenReason());
+        assertEquals("Jangala", coordinator.guestScreenTarget());
+        assertTrue(coordinator.applyGuestScreenPauseIntent("guest-1", false, 5L, "TRADE", "Jangala"));
+        assertFalse(coordinator.guestScreenPauseIntent());
+        assertEquals("", coordinator.guestScreenReason(), "the explanation dies with the pause");
+        assertEquals("", coordinator.guestScreenTarget());
+        assertFalse(coordinator.effectivePaused());
+    }
+
+    @Test
+    void aStaleRepeatedIntentIsStillIgnored() {
+        // The heartbeat increments the seq; a duplicate delivered twice by the transport must not.
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        assertTrue(coordinator.applyGuestScreenPauseIntent("guest-1", true, 7L, "DIALOG", "Barrow"));
+        assertFalse(coordinator.applyGuestScreenPauseIntent("guest-1", false, 7L, "DIALOG", "Barrow"));
+        assertTrue(coordinator.guestScreenPauseIntent());
+    }
+
+    @Test
+    void theAbandonedPauseDecisionNeedsBothTheScreenHoldAndTheSilence() {
+        assertFalse(CoopSharedPauseCoordinator.shouldReleaseAbandonedScreenPause(false, 60_000L),
+                "nobody is on a screen, so there is nothing to release");
+        assertFalse(CoopSharedPauseCoordinator.shouldReleaseAbandonedScreenPause(true, 0L),
+                "a guest that just spoke is alive");
+        assertFalse(CoopSharedPauseCoordinator.shouldReleaseAbandonedScreenPause(true,
+                CoopSharedPauseCoordinator.ABANDONED_SCREEN_PAUSE_MILLIS - 1L));
+        assertTrue(CoopSharedPauseCoordinator.shouldReleaseAbandonedScreenPause(true,
+                CoopSharedPauseCoordinator.ABANDONED_SCREEN_PAUSE_MILLIS));
+        assertTrue(CoopSharedPauseCoordinator.shouldReleaseAbandonedScreenPause(true, 99_000L));
+    }
+
+    @Test
+    void theForcedScreenReleaseLeavesTheSequencesSoAnOldFrameCannotResurrectIt() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.applyGuestScreenPauseIntent("guest-1", true, 5L, "SCREEN", "FLEET");
+
+        coordinator.forceClearGuestScreenPauseIntent();
+
+        assertFalse(coordinator.guestScreenPauseIntent());
+        assertFalse(coordinator.effectivePaused());
+        assertEquals("", coordinator.guestScreenReason());
+        // Replaying the very frame that was released is still stale, and a fresh heartbeat re-asserts.
+        assertFalse(coordinator.applyGuestScreenPauseIntent("guest-1", true, 5L, "SCREEN", "FLEET"));
+        assertFalse(coordinator.guestScreenPauseIntent());
+        assertTrue(coordinator.applyGuestScreenPauseIntent("guest-1", true, 6L, "SCREEN", "FLEET"));
+        assertTrue(coordinator.guestScreenPauseIntent());
+    }
+
+    // ---- the optional explanation on the wire ------------------------------------------------------
+
+    @Test
+    void anIntentWithNoExplanationIsByteForByteTheShippedFrame() {
+        CoopMessages.Message plain = CoopMessages.pauseIntent(
+                "session-z", 4L, 7000L, CoopMessages.PauseSource.SCREEN, true, 11L);
+        assertEquals("{\"source\":\"SCREEN\",\"paused\":\"true\",\"intentSeq\":11}",
+                plain.payloadJson());
+
+        // A reason of NONE with no target is the same frame again: the field is an addition.
+        CoopMessages.Message none = CoopMessages.pauseIntent(
+                "session-z", 4L, 7000L, CoopMessages.PauseSource.SCREEN, true, 11L,
+                CoopMessages.PauseReason.NONE, "");
+        assertEquals(plain.payloadJson(), none.payloadJson());
+
+        // And the older peer's frame decodes with no explanation at all.
+        assertEquals(CoopMessages.PauseReason.NONE,
+                CoopMessages.parsePauseReason(
+                        CoopMessages.payload(plain).optionalString("reason", "")));
+    }
+
+    @Test
+    void anExplainedIntentCarriesTheReasonAndTheTarget() {
+        CoopMessages.Message message = CoopMessages.pauseIntent(
+                "session-z", 4L, 7000L, CoopMessages.PauseSource.SCREEN, true, 11L,
+                CoopMessages.PauseReason.COMBAT, "Пиратский крейсер");
+        CoopMessages.Message decoded = CoopMessages.decode(CoopMessages.encode(message));
+
+        CoopMessages.Payload payload = CoopMessages.payload(decoded);
+        assertEquals("COMBAT", payload.requiredString("reason"));
+        assertEquals("Пиратский крейсер", payload.requiredString("target"));
+        assertEquals(CoopMessages.PauseReason.COMBAT, CoopMessages.parsePauseReason(
+                payload.optionalString("reason", "")));
+
+        // A blank target is not sent at all rather than sent empty.
+        CoopMessages.Message bare = CoopMessages.pauseIntent(
+                "session-z", 4L, 7000L, CoopMessages.PauseSource.SCREEN, true, 11L,
+                CoopMessages.PauseReason.KEY, "   ");
+        assertEquals("{\"source\":\"SCREEN\",\"paused\":\"true\",\"intentSeq\":11,\"reason\":\"KEY\"}",
+                bare.payloadJson());
+    }
+
+    @Test
+    void anUnknownReasonFromANewerPeerDecodesAsNoExplanation() {
+        assertEquals(CoopMessages.PauseReason.NONE, CoopMessages.parsePauseReason(null));
+        assertEquals(CoopMessages.PauseReason.NONE, CoopMessages.parsePauseReason("  "));
+        assertEquals(CoopMessages.PauseReason.NONE, CoopMessages.parsePauseReason("TACTICAL_MAP"));
+        assertEquals(CoopMessages.PauseReason.TRADE, CoopMessages.parsePauseReason(" trade "));
+    }
 }

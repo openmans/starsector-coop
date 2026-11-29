@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.47 (a pause that cannot stick, a spectator window you can close, and why the world stopped)
+
+- **The screen pause is heartbeated.** A guest used to forward its screen level only when it changed,
+  so one lost "closed" left the host frozen forever - the 2026-11-29 report of walking into a planet
+  description and back. The level is now re-sent once a second while it is up, with a fresh intent
+  sequence, and the host applies repeats idempotently, so a desync heals within a second.
+- **An abandoned pause releases itself.** If the host is holding a screen pause and the partner has
+  sent nothing over TCP for ten seconds, the pause is dropped with a feed line. There is also a manual
+  way out: a "Release partner's pause" button on the Coop Session page, shown only while somebody else
+  holds the world, plus the same hook in the feed.
+- **The spectator window is no longer a dead end.** It always carries a Close option (and Esc), the
+  footer button closes it, and a refused `dismiss()` is retried instead of leaving the dialog up. It
+  closes by itself when the partner says the dialog is over, when the partner disconnects (including
+  the reconnect grace), or when no update about the partner's dialog has arrived for two seconds - the
+  2026-11-29 screenshot was exactly that: a host stuck inside somebody else's dialog with no options.
+- **The pause says who and why.** `PAUSE_INTENT` now carries a reason and a target: the HUD shows
+  `Пауза · клиент Артур · бой с «Пиратский крейсер»`, `торговля со станцией «X»`, `экран флота` or
+  `Пауза · хост`, and the feed gets one line per change of description rather than one a second. A
+  frame without the new fields is byte-for-byte the old one.
+- Tests: 31 new, 5 008 total.
+
 ## 0.2.46 (no tactical map, an observer seat that works, five command points, Shift follows the cursor)
 
 - **The tactical map is gone.** `CoopBattleOrder`, `CoopTacticalMapPanel`, `CoopTacticalMapDialogPlugin`,

@@ -935,18 +935,83 @@ public final class CoopMessages {
     }
 
     /**
+     * Why a pause is being held, as an optional field on {@code PAUSE_INTENT}.
+     *
+     * <p>Ordered by how the HUD and the feed word it, not by priority. {@code NONE} is what an older
+     * peer's frame decodes to (the field is absent), and what a frame that carries no explanation is
+     * built with — which is what keeps an un-explained {@code PAUSE_INTENT} byte-for-byte the frame
+     * the shipped protocol already sent.
+     */
+    public enum PauseReason {
+        /** No explanation given (old peer, or a frame that never had one). */
+        NONE,
+        /** The manual pause key. */
+        KEY,
+        /** A campaign battle. {@code target} is the enemy fleet's name. */
+        COMBAT,
+        /** An interaction dialog. {@code target} is the entity being talked to. */
+        DIALOG,
+        /** A market/trade screen. {@code target} is the market's name. */
+        TRADE,
+        /** A core tab or the in-game menu. {@code target} is the tab id, or {@code MENU}. */
+        SCREEN
+    }
+
+    /**
+     * Tolerant decode of the optional {@code reason} field: absent, blank or unrecognised all read
+     * as {@link PauseReason#NONE}, so a newer peer's vocabulary degrades to "no explanation" rather
+     * than to an exception in the pause path.
+     */
+    public static PauseReason parsePauseReason(String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return PauseReason.NONE;
+        }
+        try {
+            return PauseReason.valueOf(raw.trim().toUpperCase(java.util.Locale.ROOT));
+        } catch (IllegalArgumentException ex) {
+            return PauseReason.NONE;
+        }
+    }
+
+    /**
      * Phase 11 guest&rarr;host shared-pause intent (reliable TCP). {@code source} distinguishes the
      * overridable manual key pause from the non-overridable screen pause. {@code intentSeq} is a
      * monotonic per-guest sequence used by the host for last-writer-wins debounce, independent of the
      * network envelope {@code seq}.
+     *
+     * <p>This overload is the shipped wire shape, unchanged: a caller that has nothing to explain
+     * sends exactly the frame the protocol has always sent. See {@link #pauseIntent(String, long,
+     * long, PauseSource, boolean, long, PauseReason, String)} for the optional explanation.
      */
     public static Message pauseIntent(String sessionId, long seq, long sentAtMillis,
                                       PauseSource source, boolean paused, long intentSeq) {
+        return pauseIntent(sessionId, seq, sentAtMillis, source, paused, intentSeq, null, null);
+    }
+
+    /**
+     * The same intent with an optional explanation: {@code reason} says WHAT is holding the pause and
+     * {@code target} names it (the enemy fleet, the market, the core tab). Both are appended only when
+     * there is something to say, so a frame without them is identical to the pre-field one.
+     */
+    public static Message pauseIntent(String sessionId, long seq, long sentAtMillis,
+                                      PauseSource source, boolean paused, long intentSeq,
+                                      PauseReason reason, String target) {
         Objects.requireNonNull(source, "source");
+        StringBuilder body = new StringBuilder(96);
+        body.append("{\"source\":\"").append(source.name()).append("\",")
+                .append("\"paused\":\"").append(paused).append("\",")
+                .append("\"intentSeq\":").append(intentSeq);
+        PauseReason why = reason == null ? PauseReason.NONE : reason;
+        if (why != PauseReason.NONE) {
+            body.append(",\"reason\":\"").append(why.name()).append('"');
+            String name = target == null ? "" : target.trim();
+            if (!name.isEmpty()) {
+                body.append(",\"target\":\"").append(escapeJson(name)).append('"');
+            }
+        }
+        body.append('}');
         return new Message(Type.PAUSE_INTENT, requireText(sessionId, "sessionId"), seq, sentAtMillis,
-                "{\"source\":\"" + source.name() + "\","
-                        + "\"paused\":\"" + paused + "\","
-                        + "\"intentSeq\":" + intentSeq + "}");
+                body.toString());
     }
 
     /** Phase 25 guest&rarr;host global fast-forward toggle intent (reliable TCP). */

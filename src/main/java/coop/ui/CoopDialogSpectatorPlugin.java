@@ -4,6 +4,7 @@ import com.fs.starfarer.api.Global;
 import com.fs.starfarer.api.campaign.CustomUIPanelPlugin;
 import com.fs.starfarer.api.campaign.InteractionDialogAPI;
 import com.fs.starfarer.api.campaign.InteractionDialogPlugin;
+import com.fs.starfarer.api.campaign.OptionPanelAPI;
 import com.fs.starfarer.api.campaign.econ.CommoditySpecAPI;
 import com.fs.starfarer.api.campaign.rules.MemoryAPI;
 import com.fs.starfarer.api.combat.EngagementResultAPI;
@@ -49,6 +50,16 @@ public final class CoopDialogSpectatorPlugin implements InteractionDialogPlugin,
     private static final float PANEL_W = 880f;
     private static final float PANEL_H = 610f;
     private static final String ID_CLOSE = "spectator.close";
+    private static final String ID_CLOSE_HARD = "spectator.close.hard";
+    /**
+     * The always-present "Close" option in the dialog's own option panel.
+     *
+     * <p>Deliberately NOT built inside the custom panel: the window must never be a dead end, and the
+     * way it became one was that everything the player could press lived in a panel that a failed
+     * rebuild (or a dialog that never got its payload) could leave empty. An option in the vanilla
+     * option list survives both — the engine draws it whether or not the panel rendered.
+     */
+    public static final String OPTION_CLOSE_ID = "spectator.option.close";
     private static final String ID_VOTE_PREFIX = "spectator.vote.";
 
     private static final Color HEADER_GREEN = new Color(110, 255, 165);
@@ -71,6 +82,10 @@ public final class CoopDialogSpectatorPlugin implements InteractionDialogPlugin,
     private InteractionDialogAPI dialog;
     private String lastRenderedKey = "";
     private boolean dismissed;
+    /** Bounded retries of a dismiss the engine refused; see {@link #retryDismissIfStillOpen()}. */
+    private static final int MAX_DISMISS_ATTEMPTS = 12;
+    private int dismissAttempts;
+    private long nextDismissAttemptAtMillis;
     private float smoothCursorX = 0.5f;
     private float smoothCursorY = 0.5f;
     private String currentDialogId = "";
@@ -97,6 +112,9 @@ public final class CoopDialogSpectatorPlugin implements InteractionDialogPlugin,
             dialog.getOptionPanel().clearOptions();
         } catch (Throwable ignored) {
         }
+        // Before anything that could throw: the window must be closable even if the payload is missing
+        // or the panel cannot be built.
+        ensureCloseOption();
         CoopDialogSpectatorState.SyncPayload current = state.activeRemoteDialog();
         if (current != null) {
             smoothCursorX = current.cursorNormX();
@@ -105,13 +123,51 @@ public final class CoopDialogSpectatorPlugin implements InteractionDialogPlugin,
         }
     }
 
+    /**
+     * Puts the "Close" option on the dialog's own option panel, once.
+     *
+     * <p>Checked with {@code hasOption} rather than kept behind a flag: the engine can clear the option
+     * list between rebuilds, and a flag would then believe in an option that is no longer on screen.
+     */
+    private void ensureCloseOption() {
+        if (dialog == null) {
+            return;
+        }
+        try {
+            OptionPanelAPI options = dialog.getOptionPanel();
+            if (options == null) {
+                return;
+            }
+            if (!options.hasOption(OPTION_CLOSE_ID)) {
+                options.addOption(closeOptionLabel(), OPTION_CLOSE_ID);
+            }
+        } catch (Throwable ignored) {
+            // A panel that refuses the option still leaves the header button and ESC.
+        }
+    }
+
+    /** The localized label of the always-present close option. */
+    public static String closeOptionLabel() {
+        return CoopUiLang.tr("Close the observation window (Esc)", "Закрыть окно наблюдения (Esc)");
+    }
+
     @Override
     public void advance(float amount) {
         if (dismissed) {
+            // A dismiss the engine refused (it happens in the middle of a dialog transition) would
+            // otherwise leave the window up for good: nothing else ever calls back into this plugin.
+            retryDismissIfStillOpen();
             return;
         }
         CoopDialogSpectatorState.SyncPayload current = state.activeRemoteDialog();
         if (current == null || !current.open()) {
+            // The speaker said the dialog is closed.
+            dismissInternal(false);
+            return;
+        }
+        if (state.remoteDialogStale(System.currentTimeMillis())) {
+            // The speaker stopped refreshing it: a dropped peer, a save, a dead link. The picture on
+            // screen is of a conversation nobody is having.
             dismissInternal(false);
             return;
         }
@@ -126,10 +182,43 @@ public final class CoopDialogSpectatorPlugin implements InteractionDialogPlugin,
         }
     }
 
+    /**
+     * Keeps asking the engine to close the dialog, a bounded number of times.
+     *
+     * <p>{@code InteractionDialogAPI.dismiss()} is not guaranteed to take on the frame it is called —
+     * a dialog that is mid-transition can refuse it — and since {@link #dismissed} makes {@link
+     * #advance} stop doing anything else, a single refused call was the whole window stuck open with
+     * no way out. Twelve attempts a quarter-second apart is three seconds, which outlives any
+     * transition and still stops.
+     */
+    private void retryDismissIfStillOpen() {
+        if (dialog == null || dismissAttempts >= MAX_DISMISS_ATTEMPTS) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now < nextDismissAttemptAtMillis) {
+            return;
+        }
+        dismissAttempts++;
+        nextDismissAttemptAtMillis = now + 250L;
+        try {
+            dialog.dismiss();
+        } catch (Throwable ignored) {
+            // Nothing else to do; the next attempt is a quarter of a second away.
+        }
+    }
+
+    /** Test read: whether this window has already been dismissed. */
+    boolean isDismissedForTest() {
+        return dismissed;
+    }
+
     private void rebuild(CoopDialogSpectatorState.SyncPayload snap) {
         if (dialog == null || dismissed) {
             return;
         }
+        // Before the panel work: a rebuild that throws must still leave the window closable.
+        ensureCloseOption();
         try {
             currentDialogId = snap.dialogId();
             currentSpeakerName = snap.speakerName();
@@ -170,6 +259,11 @@ public final class CoopDialogSpectatorPlugin implements InteractionDialogPlugin,
                     OPT_TEXT, OPT_BG, Alignment.MID, CutStyle.ALL, 92f, 24f, 0f);
             closeBtn.getPosition().inTR(14f, 16f);
             closeBtn.setShortcut(Keyboard.KEY_ESCAPE, true);
+            // A hard close next to "Minimize": the difference matters when the partner has gone and
+            // there is nothing left to watch.
+            ButtonAPI hardCloseBtn = header.addButton(CoopUiLang.tr("Close", "Закрыть"), ID_CLOSE_HARD,
+                    OPT_TEXT, OPT_BG, Alignment.MID, CutStyle.ALL, 84f, 24f, 0f);
+            hardCloseBtn.getPosition().inTR(112f, 16f);
             panel.addUIElement(header).inTL(0f, 0f);
 
             float pad = 18f;
@@ -701,6 +795,10 @@ public final class CoopDialogSpectatorPlugin implements InteractionDialogPlugin,
             dismissInternal(true);
             return;
         }
+        if (ID_CLOSE_HARD.equals(id)) {
+            dismissInternal(true);
+            return;
+        }
         if (id.startsWith(ID_VOTE_PREFIX)) {
             try {
                 int idx = Integer.parseInt(id.substring(ID_VOTE_PREFIX.length()));
@@ -762,7 +860,17 @@ public final class CoopDialogSpectatorPlugin implements InteractionDialogPlugin,
         }
     }
 
-    @Override public void optionSelected(String optionText, Object optionData) {}
+    /**
+     * The option panel's callback. Only the close option is ours; everything else in that panel
+     * belongs to the vanilla dialog shell and is left alone.
+     */
+    @Override
+    public void optionSelected(String optionText, Object optionData) {
+        if (OPTION_CLOSE_ID.equals(optionData)) {
+            dismissInternal(true);
+        }
+    }
+
     @Override public void optionMousedOver(String optionText, Object optionData) {}
     @Override public void backFromEngagement(EngagementResultAPI battleResult) {}
     @Override public Object getContext() { return null; }

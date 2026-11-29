@@ -129,6 +129,11 @@ public class CoopSessionIntel extends BaseIntelPlugin {
     static final String BUTTON_TOGGLE_LANG = "coop_toggle_lang";
     /** R4: opens and closes the short in-game reference; see {@link CoopSessionHelp}. */
     static final String BUTTON_HELP = "coop_session_help";
+    /**
+     * Phase 31: the manual escape hatch for a shared pause the OTHER side is holding. Drawn only
+     * while that is true, right under the Players section where the Kick rows live.
+     */
+    static final String BUTTON_RELEASE_PAUSE = "coop_release_partner_pause";
 
     /**
      * R2: button id for one guest's Kick row.
@@ -461,6 +466,7 @@ public class CoopSessionIntel extends BaseIntelPlugin {
         }
 
         renderPlayers(info, value, highlight, gray);
+        renderPauseRelease(info, highlight, gray);
         renderLink(info, value, highlight, gray);
         renderPeer(info, value, gray);
         renderReachability(info, value, highlight);
@@ -525,6 +531,30 @@ public class CoopSessionIntel extends BaseIntelPlugin {
     static String shortPlayerId(String playerId) {
         String id = playerId == null ? "" : playerId.trim();
         return id.length() <= 8 ? id : id.substring(0, 8);
+    }
+
+    /**
+     * Phase 31: the manual way out of a pause the other side is holding.
+     *
+     * <p>Drawn directly under the Players section — where a host already goes to deal with a guest —
+     * and only while the pause is somebody else's, because a button that is always there and usually
+     * does nothing is a button that teaches the player to ignore the one moment it matters. Both roles
+     * get it: the host drops a guest's screen pause, and a guest asks the host to let the world run.
+     */
+    private void renderPauseRelease(TooltipMakerAPI info, Color highlight, Color gray) {
+        if (!CoopSessionIntelFeed.isPauseReleaseAvailable()) {
+            return;
+        }
+        info.addPara(CoopUiLang.tr(
+                        "The shared pause is being held by your partner.",
+                        "Общую паузу держит напарник."),
+                8f, highlight);
+        info.addButton(CoopUiLang.tr("Release Partner's Pause", "Снять паузу напарника"),
+                BUTTON_RELEASE_PAUSE, 280f, 24f, 4f);
+        info.addPara(CoopUiLang.tr(
+                        "Use it when the other player is gone or stuck on a screen and the world will not run.",
+                        "Нажмите, если напарник пропал или завис на экране, а мир не идёт."),
+                3f, gray);
     }
 
     private void renderLink(TooltipMakerAPI info, CoopSessionIntelModel model, Color highlight,
@@ -636,6 +666,14 @@ public class CoopSessionIntel extends BaseIntelPlugin {
             CoopSessionIntelFeed.requestOpenChat();
         } else if (BUTTON_OPEN_TRADE.equals(buttonId)) {
             CoopSessionIntelFeed.requestOpenTrade();
+        } else if (BUTTON_RELEASE_PAUSE.equals(buttonId)) {
+            // No confirm step: this undoes a pause, and the worst case is that the partner's live
+            // screen re-asserts it a second later. A confirmation here would be a second frozen
+            // screen between the player and a running world.
+            CoopSessionIntelFeed.requestReleasePartnerPause();
+            if (ui != null) {
+                ui.updateUIForItem(this);
+            }
         } else if (buttonId instanceof KickButton kick) {
             // The pump answers whether the guest was actually dropped. Either way the page is
             // re-rendered: on a success the row is gone, and on a refusal the row is still there,

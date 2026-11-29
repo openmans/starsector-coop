@@ -21,6 +21,7 @@ import coop.seed.CoopSeedSync;
 import coop.session.CoopLobbyState;
 import coop.session.CoopPlayerInfo;
 import coop.session.CoopSessionState;
+import coop.time.CoopSharedPauseCoordinator;
 import coop.time.CoopTimeLock;
 import coop.ui.CoopCampaignNotice;
 import coop.ui.CoopHudState;
@@ -10973,5 +10974,165 @@ class CoopNetPumpTest {
 
     private static boolean intelEventContaining(String fragment) {
         return intelEvents().stream().anyMatch(line -> line.contains(fragment));
+    }
+
+    // ---- Phase 31: the pause that could not be released -------------------------------------------
+
+    /**
+     * The stuck pause from live testing: the guest's screen level is an edge, so one lost "closed"
+     * froze the host forever. The repeat is what heals it - one message a second, never one a frame.
+     */
+    @Test
+    void anUnchangedGuestScreenLevelIsRepeatedOnceASecondAndNotEveryFrame() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
+        CoopSessionState session = activeGuestSession();
+        RecordingCampaignUi ui = new RecordingCampaignUi(null);
+        ui.showingMenu = true;
+        Global.setSector(new RecordingSector(false, ui).proxy());
+        java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong(1000L);
+        CoopNetPump pump = pumpWithTimeLock(service, session, now::get, new RecordingTimeLock(
+                new CoopTimeLock.TimeSnapshot(false, false, 222333444L, 17L, 1000L, "")));
+
+        pump.advance(0f);
+        assertEquals(1, countOfType(service, CoopMessages.Type.PAUSE_INTENT),
+                "the change itself goes out at once");
+        CoopMessages.Message first = lastOfType(service, CoopMessages.Type.PAUSE_INTENT);
+        assertEquals("SCREEN", CoopMessages.requiredPayloadString(first, "source"));
+        assertEquals("true", CoopMessages.requiredPayloadString(first, "paused"));
+        assertEquals("SCREEN", CoopMessages.requiredPayloadString(first, "reason"));
+        assertEquals("MENU", CoopMessages.requiredPayloadString(first, "target"),
+                "the reason names what the guest has open");
+
+        // A second of frames with nothing changed: no traffic at all.
+        for (long t = 1016L; t < 2000L; t += 16L) {
+            now.set(t);
+            pump.advance(0f);
+        }
+        assertEquals(1, countOfType(service, CoopMessages.Type.PAUSE_INTENT),
+                "the level is unchanged and the second has not elapsed");
+
+        // The heartbeat, one per second, each with a fresh intent sequence.
+        now.set(2000L);
+        pump.advance(0f);
+        assertEquals(2, countOfType(service, CoopMessages.Type.PAUSE_INTENT));
+        assertEquals(2L, CoopMessages.requiredPayloadLong(
+                lastOfType(service, CoopMessages.Type.PAUSE_INTENT), "intentSeq"));
+
+        now.set(2600L);
+        pump.advance(0f);
+        assertEquals(2, countOfType(service, CoopMessages.Type.PAUSE_INTENT),
+                "half a second later is still the same heartbeat");
+
+        now.set(3000L);
+        pump.advance(0f);
+        assertEquals(3, countOfType(service, CoopMessages.Type.PAUSE_INTENT));
+        assertEquals(3L, CoopMessages.requiredPayloadLong(
+                lastOfType(service, CoopMessages.Type.PAUSE_INTENT), "intentSeq"));
+        assertEquals("true", CoopMessages.requiredPayloadString(
+                lastOfType(service, CoopMessages.Type.PAUSE_INTENT), "paused"));
+    }
+
+    @Test
+    void aRepeatedScreenIntentMovesNothingOnTheHost() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        RecordingSector sector = new RecordingSector(false);
+        Global.setSector(sector.proxy());
+        service.inbound.add(CoopMessages.pauseIntent("session-a", 8L, 1000L,
+                CoopMessages.PauseSource.SCREEN, true, 1L,
+                CoopMessages.PauseReason.COMBAT, "Pirate Cruiser"));
+        CoopNetPump pump = pumpWithTimeLock(service, session, () -> 1000L, new RecordingTimeLock(
+                new CoopTimeLock.TimeSnapshot(false, false, 222333444L, 17L, 1000L, "")));
+
+        pump.advance(0f);
+        assertTrue(sector.paused);
+        String banner = pump.pauseBannerLine();
+        assertTrue(banner.contains("Pirate Cruiser"), "the banner names the fight: " + banner);
+
+        // The heartbeat repeats the same level: the host must not flap, and the banner must not change.
+        for (long seq = 2L; seq <= 4L; seq++) {
+            service.inbound.add(CoopMessages.pauseIntent("session-a", 8L + seq, 1000L,
+                    CoopMessages.PauseSource.SCREEN, true, seq,
+                    CoopMessages.PauseReason.COMBAT, "Pirate Cruiser"));
+            pump.advance(0f);
+            assertTrue(sector.paused, "a repeat of an asserted pause leaves the clock paused");
+            assertEquals(banner, pump.pauseBannerLine(), "and says the same thing it said before");
+        }
+    }
+
+    @Test
+    void theHostReleasesAScreenPauseWhoseOwnerWentSilent() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        RecordingSector sector = new RecordingSector(false);
+        Global.setSector(sector.proxy());
+        service.inbound.add(CoopMessages.pauseIntent("session-a", 8L, 1000L,
+                CoopMessages.PauseSource.SCREEN, true, 1L,
+                CoopMessages.PauseReason.DIALOG, "Barrow"));
+        java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong(1000L);
+        CoopNetPump pump = pumpWithTimeLock(service, session, now::get, new RecordingTimeLock(
+                new CoopTimeLock.TimeSnapshot(false, false, 222333444L, 17L, 1000L, "")));
+
+        pump.advance(0f);
+        assertTrue(sector.paused);
+
+        // Nine seconds of silence is still a guest that may simply be reading a dialog.
+        now.set(1000L + CoopSharedPauseCoordinator.ABANDONED_SCREEN_PAUSE_MILLIS - 1L);
+        pump.advance(0f);
+        assertTrue(sector.paused, "a live guest says nothing for at most a heartbeat");
+
+        // The tenth second with nothing at all on the wire: the pause is nobody's any more.
+        now.set(1000L + CoopSharedPauseCoordinator.ABANDONED_SCREEN_PAUSE_MILLIS);
+        pump.advance(0f);
+
+        assertFalse(sector.paused, "the abandoned screen pause is released");
+        assertFalse(pump.pauseCoordinatorForBridge().guestScreenPauseIntent());
+    }
+
+    @Test
+    void theIntelPageOffersToReleaseAPauseThePartnerIsHolding() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        RecordingSector sector = new RecordingSector(false);
+        Global.setSector(sector.proxy());
+        service.inbound.add(CoopMessages.pauseIntent("session-a", 8L, 1000L,
+                CoopMessages.PauseSource.SCREEN, true, 1L,
+                CoopMessages.PauseReason.SCREEN, "FLEET"));
+        CoopNetPump pump = pumpWithTimeLock(service, session, () -> 1000L, new RecordingTimeLock(
+                new CoopTimeLock.TimeSnapshot(false, false, 222333444L, 17L, 1000L, "")));
+
+        pump.advance(0f);
+        assertTrue(sector.paused);
+        assertTrue(pump.isPauseHeldByPartner(), "the guest, not the host, is holding it");
+
+        assertTrue(pump.releasePartnerPause(), "the host is the authority and drops it directly");
+        pump.advance(0f);
+
+        assertFalse(sector.paused);
+        assertFalse(pump.isPauseHeldByPartner());
+        assertFalse(pump.releasePartnerPause(), "with nothing left to release the call refuses");
+    }
+
+    @Test
+    void aRunningWorldHasNoPauseBannerAndAHostPauseNamesItself() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        RecordingSector sector = new RecordingSector(false);
+        Global.setSector(sector.proxy());
+        CoopNetPump pump = pumpWithTimeLock(service, session, () -> 1000L, new RecordingTimeLock(
+                new CoopTimeLock.TimeSnapshot(false, false, 222333444L, 17L, 1000L, "")));
+        pump.advance(0f);
+
+        assertEquals("", pump.pauseBannerLine(), "nothing is paused, so there is nothing to explain");
+
+        pump.pauseCoordinatorForBridge().setHostPauseIntent(true);
+        pump.advance(0f);
+
+        String banner = pump.pauseBannerLine();
+        assertTrue(banner.contains("хост") || banner.contains("host"),
+                "the host's own pause names the host: " + banner);
+        assertTrue(banner.startsWith("Пауза") || banner.startsWith("Paused"),
+                "the banner leads with the pause itself: " + banner);
+        assertFalse(pump.isPauseHeldByPartner(), "the host is holding its own pause");
     }
 }
