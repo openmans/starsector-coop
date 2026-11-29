@@ -149,6 +149,7 @@ collect logs if the launcher cannot run.
 Start with the [developer guide](README_DEV.md) for builds, tests, the two-client setup, the agent
 bridge, and release packaging. The [design document](docs/COOP_MP_DESIGN.md) describes the
 architecture; the [implementation plan](docs/COOP_MP_IMPLEMENTATION_PLAN_V1.md) records the phases.
+What is actually shipped versus what is still open is kept in the [roadmap](docs/ROADMAP_V2.md).
 
 ## License
 
