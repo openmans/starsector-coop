@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.1 — the UI can be looked at
+
+The launcher and the in-game co-op window were the last things that still looked like a prototype.
+
+**Launcher.** 900x660 (min 780x580, resizable), an 8px grid, a wordmark header with one compact version
+line instead of three duplicate version blocks, a RU|EN segmented switch and one status pill. Three
+titled cards: game folder, translation, log. The log is mono 11px, vertical scroll only, coloured by
+level, with auto-scroll that pauses when you scroll up. Footer: status and Details on the left,
+Reinstall / Update / Launch on the right, the last one orange. Russian is the default again - a one-time
+migration drops an inherited `en`, and an explicit switch still persists.
+
+**In game.** The title-screen panel and the Host/Join dialog were rebuilt on a theme, a layout and a
+text layer (`CoopUiTheme`, `CoopUiLayout`, `CoopUiText`) so the GL code only paints rectangles that are
+unit-tested. The panel is a 320x180 card docked bottom-left with a status dot, player and mode lines and
+one filled Connect button. The lobby is a 720x540 card at 0.96 alpha, title with a RU|EN segment and a
+borderless X, segmented Host/Join tabs, labels above full-width fields, helpers beside their field, a
+three-line status band instead of the empty third, and one primary action next to Copy Invite and a
+single red Disable. The player-facing overlay now defaults to Russian with the same one-time migration
+marker as the launcher.
+
 ## 0.3.0 — the drop-in milestone
 
 Five releases of live-testing (0.2.43–0.2.52) turned a co-op that only worked when nobody looked at it

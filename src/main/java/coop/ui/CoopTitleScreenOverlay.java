@@ -564,22 +564,23 @@ public final class CoopTitleScreenOverlay {
         ui.setParaFontDefault();
 
         String[] segments = CoopUiLang.languageSegments();
+        Color langIdle = new Color(0, 0, 0, 0);
         ButtonAPI segRu = ui.addButton(segments[0], ID_LANG_RU,
                 ru ? CoopUiTheme.ON_ACCENT : CoopUiTheme.MUTED,
-                ru ? CoopUiTheme.ACCENT : CoopUiTheme.CARD,
+                ru ? CoopUiTheme.ACCENT : langIdle,
                 Alignment.MID, CutStyle.ALL,
                 CoopUiTheme.LANG_SEG_W, CoopUiTheme.HEADER_H, 0f);
         place(segRu, CoopUiLayout.modalLang(0), h);
         ButtonAPI segEn = ui.addButton(segments[1], ID_LANG_EN,
                 !ru ? CoopUiTheme.ON_ACCENT : CoopUiTheme.MUTED,
-                !ru ? CoopUiTheme.ACCENT : CoopUiTheme.CARD,
+                !ru ? CoopUiTheme.ACCENT : langIdle,
                 Alignment.MID, CutStyle.ALL,
                 CoopUiTheme.LANG_SEG_W, CoopUiTheme.HEADER_H, 0f);
         place(segEn, CoopUiLayout.modalLang(1), h);
 
         CoopUiLayout.Rect closeRect = CoopUiLayout.modalClose();
-        ButtonAPI closeBtn = ui.addButton("X", ID_CLOSE, CoopUiTheme.MUTED, CoopUiTheme.CARD,
-                Alignment.MID, CutStyle.ALL, closeRect.w(), closeRect.h(), 0f);
+        ButtonAPI closeBtn = ui.addButton("X", ID_CLOSE, CoopUiTheme.MUTED, langIdle,
+                Alignment.MID, CutStyle.NONE, closeRect.w(), closeRect.h(), 0f);
         place(closeBtn, closeRect, h);
         closeBtn.setShortcut(Keyboard.KEY_ESCAPE, true);
         attachTooltipToPrevious(ui, t("Close (Esc)", "Закрыть (Esc)"));

@@ -74,8 +74,8 @@ public final class CoopUiTheme {
     public static final float PRIMARY_W = 220f;
     public static final float SECONDARY_W = 200f;
     public static final float DANGER_W = 148f;
-    public static final float CLOSE_W = 34f;
-    public static final float LANG_SEG_W = 36f;
+    public static final float CLOSE_W = 26f;
+    public static final float LANG_SEG_W = 42f;
 
     private CoopUiTheme() {
     }
