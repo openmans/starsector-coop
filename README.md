@@ -8,7 +8,8 @@ Your ships, cargo, credits, officers, and skills stay yours.
   <a href="https://github.com/openmans/starsector-coop/releases">Releases</a> &nbsp;·&nbsp;
   <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
   <a href="docs/player/LIMITATIONS.md">Known limitations</a> &nbsp;·&nbsp;
-  <a href="CHANGELOG.md">Changelog</a>
+  <a href="CHANGELOG.md">Changelog</a> &nbsp;·&nbsp;
+  <a href="FEATURE.md">Feature status (what works / what does not)</a>
 </p>
 
 Русский перевод: [docs/player/ru/](docs/player/ru/)
