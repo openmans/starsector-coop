@@ -42,16 +42,18 @@ final class CoopInflationLatch {
     /**
      * The per-member fields inflation writes and deflation throws away. The fit rides along
      * (2026-11-29): the inflater autofits weapons too, and a replay that dropped them would strip the
-     * fit off every replayed member on the way to the mirror.
+     * fit off every replayed member on the way to the mirror. The ordinary hullmods ride along for the
+     * same reason (R6.2): {@code DefaultFleetInflater} autofits hullmods as part of the same pass.
      */
     record Fitted(String hullId, String variantId, String dmodIds, String sModIds,
                   String sModdedBuiltInIds,
-                  List<CoopFleetSnapshot.WeaponSlot> weapons, int fluxVents, int fluxCaps) {
+                  List<CoopFleetSnapshot.WeaponSlot> weapons, int fluxVents, int fluxCaps,
+                  List<String> hullModIds) {
 
         static Fitted of(CoopFleetSnapshot.Member member) {
             return new Fitted(member.hullId(), member.variantId(), member.dmodIds(),
                     member.sModIds(), member.sModdedBuiltInIds(),
-                    member.weapons(), member.fluxVents(), member.fluxCaps());
+                    member.weapons(), member.fluxVents(), member.fluxCaps(), member.hullModIds());
         }
 
         boolean matches(CoopFleetSnapshot.Member member) {
@@ -62,7 +64,8 @@ final class CoopInflationLatch {
                     && sModdedBuiltInIds.equals(member.sModdedBuiltInIds())
                     && weapons.equals(member.weapons())
                     && fluxVents == member.fluxVents()
-                    && fluxCaps == member.fluxCaps();
+                    && fluxCaps == member.fluxCaps()
+                    && hullModIds.equals(member.hullModIds());
         }
 
         /** The same member, wearing the latched fit instead of the freshly-read (stripped) one. */
@@ -75,7 +78,7 @@ final class CoopInflationLatch {
                     member.mothballed(),
                     // Live state for the same reason; inflation does not touch the officer.
                     member.captainLevel(), member.captainPersonality(), member.captainSkills(),
-                    weapons, fluxVents, fluxCaps);
+                    weapons, fluxVents, fluxCaps, hullModIds);
         }
     }
 

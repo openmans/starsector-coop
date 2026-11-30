@@ -48,9 +48,11 @@ import java.util.function.Predicate;
  * {@code addPermaMod(id, false)} only for {@code HULLMOD_DMOD}-tagged specs, and the autofit plugin
  * {@code addPermaMod(id, true)} only for S-mods. A hull's own built-in mods live on the hull
  * spec, which the receiver already reproduces from {@code hullId}/{@code variantId}. Ordinary
- * (non-permanent) hullmods stay out of scope here; the fitted <em>weapons</em> used to as well, until
- * the fleet mirror grew its own fit fields ({@code CoopFleetSnapshot.Member#weapons}, 2026-11-29) —
- * nothing about that replication goes through this class.
+ * (non-permanent) hullmods are no longer out of scope — R6.2 streams them as
+ * {@code CoopFleetSnapshot.Member#hullModIds} and the mirror applies them with {@code addMod} — but
+ * they still do not go through this class: this class owns the three <em>permanent</em> lists, and
+ * an ordinary mod is a different engine state. The fitted <em>weapons</em> are out of scope here for
+ * the same reason ({@code CoopFleetSnapshot.Member#weapons}, 2026-11-29).
  *
  * <p><b>The clone is the whole safety story.</b> A member created from a stock variant id carries the
  * <em>shared global spec object</em> for that variant, not a copy of it. Adding perma-mods to it in

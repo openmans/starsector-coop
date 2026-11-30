@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.49 (R6.2: ordinary hullmods travel with the roster)
+
+- **A mirrored ship keeps its ordinary hullmods.** Until now the roster carried only the permanent
+  ones - D-mods, S-mods and S-upgraded built-ins - because a plain hullmod lives inside the custom
+  variant, which is never sent. `CoopFleetSnapshot.Member` now carries a sorted `hullModIds` list as a
+  trailing field: old frames still decode as "no hullmods", the field is part of the fleet hash and of
+  the canonical order (otherwise a refit would never reach an already-built mirror, and two identical
+  hulls differing only in hullmods would hash in capture order).
+- Capture sends only ids that resolve in the local spec store and subtracts the built-ins and the
+  three permanent lists, so nothing is applied twice. Apply works on a **clone** of the variant - the
+  shared spec object is never mutated, which would have modded every ship of that variant in the
+  receiving player's universe - and skips ids already present, unknown ids, and ids the hull refuses.
+- Carried through the roster cache and the inflation latch, which rebuild `Member` and would otherwise
+  drop the field on the way to the mirror.
+- The live-combat stream already sent and applied ordinary hullmods (`ShipSpawn.hullMods`), so nothing
+  was duplicated there.
+- Tests: 21 new, 5 058 total.
+
 ## 0.2.48 (the partner's supplies, fuel and cargo on a small panel)
 
 - **A small panel under the COOP line shows the partner's economy**: supplies and their daily drain,

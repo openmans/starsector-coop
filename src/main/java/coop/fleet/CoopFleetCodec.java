@@ -23,11 +23,21 @@ final class CoopFleetCodec {
      * Bumped 7 -&gt; 10 by Phase 16 for the replicated permanent hullmods ({@code dmodIds},
      * {@code sModIds}, {@code sModdedBuiltInIds}), 10 -&gt; 11 on 2026-09-14 (S4-B) for
      * {@code mothballed}, 11 -&gt; 14 by Phase 33 for the officer ({@code captainLevel},
-     * {@code captainPersonality}, {@code captainSkills}), and 14 -&gt; 17 on 2026-11-29 for the
-     * ship's combat fit ({@code weapons}, {@code fluxVents}, {@code fluxCaps}); see
+     * {@code captainPersonality}, {@code captainSkills}), 14 -&gt; 17 on 2026-11-29 for the
+     * ship's combat fit ({@code weapons}, {@code fluxVents}, {@code fluxCaps}), and 17 -&gt; 18 by
+     * R6.2 for the ship's ordinary hullmods ({@code hullModIds}); see
      * {@link CoopFleetSnapshot.Member}.
      */
-    static final int MEMBER_FIELD_COUNT = 17;
+    static final int MEMBER_FIELD_COUNT = 18;
+
+    /**
+     * The member record shape before R6.2's ordinary hullmods, i.e. the fit shape (2026-11-29).
+     * Tolerated for the same reasons as the other old shapes below: wiretap fixtures and recorded
+     * bodies predate the field, an absent trailing field has exactly one sane reading ("this ship
+     * carries no ordinary hullmods to add" — which is what a stock variant's own fit already is),
+     * and a hard throw would drop the whole roster the member rides in.
+     */
+    static final int MEMBER_FIELD_COUNT_PRE_HULLMODS = 17;
 
     /**
      * The member record shape before the fit fields (2026-11-29). Peers always run the same build —
@@ -239,8 +249,9 @@ final class CoopFleetCodec {
      * fraction are quantized on the way out; the {@code fleetHash} carried alongside them is computed
      * from the unquantized member and is deliberately not a function of either field anyway.
      *
-     * <p>The fit fields go <em>last</em>, after the officer block (2026-11-29), so every older shape
-     * stays a prefix of this one and {@link #parseMember} can read it by field count alone.
+     * <p>The fit fields go <em>last</em>, after the officer block (2026-11-29), and R6.2's ordinary
+     * hullmods after those, so every older shape stays a prefix of this one and {@link #parseMember}
+     * can read it by field count alone.
      */
     static void appendMember(StringBuilder out, CoopFleetSnapshot.Member member) {
         out.append(escape(member.fleetMemberId()))
@@ -259,13 +270,17 @@ final class CoopFleetCodec {
                 .append(FIELD_SEPARATOR).append(escape(member.captainSkills()))
                 .append(FIELD_SEPARATOR).append(escape(encodeWeapons(member.weapons())))
                 .append(FIELD_SEPARATOR).append(Integer.toString(member.fluxVents()))
-                .append(FIELD_SEPARATOR).append(Integer.toString(member.fluxCaps()));
+                .append(FIELD_SEPARATOR).append(Integer.toString(member.fluxCaps()))
+                // R6.2, last: the ordinary hullmods, comma-joined like the permanent lists above and
+                // escaped as a whole like every other string field.
+                .append(FIELD_SEPARATOR).append(escape(encodeHullMods(member.hullModIds())));
     }
 
     /**
      * Parses the {@value #MEMBER_FIELD_COUNT} fields of one member record produced by
-     * {@link #appendMember}, tolerating every older shape: {@value #MEMBER_FIELD_COUNT_PRE_FIT}
-     * fields (pre-fit), {@value #MEMBER_FIELD_COUNT_PRE_OFFICERS} (pre-officer) and
+     * {@link #appendMember}, tolerating every older shape: {@value #MEMBER_FIELD_COUNT_PRE_HULLMODS}
+     * fields (pre-hullmod), {@value #MEMBER_FIELD_COUNT_PRE_FIT} (pre-fit),
+     * {@value #MEMBER_FIELD_COUNT_PRE_OFFICERS} (pre-officer) and
      * {@value #MEMBER_FIELD_COUNT_PRE_MOTHBALL} (pre-mothball). Each missing trailing block has
      * exactly one sane reading, spelled out on the corresponding constant. Any other count is still a
      * hard error: a record that is none of those shapes has been corrupted or truncated somewhere
@@ -274,6 +289,7 @@ final class CoopFleetCodec {
      */
     static CoopFleetSnapshot.Member parseMember(List<String> fields) {
         if (fields.size() != MEMBER_FIELD_COUNT
+                && fields.size() != MEMBER_FIELD_COUNT_PRE_HULLMODS
                 && fields.size() != MEMBER_FIELD_COUNT_PRE_FIT
                 && fields.size() != MEMBER_FIELD_COUNT_PRE_MOTHBALL
                 && fields.size() != MEMBER_FIELD_COUNT_PRE_OFFICERS) {
@@ -283,7 +299,8 @@ final class CoopFleetCodec {
         boolean mothballed = fields.size() > MEMBER_FIELD_COUNT_PRE_MOTHBALL
                 && "1".equals(fields.get(MEMBER_FIELD_COUNT_PRE_MOTHBALL));
         boolean officers = fields.size() >= MEMBER_FIELD_COUNT_PRE_FIT;
-        boolean carriesFit = fields.size() == MEMBER_FIELD_COUNT;
+        boolean carriesFit = fields.size() >= MEMBER_FIELD_COUNT_PRE_HULLMODS;
+        boolean carriesHullMods = fields.size() == MEMBER_FIELD_COUNT;
         return new CoopFleetSnapshot.Member(fields.get(0), fields.get(1), fields.get(2), fields.get(3),
                 fields.get(4), parseFiniteFloat(fields.get(5)), parseFiniteFloat(fields.get(6)),
                 fields.get(7), fields.get(8), fields.get(9), mothballed,
@@ -292,7 +309,28 @@ final class CoopFleetCodec {
                 officers ? fields.get(13) : "",
                 carriesFit ? parseWeapons(fields.get(14)) : List.of(),
                 carriesFit ? parseCount(fields.get(15)) : 0,
-                carriesFit ? parseCount(fields.get(16)) : 0);
+                carriesFit ? parseCount(fields.get(16)) : 0,
+                carriesHullMods ? parseHullMods(fields.get(17)) : List.of());
+    }
+
+    /**
+     * The ordinary-hullmod field: hullmod ids, comma-joined, empty when the ship carries none. Sorted
+     * on the way out for the same reason {@link CoopShipMods#encode} sorts — two captures of one ship
+     * have to produce the same bytes, because this field feeds
+     * {@link CoopFleetSnapshot#computeFleetHash}.
+     */
+    static String encodeHullMods(List<String> hullModIds) {
+        return CoopShipMods.encode(hullModIds, null);
+    }
+
+    /**
+     * Reverses {@link #encodeHullMods}. Tolerant by construction: blank entries are dropped rather
+     * than written into a member, because one broken entry must not cost the ship its hullmods (or
+     * the roster the ship). Order is not preserved here — {@link CoopFleetSnapshot.Member}'s canonical
+     * constructor sorts and de-duplicates the list anyway.
+     */
+    static List<String> parseHullMods(String encoded) {
+        return CoopShipMods.decode(encoded);
     }
 
     /**

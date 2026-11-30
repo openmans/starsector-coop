@@ -372,6 +372,16 @@ public final class CoopFleetSnapshotFactory {
         int fluxVents = withOfficers ? captureFluxVents(variant) : 0;
         int fluxCaps = withOfficers ? captureFluxCaps(variant) : 0;
 
+        String dmodIds = captureDmodIds(variant);
+        String sModIds = captureSModIds(variant);
+        String sModdedBuiltInIds = captureSModdedBuiltInIds(variant);
+        // R6.2: the ordinary hullmods ride the same full-fidelity switch as the fit and the officer.
+        // NPC mirrors do not fight and their fleet set is the payload that crossed 64 KB once, so
+        // their roster keeps the cheap shape; the player mirror is the one a refit screen is used on.
+        List<String> hullModIds = withOfficers
+                ? captureHullModIds(variant, dmodIds, sModIds, sModdedBuiltInIds)
+                : List.of();
+
         return new CoopFleetSnapshot.Member(
                 member.getId(),
                 hullId,
@@ -380,9 +390,9 @@ public final class CoopFleetSnapshotFactory {
                 captainName,
                 cr,
                 hullFraction,
-                captureDmodIds(variant),
-                captureSModIds(variant),
-                captureSModdedBuiltInIds(variant),
+                dmodIds,
+                sModIds,
+                sModdedBuiltInIds,
                 captureMothballed(member),
                 // Phase 33: what the mirror needs to rebuild this ship's officer. Before it the ally
                 // fought every fight with unskilled captains, which is a measurable share of a
@@ -392,7 +402,8 @@ public final class CoopFleetSnapshotFactory {
                 withOfficers ? captureSkills(captain) : "",
                 weapons,
                 fluxVents,
-                fluxCaps);
+                fluxCaps,
+                hullModIds);
     }
 
     /**
@@ -570,6 +581,91 @@ public final class CoopFleetSnapshotFactory {
         try {
             HullModSpecAPI spec = Global.getSettings().getHullModSpec(hullModId);
             return spec != null && spec.hasTag(Tags.HULLMOD_DMOD);
+        } catch (RuntimeException | LinkageError ignored) {
+            return false;
+        }
+    }
+
+    // ---- Ordinary hullmod capture (R6.2) ---------------------------------------------------------
+
+    /**
+     * The variant's <em>ordinary</em> (non-permanent) hullmods as the wire field: whatever
+     * {@code getHullMods()} carries that the three permanent lists and the hull spec do not already
+     * account for.
+     *
+     * <p><b>Three subtractions, each with its own reason.</b>
+     *
+     * <ul>
+     *   <li><b>The hull spec's built-ins.</b> They are already baked into the hull every install
+     *       builds from {@code hullId}/{@code variantId}, so re-sending them would at best be dead
+     *       weight and at worst re-open the pristine-hull-arrives-damaged bug {@link #captureDmodIds}
+     *       records (a built-in that is {@code HULLMOD_DMOD}-tagged).</li>
+     *   <li><b>{@code dmodIds}/{@code sModIds}/{@code sModdedBuiltInIds}.</b> A d-mod and an S-mod are
+     *       perma-mods, so they are in {@code getHullMods()} too; they travel in their own fields and
+     *       are re-applied through {@code addPermaMod}. Sending them here as well would have the
+     *       receiver add them as <em>ordinary</em> mods, which is a different engine state.</li>
+     *   <li><b>Ids this install's spec store cannot resolve.</b> The handshake requires identical mod
+     *       manifests, so a miss means something the manifest check cannot see (a runtime-injected
+     *       mod, a half-loaded save); the mirror could not apply it anyway, and a non-resolving id in
+     *       the structural hash would be churn. Same contract {@link #streamableVariantId} enforces
+     *       for variant ids.</li>
+     * </ul>
+     *
+     * <p>Best-effort like every other per-member read: a variant that cannot report its hullmods
+     * replicates without them rather than costing the roster the ship.
+     */
+    static List<String> captureHullModIds(ShipVariantAPI variant, String dmodIds, String sModIds,
+                                          String sModdedBuiltInIds) {
+        return captureHullModIds(variant, dmodIds, sModIds, sModdedBuiltInIds,
+                CoopFleetSnapshotFactory::hullModExists);
+    }
+
+    /** {@link #captureHullModIds} with the spec-store lookup behind a seam, like {@code streamableVariantId}. */
+    static List<String> captureHullModIds(ShipVariantAPI variant, String dmodIds, String sModIds,
+                                          String sModdedBuiltInIds,
+                                          java.util.function.Predicate<String> hullModExists) {
+        if (variant == null) {
+            return List.of();
+        }
+        try {
+            Collection<String> hullMods = variant.getHullMods();
+            if (hullMods == null || hullMods.isEmpty()) {
+                return List.of();
+            }
+            Set<String> alreadySent = new HashSet<>(builtInModIds(variant));
+            alreadySent.addAll(CoopShipMods.decode(dmodIds));
+            alreadySent.addAll(CoopShipMods.decode(sModIds));
+            alreadySent.addAll(CoopShipMods.decode(sModdedBuiltInIds));
+            List<String> ordinary = new ArrayList<>(hullMods.size());
+            for (String id : hullMods) {
+                if (id == null || id.isEmpty() || alreadySent.contains(id)) {
+                    continue;
+                }
+                if (hullModExists != null && !hullModExists.test(id)) {
+                    continue;
+                }
+                ordinary.add(id);
+            }
+            if (ordinary.isEmpty()) {
+                return List.of();
+            }
+            // Sorted here as well as in Member: the capture is what the diagnostics and the tests
+            // read, and hullmod iteration order is not part of any contract.
+            java.util.Collections.sort(ordinary);
+            return List.copyOf(ordinary);
+        } catch (RuntimeException | LinkageError ignored) {
+            return List.of();
+        }
+    }
+
+    /**
+     * Whether this install's spec store knows a hullmod id. {@code getHullModSpec} answers null for an
+     * unknown id rather than throwing (unlike {@code getHullSpec}), but the catch is kept for the
+     * campaign-less case the other lookups here document.
+     */
+    static boolean hullModExists(String hullModId) {
+        try {
+            return Global.getSettings().getHullModSpec(hullModId) != null;
         } catch (RuntimeException | LinkageError ignored) {
             return false;
         }

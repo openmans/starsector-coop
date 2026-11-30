@@ -4,6 +4,7 @@ import coop.handshake.CoopChecksum;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
@@ -134,13 +135,26 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
      * even the stock variant was missing. The receiver lays these on top of the stock ship it builds
      * ({@link CoopFleetMirror}). An empty list with both counts zero is the pre-fit wire shape and
      * means "nothing to apply": the mirror then keeps the stock variant exactly as before.
+     *
+     * <p><b>{@code hullModIds} (R6.2)</b> is the ship's <em>ordinary</em> hullmods — every id in
+     * {@code variant.getHullMods()} that is not one of the hull's own built-ins and not already
+     * carried by {@code dmodIds}/{@code sModIds}/{@code sModdedBuiltInIds}. Those three lists only
+     * ever hold <em>permanent</em> mods ({@link CoopShipMods} documents why the engine keeps them
+     * apart), so before this field a player's or NPC's fitted hullmods — the whole point of a refit —
+     * stayed behind on the sender: the receiver rebuilt the stock variant, which carries the stock
+     * hullmods, and everything the owner had added on the refit screen was missing. The ids are
+     * spreadsheet ids validated against the sender's own spec store, exactly like {@code variantId},
+     * so they resolve on both installs; the receiver adds the missing ones to the mirror ship's
+     * variant copy. Sorted and de-duplicated by the canonical constructor, so the field is stable
+     * across captures and safe to hash. Empty is the pre-R6.2 wire shape and means "none to add".
      */
     public record Member(String fleetMemberId, String hullId, String variantId, String shipName,
                          String captainName, float cr, float hullFraction,
                          String dmodIds, String sModIds, String sModdedBuiltInIds,
                          boolean mothballed,
                          int captainLevel, String captainPersonality, String captainSkills,
-                         List<WeaponSlot> weapons, int fluxVents, int fluxCaps) {
+                         List<WeaponSlot> weapons, int fluxVents, int fluxCaps,
+                         List<String> hullModIds) {
         public Member {
             fleetMemberId = normalize(fleetMemberId);
             hullId = normalize(hullId);
@@ -156,6 +170,38 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
             weapons = normalizeWeapons(weapons);
             fluxVents = Math.max(0, fluxVents);
             fluxCaps = Math.max(0, fluxCaps);
+            hullModIds = normalizeHullMods(hullModIds);
+        }
+
+        /**
+         * Ordinary hullmods, canonicalised: blank/null ids dropped (they name no mod any install can
+         * apply), the rest sorted and de-duplicated. Sorting is what lets the field feed
+         * {@link #computeFleetHash}: hullmod iteration order is not part of any contract, so two
+         * captures of the same ship have to come out as the same bytes.
+         */
+        private static List<String> normalizeHullMods(List<String> hullModIds) {
+            if (hullModIds == null || hullModIds.isEmpty()) {
+                return List.of();
+            }
+            List<String> ids = new ArrayList<>(hullModIds.size());
+            for (String id : hullModIds) {
+                if (id != null && !id.isEmpty()) {
+                    ids.add(id);
+                }
+            }
+            if (ids.isEmpty()) {
+                return List.of();
+            }
+            Collections.sort(ids);
+            List<String> unique = new ArrayList<>(ids.size());
+            String previous = null;
+            for (String id : ids) {
+                if (!id.equals(previous)) {
+                    unique.add(id);
+                    previous = id;
+                }
+            }
+            return List.copyOf(unique);
         }
 
         /** Empty and blank ids are not a fit; drop them rather than send a slot no install can mount. */
@@ -186,9 +232,29 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
                     captainPersonality, captainSkills, List.of(), 0, 0);
         }
 
+        /**
+         * The fit shape without the ordinary hullmods (pre-R6.2). Kept so the call sites and tests
+         * written before the hullmod field read exactly as they did.
+         */
+        public Member(String fleetMemberId, String hullId, String variantId, String shipName,
+                      String captainName, float cr, float hullFraction,
+                      String dmodIds, String sModIds, String sModdedBuiltInIds,
+                      boolean mothballed,
+                      int captainLevel, String captainPersonality, String captainSkills,
+                      List<WeaponSlot> weapons, int fluxVents, int fluxCaps) {
+            this(fleetMemberId, hullId, variantId, shipName, captainName, cr, hullFraction,
+                    dmodIds, sModIds, sModdedBuiltInIds, mothballed, captainLevel,
+                    captainPersonality, captainSkills, weapons, fluxVents, fluxCaps, List.of());
+        }
+
         /** True when this member carries a combat fit the mirror should lay down. */
         public boolean hasFit() {
             return !weapons.isEmpty() || fluxVents > 0 || fluxCaps > 0;
+        }
+
+        /** True when this member carries ordinary hullmods the mirror should add. */
+        public boolean hasHullMods() {
+            return !hullModIds.isEmpty();
         }
 
         /**
@@ -331,7 +397,12 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
                     // The fit, in slot order (2026-11-29). See the class note above.
                     .append('|').append(CoopFleetCodec.encodeWeapons(member.weapons()))
                     .append('|').append(member.fluxVents())
-                    .append('|').append(member.fluxCaps());
+                    .append('|').append(member.fluxCaps())
+                    // R6.2: ordinary hullmods are structural for the same reason the fit is — the
+                    // mirror adds them only when it builds the member, so a refit that did not move
+                    // this hash would never reach an already-built mirror. A refit is a rare event,
+                    // not per-tick churn. The list is sorted by the record, so this is stable.
+                    .append('|').append(CoopFleetCodec.encodeHullMods(member.hullModIds()));
         }
         return CoopChecksum.sha256Text(canonical.toString());
     }
@@ -355,7 +426,10 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
                     // otherwise-identical ships could hash in capture order.
                     .thenComparing(member -> CoopFleetCodec.encodeWeapons(member.weapons()))
                     .thenComparingInt(Member::fluxVents)
-                    .thenComparingInt(Member::fluxCaps);
+                    .thenComparingInt(Member::fluxCaps)
+                    // R6.2, same reason: two ships that differ only by their ordinary hullmods must
+                    // not hash in capture order.
+                    .thenComparing(member -> CoopFleetCodec.encodeHullMods(member.hullModIds()));
 
     /**
      * The permutation that puts {@code members} into the hash's canonical order: element {@code k} is

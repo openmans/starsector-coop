@@ -120,7 +120,9 @@ public final class CoopRosterCache {
                     // Likewise the officer (Phase 33): the tick carries CR and hull, nothing else.
                     member.captainLevel(), member.captainPersonality(), member.captainSkills(),
                     // ...and the fit (2026-11-29): recombining must not strip what the roster carried.
-                    member.weapons(), member.fluxVents(), member.fluxCaps()));
+                    member.weapons(), member.fluxVents(), member.fluxCaps(),
+                    // ...nor the ordinary hullmods (R6.2), for exactly the same reason.
+                    member.hullModIds()));
         }
         return out;
     }

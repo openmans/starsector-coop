@@ -30,6 +30,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -1444,6 +1445,10 @@ public class CoopFleetMirror implements CoopNpcMirror {
                 created.setShipName(member.shipName());
             }
             applyReplicatedHullMods(created, member);
+            // R6.2: the ordinary hullmods. After the d-/S-mod pass above, so a perma-mod id that also
+            // arrived in this list finds itself already present and is not added a second time as an
+            // ordinary mod.
+            applyStreamedPlainHullMods(created, member);
             // CR_UNKNOWN means the sender could not read this ship's CR, not that it has none. Pinning
             // the sentinel (or the 0 that used to stand in for it) would seat a brand-new mirror ship
             // at zero strength and leave it there until the host's own structural hash moved; leaving
@@ -1772,7 +1777,7 @@ public class CoopFleetMirror implements CoopNpcMirror {
      * did before this path existed; a mirror short by one ship would be worse than either.
      */
     private FleetMemberAPI createFromStreamedFit(CoopFleetSnapshot.Member member, String creationId) {
-        if (!member.hasFit()) {
+        if (!carriesStreamedVariantState(member)) {
             return null;
         }
         ShipVariantAPI variant = buildFittedVariant(member, creationId, settingsOrNull());
@@ -1790,6 +1795,20 @@ public class CoopFleetMirror implements CoopNpcMirror {
     }
 
     /**
+     * Whether the member carries anything that has to be laid onto a variant copy: the combat fit
+     * (weapons/flux) or ordinary hullmods (R6.2). Either one means the stock ship is not the ship the
+     * owner flies, so both go through {@link #buildFittedVariant}.
+     *
+     * <p>Deliberately not {@link CoopFleetSnapshot.Member#hasFit()}: that is the <em>weapons</em>
+     * question, and {@link #applyStreamedFit} uses it to decide whether to clear the stock loadout. A
+     * ship whose owner merely bolted on hullmods and left the stock weapons alone must not have those
+     * weapons cleared.
+     */
+    static boolean carriesStreamedVariantState(CoopFleetSnapshot.Member member) {
+        return member != null && (member.hasFit() || member.hasHullMods());
+    }
+
+    /**
      * The member's streamed fit as a variant this install can build, or null when it cannot lay the
      * fit down at all.
      *
@@ -1803,10 +1822,21 @@ public class CoopFleetMirror implements CoopNpcMirror {
      * ({@code "<hull>_Hull"}) but the spec store's lookup fails: a hull spec is enough to build from,
      * and a ship with the owner's weapons on a bare hull still beats a stock ship with the wrong
      * ones.
+     *
+     * <p><b>The ordinary hullmods go on last (R6.2)</b>, after the slots and the flux distribution,
+     * so each is added to the same variant copy the fit produced and nothing later can clear them.
      */
     static ShipVariantAPI buildFittedVariant(CoopFleetSnapshot.Member member, String creationId,
                                              SettingsAPI settings) {
-        if (member == null || !member.hasFit() || settings == null) {
+        return buildFittedVariant(member, creationId, settings,
+                CoopFleetSnapshotFactory::hullModExists);
+    }
+
+    /** {@link #buildFittedVariant} with the hullmod spec-store lookup behind a seam, for tests. */
+    static ShipVariantAPI buildFittedVariant(CoopFleetSnapshot.Member member, String creationId,
+                                             SettingsAPI settings,
+                                             Predicate<String> hullModExists) {
+        if (!carriesStreamedVariantState(member) || settings == null) {
             return null;
         }
         ShipVariantAPI variant = cloneStockVariant(settings, creationId);
@@ -1822,6 +1852,7 @@ public class CoopFleetMirror implements CoopNpcMirror {
             // Source is bookkeeping on a mirror's throwaway runtime variant; the fit still applies.
         }
         applyStreamedFit(variant, member);
+        applyPlainHullMods(variant, member.hullModIds(), hullModExists);
         return variant;
     }
 
@@ -1901,7 +1932,110 @@ public class CoopFleetMirror implements CoopNpcMirror {
         return true;
     }
 
-    /** {@code Global.getSettings()} without the throw a headless test would see instead. */
+    /**
+     * Adds the member's ordinary hullmods to a variant copy (R6.2). Skips ids the variant already
+     * carries — a stock variant's own fitted hullmods, and a second pass over the same list — and ids
+     * this install does not know.
+     *
+     * <p>Each add is individually guarded for the same reason {@link #applyStreamedFit}'s are: an id
+     * this hull cannot take (an incompatible mod pair, a hull the mod refuses) must cost exactly that
+     * mod, not the rest of them and certainly not the ship.
+     *
+     * @param hullModExists the receiver's spec-store lookup; null means "apply everything we were
+     *                      sent", which is what a test seam wants and production never passes
+     * @return the ids that were skipped because this install does not know them, in wire order;
+     *         empty on the normal path
+     */
+    static List<String> applyPlainHullMods(ShipVariantAPI variant, List<String> hullModIds,
+                                           Predicate<String> hullModExists) {
+        List<String> skipped = new ArrayList<>();
+        if (variant == null || hullModIds == null || hullModIds.isEmpty()) {
+            return skipped;
+        }
+        for (String id : hullModIds) {
+            if (id == null || id.isEmpty()) {
+                continue;
+            }
+            try {
+                // hasHullMod first, and that is what makes a duplicate harmless: the same id twice in
+                // the list, or an id the stock variant already carried, is never added twice.
+                if (variant.hasHullMod(id)) {
+                    continue;
+                }
+                if (hullModExists != null && !hullModExists.test(id)) {
+                    skipped.add(id);
+                    continue;
+                }
+                variant.addMod(id);
+            } catch (RuntimeException | LinkageError ignored) {
+                // One mod the hull refuses must not cost the rest of them.
+                skipped.add(id);
+            }
+        }
+        return skipped;
+    }
+
+    /**
+     * Lays the member's ordinary hullmods onto a ship that was built outside
+     * {@link #buildFittedVariant} — i.e. the plain stock-variant build, which is what a member with no
+     * fit at all takes, and what a fit that could not be laid down falls back to.
+     *
+     * <p><b>Clone, mutate the copy, install the copy.</b> The variant a stock-built member carries can
+     * be the spec store's shared object for that variant, and {@code addMod} on it would mod every ship
+     * of that variant in this player's universe — the invariant {@link #engineVariantOps} documents.
+     *
+     * <p>Nothing happens when every id is already present, which is the case for a member the fit path
+     * built: it installed a variant copy that already carries them, so this pass costs one
+     * {@code hasHullMod} per id and no copy at all.
+     */
+    private void applyStreamedPlainHullMods(FleetMemberAPI created, CoopFleetSnapshot.Member member) {
+        if (member.hullModIds().isEmpty()) {
+            return;
+        }
+        try {
+            ShipVariantAPI variant = created.getVariant();
+            if (variant == null || hasEveryHullMod(variant, member.hullModIds())) {
+                return;
+            }
+            ShipVariantAPI copy = variant.clone();
+            if (copy == null || copy == variant) {
+                CoopLog.warn(CoopFleetMirror.class, "Coop mirror refused to add ordinary hullmods"
+                        + " (hullMods=" + member.hullModIds() + "): the variant copy is the source"
+                        + " variant itself, so adding them would mutate the shared variant spec."
+                        + " The mirror ship stays as built. coopFleetId=" + coopFleetId
+                        + " fleetMemberId=" + member.fleetMemberId());
+                return;
+            }
+            List<String> skipped = applyPlainHullMods(copy, member.hullModIds(),
+                    CoopFleetSnapshotFactory::hullModExists);
+            created.setVariant(copy, false, true);
+            if (!skipped.isEmpty()) {
+                // One line per ship, not one per mod: a peer whose manifest check lied about a hullmod
+                // would otherwise write a WARN per unknown id per rebuild for the life of the fleet.
+                CoopLog.warn(CoopFleetMirror.class, "Coop mirror skipped " + skipped.size()
+                        + " ordinary hullmod(s) this install does not know: " + skipped
+                        + " coopFleetId=" + coopFleetId + " fleetMemberId=" + member.fleetMemberId());
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopFleetMirror.class, "Failed to add coop mirror ordinary hullmods ("
+                    + member.hullModIds() + ") to coopFleetId=" + coopFleetId
+                    + " fleetMemberId=" + member.fleetMemberId(), ex);
+        }
+    }
+
+    /** Whether the variant already carries every one of {@code hullModIds}. */
+    private static boolean hasEveryHullMod(ShipVariantAPI variant, List<String> hullModIds) {
+        for (String id : hullModIds) {
+            if (!variant.hasHullMod(id)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * {@code Global.getSettings()} without the throw a headless test would see instead.
+     */
     private static SettingsAPI settingsOrNull() {
         try {
             return Global.getSettings();
