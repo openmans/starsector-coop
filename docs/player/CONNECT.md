@@ -310,6 +310,7 @@ log marker key, reading `marked host#3: the note` on the side that pressed it an
 
 ```text
 HOST · session active · paused by guest's screen · 42 ms · loss 0% · udp
+Paused · guest Artur · fighting "Pirate Cruiser"
 GUEST · session active · paused by host · guest 2h behind · 118 ms · loss 3% · tcp fallback · 5 Hz
 ```
 
@@ -321,12 +322,18 @@ GUEST · session active · paused by host · guest 2h behind · 118 ms · loss 3
   "you" and the other player as "host" or "guest". "your screen" or "guest's screen" means a menu or
   dialog is open. "combat" means somebody is in a battle. "reconnect" means the grace window is
   holding the world.
+- **The line under it says who and why.** `Paused · guest Artur · fighting "Pirate Cruiser"`,
+  `Paused · guest Artur · trade at "Jangala"`, `Paused · guest Artur · fleet screen`, or
+  `Paused · host · manual pause`. The feed gets one line per change of description, not one a second.
 - **guest Nh behind / ahead** appears on the guest when the two campaign clocks differ by an hour or
   more of game time. It should shrink on its own.
 - **Round trip and loss** are the live link measurements.
 - **udp** or **tcp fallback** is the transport carrying fleet positions.
 - **A rate in Hz** appears only when the mod has moved off its usual 10 Hz update rate, which it does
   on a link with sustained loss.
+- **The partner panel** sits under those lines: their supplies and daily drain, fuel against the tank
+  with the per-light-year cost, and cargo fill as a percentage. It is a reading, not a memory - a
+  sample older than five seconds prints `no data`, and with no partner connected the box is absent.
 
 ### The "Coop Session" intel page
 
@@ -343,6 +350,9 @@ has no room for:
   question the doctor's host block answers, without opening the log.
 - **Recent events.** Fallbacks, recoveries, disconnects and rejects with ages, or "Nothing has gone
   wrong yet."
+- **Release the pause.** While somebody else holds the world, this page carries **Release partner's
+  pause**: the guest asks the host to let the world run, the host drops a guest's screen pause. The
+  same control appears in the feed line that announced the pause.
 - **History.** Round trip and loss as sparklines over the last samples, about five seconds apart,
   with min, median and max. This is the section that answers "has it been like this all evening".
 
@@ -398,6 +408,17 @@ The confirmation text shipped in this build still says "combat still pause"; tha
 The last line is literal. Flip the setting while the guest has the map open and the row reads
 `pending - applies next screen open/close` until they close it; the pause they are already holding is
 not taken out from under them. Turning it back on waits the same way.
+
+**A screen pause cannot stick, and it cannot hide.** The guest re-sends its screen level once a second
+while it is up, so a lost "closed" heals within a second instead of freezing the host forever. If the
+partner is holding a screen pause and has sent nothing over TCP for ten seconds, the host drops the
+pause itself and says so in the feed. Either side can also release it by hand: the **Release partner's
+pause** button on the Coop Session page (shown only while somebody else holds the world) or the same
+hook on the feed line.
+
+**The coop's own pages never pause the world.** Coop Session (Players, Kick, Help), Coop Options and
+the session stats page mark themselves as a coop view, so opening them stops nothing for either
+player. Vanilla screens still do what the row above says.
 
 ---
 

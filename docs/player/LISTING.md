@@ -1,13 +1,14 @@
-# Starsector Coop V1 (0.2.40)
+# Starsector Coop V1 (0.2.50)
 
 Two to four people, two to four copies of Starsector 0.98.5a-RC9, one campaign. The sector is generated once
 from a shared seed and everyone flies around in it at the same time, on one calendar. The host's game
 is the authority: it runs the NPC fleets, the markets, the economy and the colonies, and every
 guest's game mirrors them. Joint battles are native: partners can fly their own ships in the same
-real-time fight, or send their fleet in as an AI ally and watch the battle as an observer. Author:
-AyoKeito.
+real-time fight, or send their fleet in as an AI ally and watch the battle from an observer seat.
+Your partner's open dialog mirrors onto your screen read-only, and a small panel under the link line
+shows their supplies, fuel and cargo fill. Author: AyoKeito.
 
-Everyone needs the same `coop-0.2.40.zip` from the [latest release](https://github.com/openmans/starsector-coop/releases/latest).
+Everyone needs the same `coop-0.2.50.zip` from the [latest release](https://github.com/openmans/starsector-coop/releases/latest).
 Keep copies of every save before updating.
 
 Русский перевод: [docs/player/ru/](ru/)
@@ -101,9 +102,18 @@ local to each player.
 command. A partner whose fleet is within `coop.allyJoinRange` (default `3000 su`, range
 `700..10000`) gets a live join prompt and can:
 
-- fly their own ship inside the same real-time battle;
+- fly their own ship inside the same real-time battle (Shift follows the cursor, right mouse button
+  raises the shield, and the arena carries no deployment screen);
 - send their fleet as an **AI ally** against a side it is already hostile to, and watch the fight
-  from the **observer** view (camera only, no ship control).
+  from the **observer seat** (camera only, no ship, no input).
+
+The mirrored ships arrive with their owner's fit: weapons slot by slot, flux vents and capacitors,
+permanent mods, ordinary hullmods, and since 0.2.51 the firing groups themselves - which slot sits in
+which group 1-5 and whether that group autofires - so the number keys mean the same weapons on both
+sides. A group left with no slot this install recognises is dropped, and the groups below it shift up
+one, because the engine has no empty group in combat. Fighters/wings, modules and weapon magazines do
+not travel in the campaign roster - inside a live battle the spawn stream carries the wings and the
+per-weapon ammo with the ship state.
 
 Losses are real: a ship destroyed in a shared battle is gone from its owner's fleet, and surviving
 hull and CR are written back to the real ships. Post-battle, the owner can recover their destroyed
@@ -129,10 +139,20 @@ is streamed to the host on every save, and the host's lobby roster marks a playe
 the vault with `[Save ✓]`.
 
 **Reading the state.** A status line in a corner of the campaign screen shows role, session state,
-who is pausing, round trip, packet loss and which transport your fleet positions travel over. A
+who is pausing and why (`Paused · guest Artur · fighting "Pirate Cruiser"`), round trip, packet loss
+and which transport your fleet positions travel over. Under it a partner panel shows their supplies
+and daily drain, fuel against the tank with the per-light-year cost, and cargo fill as a percentage;
+a sample older than five seconds reads `no data`. A
 "Coop Session" page in the intel screen adds link history, what your partner measures from their
-side, and a log of everything that has gone wrong this session. A "Coop Stats" page tallies the
+side, a log of everything that has gone wrong this session, and the **Release partner's pause** button
+while somebody else is holding the world. A "Coop Stats" page tallies the
 campaign, and "Coop Options" holds the session rules and your own preferences.
+
+**Watching each other.** Your partner's open dialog mirrors onto your screen read-only: the real
+vanilla dialog at a station or sector object, a text mirror for fleet dialogs, player-owned screens and
+dialogs with no world target. It
+always closes - on Close/Esc, when their dialog ends, on disconnect, or after two seconds without an
+update - and selecting an option is never forwarded to their world.
 
 **Settings.** A "Coop Options" page in the intel screen: the host sets the session's rules and they
 sync to every player, each player sets their own preferences, and the page writes them to your

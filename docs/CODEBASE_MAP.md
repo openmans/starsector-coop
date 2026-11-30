@@ -1,6 +1,6 @@
 # Codebase Map
 
-Orientation map for the Starsector co-op mod. Last checked against the tree on 2026-11-29 (0.2.31 / 0.98.5a-RC9).
+Orientation map for the Starsector co-op mod. Last checked against the tree on 2026-11-30 (0.2.50 / 0.98.5a-RC9).
 
 P26 remains PARTIAL only for manual native visual checks (M4/M5 paired storms/ghosts). M1/M2, shared wrecks, M3 and multi-guest ambient forks are implemented and unit-tested. Decisions and deferred gates live in [the plan](COOP_MP_IMPLEMENTATION_PLAN_V1.md#phase-26-hyperspace-ambient-world-replication-post-v1--slipstreams--abyssal-encounters); dated M3, M4 and M4/M5 acceptance reports retain the run history.
 
@@ -152,7 +152,7 @@ toggle too).
   channel, all non-blocking. Owns the listening socket, session token, sender id, peer table,
   counters, the UDP inbound filter (pinned source address -> envelope prefix parse -> session token)
   and the Phase 20.4 abuse limits.
-- `CoopNetPump` - the `EveryFrameScript` that drives everything: 13,480 lines at 0.2.31, the frame order above.
+- `CoopNetPump` - the `EveryFrameScript` that drives everything: 15,171 lines at 0.2.50, the frame order above.
 - `CoopNetPumpInstaller` - installs it as a transient script.
 - `CoopMessages` - the `Type` enum (including `FF_INTENT` and `BOUNTY_SET`), the envelope codec,
   datagram header parse, `isReliableOneShot`, `wireToken`, `MAX_DATAGRAM_CHUNKS`.
@@ -304,21 +304,32 @@ Owns: every wire type, since the enum lives here.
   sending, and refund discarded gifts there. `CoopNetPump` acknowledges a grant only after the
   wallet applies it; a refused write remains eligible for reliable replay after reconnect.
 
-### `coop.ui` (45 classes) - dialogs, HUD, intel pages
+### `coop.ui` (49 classes) - dialogs, HUD, intel pages
 
 - `CoopDialogArbiter` / `CoopDialogController` / `CoopDismissableDialog` - `showInteractionDialog`
   is exclusive, so one arbiter decides which coop dialog may ask for the slot and the controller
   owns the retry-until-shown / close-on-demand loop.
 - `CoopLinkHud` + `CoopBitmapFont` + `CoopHudState` / `CoopHudCorner` / `CoopHudNotice` - the
   always-on link line, drawn as textured quads because `CampaignUIRenderingListener` offers no
-  text-draw call.
+  text-draw call. `CoopSessionStatus` owns the wording of the pause banner
+  (`Paused · guest Artur · fighting "..."`) and of the `pilots N` segment.
+- `CoopAllyEconomy` - the partner panel's numbers (supplies + daily drain, fuel/tank + per light
+  year, cargo fill) formatted into HUD lines, with the five-second staleness rule. Engine-free, so
+  `CoopLinkHud` only places the lines.
+- `CoopAllyJoinDialogPlugin` - the reinforcement prompt: fly your own ship, or send the fleet as an
+  AI ally and watch from the observer seat.
+- `CoopDialogSpectatorPlugin` / `CoopDialogSpectatorState` / `CoopDialogSpectatorNativePlugin` /
+  `CoopDialogSpectatorNativeState` - the read-only window onto the partner's dialog. The native
+  shell wraps the vanilla `InteractionDialog` for station and sector-object targets (option panel
+  replaced by Close, selection never forwarded); the text plugin is the mirror for fleet dialogs and
+  player-owned screens. Both close themselves on close, disconnect or a two-second update gap.
 - `CoopLobbyDialog` / `CoopLobbyView`, `CoopConnectingDialog`, `CoopReconnectHostDialog` /
   `CoopReconnectGuestDialog` / `CoopReconnectDialogPlugin`, `CoopDesyncDialog` / `CoopDesyncReason` /
   `CoopDoctorMarker`, `CoopMarkDialog`.
 - `CoopSessionIntel` / `CoopSessionIntelFeed` / `CoopSessionIntelModel`, `CoopSessionStatsIntel` /
-  `CoopSessionStatsView`, `CoopOptionsPage` / `CoopOptionsView` - the three intel pages, all
-  transient (removed before every save, recreated after). Plus `CoopFeed` (campaign message feed),
-  `CoopCampaignNotice`, `CoopLiveDialogLine`, `CoopColors`.
+  `CoopSessionStatsView`, `CoopOptionsPage` / `CoopOptionsView`, `CoopSessionHelp` (the nine one-line
+  help items) - the intel pages, all transient (removed before every save, recreated after). Plus
+  `CoopFeed` (campaign message feed), `CoopCampaignNotice`, `CoopLiveDialogLine`, `CoopColors`.
 
 ### The smaller packages
 
@@ -326,7 +337,7 @@ Owns: every wire type, since the enum lives here.
   installs the input listeners; `CoopSharedPauseCoordinator` computes the effective pause;
   `CoopFastForwardLock` owns every `MethodHandles` touch of the engine's fast-forward state;
   `CoopClockReconciler` converges the guest's clock. Owns `TIME_SNAPSHOT`, `PAUSE_INTENT`.
-- **`coop.combat`** (15) - own-fleet battles plus the Phase 33 AI ally. `CoopBattleBridge`;
+- **`coop.combat`** (14) - own-fleet battles plus the ally reinforce/observer path. `CoopBattleBridge`;
   `CoopBattleStatus` + `CoopBattleStatusCombatPlugin` (the only mod code running inside a battle);
   `CoopBattleResult` + `CoopBattleResultReconciler`; `CoopNpcThreatWatcher` (vanilla pursuit AI ->
   guest local combat; its per-frame battle eject skips a partner mirror whose
@@ -337,22 +348,32 @@ Owns: every wire type, since the enum lives here.
   `CoopPreBattleAutosave`. Phase 33: `CoopAllyBattleJoin` and `CoopAllyBattleOutcome` are what the
   partner's mirror hands the pump when vanilla pulls it into a fight and when that fight ends;
   `CoopAllyLossApplier` is the one place allowed to remove ships from, or write hull and CR on, the
-  local player's real fleet. Owns `BATTLE_BEGIN`, `BATTLE_STATUS`, `BATTLE_END`, `BATTLE_RESULT`,
-  `ENGAGE_GUEST`, `DIALOG_BEGIN`, `ALLY_BATTLE_JOIN`, `ALLY_BATTLE_RESULT`.
+  local player's real fleet; `CoopAllyWreckRecovery` is the post-battle Allied Wrecks dialog.
+  `CoopAllyReinforceCoordinator` owns the offer/reply handshake (`ALLY_JOIN_OFFER` /
+  `ALLY_JOIN_REPLY` / `ALLY_JOIN_RESULT`): one addressed offer per guest in range, the reply joins
+  the replier's own mirror, every outcome answered. There is **no tactical map**: `CoopBattleOrder`,
+  the `JOIN_TACTICAL` choice and the `BATTLE_ORDER`/`_ACK` messages were deleted in 0.2.46, and a
+  pre-0.2.46 peer that still sends `JOIN_TACTICAL` degrades to the AI-ally join. Owns
+  `BATTLE_BEGIN`, `BATTLE_STATUS`, `BATTLE_END`, `BATTLE_RESULT`, `ENGAGE_GUEST`, `DIALOG_BEGIN`,
+  `ALLY_BATTLE_JOIN`, `ALLY_BATTLE_RESULT`.
 - **`coop.combat.live`** (7) - the physical live battle mirrored from the fight owner's engine.
   `CoopLiveCombatAuthority` streams spawns, ship state, armor deltas, projectiles, missiles, beams
-  and events; `CoopLiveCombatClient` rebuilds them on the joining player's engine;
-  `CoopLiveCombatSession` owns the puppet-arena lifecycle; `CoopCombatNetCodec` encodes the combat
-  payloads; `CoopCombatInputCapture` collects the joiner's input into `COMBAT_INPUT`;
-  `CoopRemotePilotShipAI` flies the piloted ship from that input; `CoopCombatBeamRenderer` draws
-  streamed beams. Owns `COMBAT_INIT`, `COMBAT_SPAWN`, `COMBAT_STATE`, `COMBAT_INPUT`,
-  `COMBAT_ARMOR_DELTA`, `COMBAT_PROJ_SPAWN`, `COMBAT_PROJ_HIT`, `COMBAT_MISSILE_STATE`,
-  `COMBAT_BEAMS`, `COMBAT_EVENT`.
+  and events, and spawns missing mirror members itself on the first combat frame (0.2.43: vanilla
+  does not always deploy a joined ally); `CoopLiveCombatClient` rebuilds them on the joining player's
+  engine and opens the arena seat-less when the INIT carries the observer flag;
+  `CoopLiveCombatSession` owns the puppet-arena lifecycle (including the five-command-point
+  placeholder commander, 0.2.46); `CoopCombatNetCodec` encodes the combat payloads;
+  `CoopCombatInputCapture` collects the joiner's input into `COMBAT_INPUT` (right mouse button =
+  shield, Shift = `CMD_FOLLOW_CURSOR`, never the shield);
+  `CoopRemotePilotShipAI` flies the piloted ship from that input (3.5 s coast on input loss, vanilla
+  AI after 12 s); `CoopCombatBeamRenderer` draws streamed beams. Owns `COMBAT_INIT`, `COMBAT_SPAWN`,
+  `COMBAT_STATE`, `COMBAT_INPUT`, `COMBAT_ARMOR_DELTA`, `COMBAT_PROJ_SPAWN`, `COMBAT_PROJ_HIT`,
+  `COMBAT_MISSILE_STATE`, `COMBAT_BEAMS`, `COMBAT_EVENT`.
 - **`coop.colony`** (7) - shared player faction. `CoopColonySync` (found/abandon),
   `CoopColonyManagement` (industries, construction queue, toggles), `CoopColonyIncome`,
   `CoopRaidOutcomeSync`, `CoopExpeditionWarning` + `Sync` + `Intel`. Owns `COLONY_FOUNDED`,
   `COLONY_ABANDONED`, `COLONY_MGMT`, `COLONY_INCOME`, `EXPEDITION_WARNING`, `RAID_RESULT`.
-- **`coop.save`** (9) - `CoopSaveCheckpoint` (host saves -> guest autosaves), `CoopGuestSnapshot` /
+- **`coop.save`** (10) - `CoopSaveCheckpoint` (host saves -> guest autosaves), `CoopGuestSnapshot` /
   `Factory` / `Store`, `CoopSaveIndex` + `CoopSaveIndexSchema`, `CoopCampaignGuard` (the only reader
   of `coop.expectedCampaignId`; a loaded save whose campaign id differs from the invite's, or that
   carries none at all, gets the wrong-campaign notice). Owns `SAVE_CHECKPOINT`,
@@ -392,6 +413,11 @@ Owns: every wire type, since the enum lives here.
 - **`coop.wingman`** - gone. The whole seam (package, `WINGMAN_HELLO`, `coop.wingmanBattles`, port
   24816, the launcher's optional Wingman install) was cut in 0.2.33; native live battles need no
   third-party mod.
+- **`coop.ambient`** (7, system classloader) - bridges into the forked engine and the vanilla UI:
+  `CoopTitleScreenBridge`, and `CoopDialogSpectatorBridge`, which reads the partner's live dialog
+  (paragraphs, options, the target kind and entity id) through the engine's own classes so the
+  observer can be shown the real thing. It never opens a fleet dialog natively: a fleet target is
+  reported as `NPC_FLEET`/`PLAYER_FLEET` and the caller falls back to the text mirror.
 - **`coop.rewards`** (1) - `CoopRewardSplitter`, the co-op share policy as pure arithmetic.
 - **`coop.storm`** (5) - system-loader-only `CoopStormBridge`, `CoopStormGrid`,
   `CoopStormSnapshot` and `CoopStormControl`. Forks and mod adapters share one parent-loader copy.
@@ -481,7 +507,10 @@ host: effectivePaused = hostPauseIntent || guestKeyPauseIntent
   The key intent is resolved against `observedPaused()` on every press, so no sticky bit can desync.
 - `CoopTimeLock` captures the host clock (`SNAPSHOT_INTERVAL_MILLIS = 200`), installs
   `CoopCampaignInputBlocker` on the guest, `CoopHostPauseInputListener` on the host, and
-  `CoopMarkInputListener` on both.
+  `CoopMarkInputListener` on both. A guest **screen** intent is re-sent once a second while it is up
+  (`CoopSharedPauseCoordinator.SCREEN_INTENT_HEARTBEAT_MILLIS`), and a host-side screen pause with no
+  TCP traffic for `ABANDONED_SCREEN_PAUSE_MILLIS` (10 s) releases itself; either side can also drop
+  it from the session page (`CoopNetPump.releasePartnerPause`).
 - `CoopFastForwardLock` (Phase 7b) makes campaign fast-forward a shared time speed: vanilla's
   toggle-FF mode makes the flag consumable and settable through `MethodHandles`.
 - `CoopClockReconciler` (Phase 7c) converges the guest's clock on the drift signal the
@@ -661,6 +690,7 @@ game's own `vmparams` do, because XStream 1.4.10 reflects into `java.base` durin
 | `docs/player/LIMITATIONS.md` | what is and is not shared |
 | `docs/player/LISTING.md` | forum/Nexus listing copy |
 | `docs/player/REPORTING.md` | how to report a problem |
+| `TEST-CHECKLIST-RU.md` | the two-client manual test checklist, newest features first |
 
 `docs/player/` ships inside the release zip, alongside `mod_info.json`, `jars/`, `data/`,
 `Coop Launcher.cmd`, `coop.version`, `LICENSE` and `CHANGELOG.md`.

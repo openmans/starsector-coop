@@ -58,7 +58,7 @@
 [последнего релиза](https://github.com/openmans/starsector-coop/releases/latest) — он скачает и
 распакует архив сам.
 
-Для ручной установки скачайте `coop-0.2.31.zip` из
+Для ручной установки скачайте `coop-0.2.50.zip` из
 [последнего релиза](https://github.com/openmans/starsector-coop/releases/latest).
 Обоим игрокам нужен этот упакованный ZIP, в котором есть лаунчер, игровые jar'ы и данные.
 

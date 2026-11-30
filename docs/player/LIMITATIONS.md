@@ -9,7 +9,7 @@ solo play and the preview features that still need in-game checking.
 - **Battles are shared natively.** Since 0.2.6 both players fly the same real-time battle on their
   own PCs — no extra mod needed. Whoever is engaged keeps piloting; the partner gets a live join
   prompt within `coop.allyJoinRange` (default `3000 su`) and can fly their own ship, or send their
-  fleet as **AI officers** and watch the fight from an **observer** view. Losses are real, and the
+  fleet as **AI allies** and watch the fight from an **observer seat**. Losses are real, and the
   owner can recover destroyed allied hulls afterwards. The Wingman Project is not used, not
   required, and not supported.
 - **Ambient world synchronization is a preview.** Host slipstreams, floating hyperspace wrecks,
@@ -24,6 +24,11 @@ solo play and the preview features that still need in-game checking.
 - **Direct player trade & in-game chat are included.** Open **Intel → Coop Session** for direct
   two-phase atomic Trade (credits, cargo, ships) and in-game Comms Chat (`F8` / `coop.chatKey`),
   alongside shared storage and jettisoned pods.
+- **The partner panel reads their economy, not yours.** Under the `COOP` line a small box shows the
+  partner's supplies and daily drain, fuel against the tank with the per-light-year cost, and how
+  full their holds are. The numbers come from their own engine (a sample every two seconds), and a
+  sample older than five seconds reads `no data` instead of a stale figure. Starsector has no
+  fuel-per-day figure, so the panel shows fuel per light year, which is the game's own measure.
 - **The host's save is the campaign** (and embeds per-guest `coop.guestFleetSnapshots` for
   host-driven guest restoration via `GUEST_SNAPSHOT_RESTORE`). The guest's save still needs the mod
   and a host to be worth loading.
@@ -52,8 +57,8 @@ battle instead of pausing it, so a partner can trade, travel, or join the fight;
 pause the campaign during battles. Interaction dialogs still pause both sides. The campaign map and
 chat never pause, and `coop.pauseOnGuestScreens` (default `true`) controls the
 vanilla guest screens. A partner within `coop.allyJoinRange` (default `3000 su`) gets a live join
-prompt and can fly their own ship in the battle, or hand the fleet to **AI officers** and watch the
-fight as an **observer**. The coop layer keeps shared pause, `BATTLE_BEGIN/END` and the result reconciliation that
+prompt and can fly their own ship in the battle, or hand the fleet to the **AI allies** and watch the
+fight from an **observer seat**. The coop layer keeps shared pause, `BATTLE_BEGIN/END` and the result reconciliation that
 writes real damage and losses back to the owner's fleet. Guest-initiated battles run on the guest's
 PC, and the host gets the same join prompt rather than a pause.
 
@@ -81,14 +86,38 @@ fought, as vanilla does for a battle with allies. Kills your ships make count fo
 officers, not yours.
 
 **Joining a partner's battle in real time makes you a pilot, not a commander.** You fly your own
-ship inside their battle; the arena has no deployment screen and no command points, because the
-fight is theirs to command. Your other ships are flown by the AI on the fighting side, and deploying
-reinforcements is the fighting player's call.
+ship inside their battle; the arena has no deployment screen and no reinforcements to spend, because
+the fight is theirs to command. Command points are not zero: the arena's placeholder fleet takes your
+own character as its commander, so the engine reads command points from your character (the five-point
+baseline) instead of nothing - there is simply no deployment to spend them on. Your other ships are
+flown by the AI on the fighting side, and deploying reinforcements is the fighting player's call. In
+the arena, **Shift follows the cursor** as it does in vanilla, and the **right mouse button** raises
+the shield.
 
 **You can watch the battle as an observer.** Choose the AI-ally option in the join prompt: your
-fleet fights under the fighting side's AI, and you enter the same arena with a camera on the centre
-of the fight. There is no ship of yours to steer and no input is sent — the observer view is
-expected to be seat-less, so it never reports "ship not ready for battle".
+fleet fights under the fighting side's AI, and you enter the same arena with no seat of your own -
+the camera follows the live ships and no input, not even pause or chat, is forwarded. The arena is
+opened with the observer flag, so it never reports "ship not ready for battle" and never waits for a
+seat that will not come.
+
+**Your partner's dialogs open on your screen, read-only.** At a station, a market or a sector object
+the mod opens the same vanilla dialog your partner is reading, with its option panel replaced by a
+single Close: real text, real panels, no action. Fleet dialogs, the player-owned screens (trade,
+fleet, refit, comm) and dialogs with no world target stay a text mirror, because
+`FleetInteractionDialogPluginImpl.init()` starts a
+battle and pulls the watching player's fleet into it before any option is pressed - showing that one
+natively would drag you into their fight. The window always closes: Close or Esc, the moment your
+partner's dialog ends, on disconnect, or when nothing about it has arrived for two seconds.
+
+**What a mirrored ship carries.** The roster gives your partner your ships' hull, fitted weapons slot
+by slot, flux vents and capacitors, permanent mods (D-mods, S-mods, built-ins), ordinary hullmods and
+officers, and since 0.2.51 the firing groups too (which slot sits in group 1-5, and whether that group
+autofires). It does not carry fighters/wings, modules or weapon magazines, so a mirrored carrier can
+look complete and still differ under the hood; the fit is applied per slot, so a weapon the other
+install does not know costs that one slot and nothing else, and a group left with no recognised slot is
+dropped - the groups below it shift up one, because combat has no empty groups. Inside a live battle the spawn stream is richer: the ship's wings are spawned with it and each
+weapon's remaining ammo is streamed with its state, so a piloted or spectated fight shows the real
+magazines.
 
 **Your partner gets a banner**, one when a battle starts, one when it ends, and one more if their
 fleet was in it. The observer arena never interrupts Discord screen-sharing: it opens only when you

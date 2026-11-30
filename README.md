@@ -14,11 +14,12 @@ Your ships, cargo, credits, officers, and skills stay yours.
 Русский перевод: [docs/player/ru/](docs/player/ru/)
 
 > [!IMPORTANT]
-> **0.2.31 ships a standalone one-click Windows launcher (`Starsector Coop Launcher.exe`),
-> native joint battles (live piloting, or an AI ally with an observer view), and live Partner Comm
-> Link / Trade** for **Starsector 0.98.5a-RC9**. Every player must run the same release on
-> 0.98.5a-RC9 and back up their saves before upgrading. The Wingman Project is neither needed
-> nor supported; joint battles are built into the mod.
+> **0.2.50 ships a standalone one-click Windows launcher (`Starsector Coop Launcher.exe`),
+> native joint battles (live piloting, or an AI ally with an observer seat), a read-only
+> observation window that mirrors your partner's dialogs, a partner supplies/fuel/cargo panel,
+> and live Partner Comm Link / Trade** for **Starsector 0.98.5a-RC9**. Every player must run the
+> same release on 0.98.5a-RC9 and back up their saves before upgrading. The Wingman Project is
+> neither needed nor supported; joint battles are built into the mod.
 
 ## What you share
 
@@ -26,10 +27,12 @@ Your ships, cargo, credits, officers, and skills stay yours.
 | --- | --- |
 | Sector and exploration | See your partner's fleet and the same NPC fleets. Survey progress, explored ruins, and salvaged wrecks are shared. |
 | Campaign time | Any player can toggle global pause (when `coop.allowGuestPause` is on) and fast-forward together. Interaction dialogs pause the campaign; battles do not - `coop.liveWorldInCombat` (default `true`) keeps the world running at 1x so a partner can keep playing or join the fight. `coop.pauseOnGuestScreens` (default `true`) pauses for vanilla guest screens; the campaign map and chat never pause. |
-| Battles | Transparent reinforcement within `coop.allyJoinRange` (default `3000 su`): partners get a live join prompt to fly their own ship in the same battle, or to send their fleet as **AI allies** while they watch the fight as observers. |
+| Battles | Transparent reinforcement within `coop.allyJoinRange` (default `3000 su`): partners get a live join prompt to fly their own ship in the same battle, or to send their fleet as **AI allies** while they watch the fight from an **observer seat** - no ship, no input, camera on the fight. |
+| Watching a dialog | Your partner's open dialog is mirrored on your screen in read-only form: native for stations, markets and sector objects, a text mirror where the engine forbids it (fleet, player-owned screens and dialogs with no world target). It closes on its own when they close, disconnect, or stop updating. |
 | Markets and storage | Buy from shared open, black, and military markets. Use the same storage locker (with automatic chunking for large ship lockers). Take turns docking at a market. |
 | Colonies, bounties, and reputation | Govern the same colonies under one faction (with synced administrators and configurable `coop.incomeSplit`). Host person/system bounties, commission payouts and whitelisted storyline flags replicate to guests. |
 | Player transfers & comms | Click a partner's fleet for live **Comm Link**, trade credits/cargo/ships atomically via the direct Trade UI (`Intel → Coop Session → Trade with Partner` or Comm Link), chat in-game (`F8` / `coop.chatKey`), or use shared storage and jettisoned pods. |
+| Reading each other | The `COOP` line carries ping, loss and transport; under it a small partner panel shows their supplies and daily drain, fuel against the tank (with the per-light-year cost) and how full their holds are. When the world is paused the banner names the holder and the reason: `Paused · guest Artur · fighting "Pirate Cruiser"`. |
 | Networking & security | Supports LAN, UPnP/NAT-PMP, optional standalone CGNAT TCP relay (`coop.relayAddress` / `coop-launcher.jar --relay <port>`), and opt-in AES-256-GCM frame encryption (`coop.encryption=aes-gcm` with `coop.password`). |
 
 The [limitations guide](docs/player/LIMITATIONS.md) explains the details, including storage fees,
@@ -41,8 +44,15 @@ Joint battles are **native**: since 0.2.6 the mod flies both players in the same
 so no extra mod is needed on either PC.
 
 - When one side fights, the other gets a **live join prompt** if their fleet is within
-  `coop.allyJoinRange` (default `3000 su`). They can send their fleet in as **AI officers** and
-  watch the fight as an **observer**, or fly their own ship live in the shared battle.
+  `coop.allyJoinRange` (default `3000 su`). They can send their fleet in as an **AI ally** and
+  watch the fight from an **observer seat** (the arena opens with no ship and no input; the camera
+  follows the live ships), or fly their own ship live in the shared battle.
+- **Shift follows the cursor** inside a live battle, as in vanilla, and the **right mouse button**
+  raises the shield. Joining gives you a pilot seat, not a command chair: no deployment screen, and
+  no reinforcements to spend, though the arena's command points come from your own character.
+- Watching your partner shop or talk: their dialog opens on your screen read-only - the real
+  vanilla dialog at a station or sector object, a text mirror for fleet and player-owned screens,
+  which the engine cannot show natively. It always closes, and it never lets you act on their world.
 - Damage is real: a ship lost in a shared battle is lost in the campaign for its owner, and the
   result is reconciled into the shared campaign by the same path as a solo battle.
 - Manual piloting needs no other mod: a partner who joins the live battle flies one of their own
@@ -66,11 +76,11 @@ The games check versions and builds when connecting and reject mismatched instal
 
 **One-click on Windows (recommended):** download **`Starsector Coop Launcher.exe`** from the
 [latest release](https://github.com/openmans/starsector-coop/releases/latest), run it, pick
-`starsector.exe`, and click **Install & Launch**. It downloads `coop-0.2.31.zip`, unpacks to `<Starsector>\mods\coop`,
+`starsector.exe`, and click **Install & Launch**. It downloads `coop-0.2.50.zip`, unpacks to `<Starsector>\mods\coop`,
 backs up and patches `vmparams` (repairing broken tuning-pack classpaths too), and enables `"coop"`
 in `mods\enabled_mods.json`.
 
-**Manual install:** download `coop-0.2.31.zip` (not GitHub's source ZIP) and extract it into
+**Manual install:** download `coop-0.2.50.zip` (not GitHub's source ZIP) and extract it into
 `<Starsector>\mods\coop` so the files sit directly inside that folder:
 
 ```text
