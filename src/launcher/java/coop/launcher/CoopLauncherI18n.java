@@ -40,6 +40,14 @@ final class CoopLauncherI18n {
     }
 
     private static final String PREF_KEY = "launcher.lang";
+    /**
+     * Stamped into the launcher's own preference store the first time a build that defaults to
+     * Russian runs. Before it, the launcher wrote {@code en} whenever the UI happened to be English,
+     * so a saved {@code en} is not necessarily the player's choice - it may be the old default
+     * following them across releases.
+     */
+    static final String PREF_RU_DEFAULT_MARKER = "launcher.lang.ru-default";
+    static final String RU_DEFAULT_MARKER = "1";
     private static final String PROP_EN_TEXT = "coop.i18n.en";
     private static final String PROP_EN_PLACEHOLDER = "coop.i18n.ph";
     private static final String PROP_EN_TITLE = "coop.i18n.title";
@@ -66,6 +74,8 @@ final class CoopLauncherI18n {
         // Install / Update mode
         put("Starsector executable", "Файл игры (starsector.exe)");
         put("Starsector folder", "Папка Starsector");
+        put("Game folder", "Папка игры");
+        put("Translation", "Перевод");
         put("Select starsector.exe...", "Выберите starsector.exe...");
         put("Browse .exe", "Выбрать .exe");
         put("Open folder", "Открыть папку");
@@ -74,9 +84,17 @@ final class CoopLauncherI18n {
         put("Restart", "Перезапустить");
         put("Install", "Установить");
         put("Launch", "Запустить");
-        put("Log", "Лог");
+        put("Log", "Журнал");
         put("Bug report", "Баг-репорт");
         put("Log folder", "Папка логов");
+        put("Host and guest are inside the game: the green CO-OP button and F7.",
+                "Хост и гость — внутри игры: зелёная кнопка CO-OP и F7.");
+        put("Check updates", "Проверить обновления");
+        put("Auto-scroll", "↓ Автопрокрутка");
+        put("Auto-scroll paused; click to follow the newest line again.",
+                "Автопрокрутка приостановлена — нажмите, чтобы вернуться к новым строкам.");
+        put("Also update the game's Russian translation",
+                "Также обновлять русский перевод игры");
         put("Host & Join are inside the game (green CO-OP button & F7).",
                 "Хост и подключение внутри игры (зелёная кнопка CO-OP и F7).");
         put("Press Play in Starsector's launcher, then use the green CO-OP button.",
@@ -101,7 +119,7 @@ final class CoopLauncherI18n {
         put("Campaign", "Кампания");
         put("New campaign", "Новая кампания");
         put("Customize", "Настроить");
-        put("Details", "Подробнее");
+        put("Details", "Подробности");
         put("Campaign settings", "Настройки кампании");
         put("Sector seed", "Сид сектора");
         put("Generate a seed", "Сгенерировать сид");
@@ -248,21 +266,48 @@ final class CoopLauncherI18n {
         EN_TO_RU.put(en, ru);
     }
 
-    /** Detects saved preference, defaulting to Russian (RU) unless EN was explicitly chosen. */
+    /**
+     * Detects saved preference, defaulting to Russian (RU) unless EN was chosen after the
+     * RU-by-default release. The first run of that release drops a stored {@code en} once, so a
+     * player who never touched the switch gets the Russian window this build is meant to open with;
+     * after that, an explicit choice is remembered for good.
+     */
     static Lang loadPreferred() {
         try {
-            String saved = Preferences.userNodeForPackage(CoopLauncherI18n.class).get(PREF_KEY, "");
-            if ("ru".equalsIgnoreCase(saved)) return Lang.RU;
-            if ("en".equalsIgnoreCase(saved)) return Lang.EN;
+            Preferences node = Preferences.userNodeForPackage(CoopLauncherI18n.class);
+            String marker = node.get(PREF_RU_DEFAULT_MARKER, "");
+            String saved = node.get(PREF_KEY, "");
+            if (shouldResetSavedEnglish(marker, saved)) {
+                node.remove(PREF_KEY);
+                saved = "";
+            }
+            if (!RU_DEFAULT_MARKER.equals(marker)) {
+                node.put(PREF_RU_DEFAULT_MARKER, RU_DEFAULT_MARKER);
+            }
+            return resolve(saved);
         } catch (RuntimeException ignored) {
+            return Lang.RU;
         }
-        return Lang.RU;
+    }
+
+    /** The one-shot decision, separated so a test can state it without touching the registry. */
+    static boolean shouldResetSavedEnglish(String marker, String saved) {
+        return !RU_DEFAULT_MARKER.equals(marker) && "en".equalsIgnoreCase(saved == null ? "" : saved);
+    }
+
+    /** A stored value to a language: only an explicit {@code en} is English, everything else is RU. */
+    static Lang resolve(String saved) {
+        return "en".equalsIgnoreCase(saved == null ? "" : saved) ? Lang.EN : Lang.RU;
     }
 
     static void savePreferred(Lang lang) {
         if (lang == null) return;
         try {
-            Preferences.userNodeForPackage(CoopLauncherI18n.class).put(PREF_KEY, lang.code);
+            Preferences node = Preferences.userNodeForPackage(CoopLauncherI18n.class);
+            node.put(PREF_KEY, lang.code);
+            // A deliberate switch is proof the player has seen the RU default, so a later start must
+            // not treat their saved choice as the old schema's leftovers.
+            node.put(PREF_RU_DEFAULT_MARKER, RU_DEFAULT_MARKER);
         } catch (RuntimeException ignored) {
         }
     }
@@ -276,6 +321,11 @@ final class CoopLauncherI18n {
 
     static String tr(Lang lang, String en, String ru) {
         return lang == Lang.RU ? ru : en;
+    }
+
+    /** True when an English string has a Russian entry in the dictionary. */
+    static boolean hasRu(String en) {
+        return en != null && EN_TO_RU.containsKey(en);
     }
 
     /** Translates every known static label, button, tab, placeholder and dialog title in {@code root}. */

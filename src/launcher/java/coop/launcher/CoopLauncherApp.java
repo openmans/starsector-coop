@@ -52,7 +52,9 @@ import javax.swing.JScrollPane;
 import javax.swing.JSpinner;
 import javax.swing.JTextArea;
 import javax.swing.JTextField;
+import javax.swing.JTextPane;
 import javax.swing.JToggleButton;
+import javax.swing.ScrollPaneConstants;
 import javax.swing.SpinnerNumberModel;
 import javax.swing.SwingUtilities;
 import javax.swing.event.DocumentEvent;
@@ -142,8 +144,12 @@ public final class CoopLauncherApp {
     private JLabel launcherVersionLabel;
     private JLabel modVersionLabel;
     private JButton updateChip;
-    private JButton langToggle;
+    private JToggleButton langRuSegment;
+    private JToggleButton langEnSegment;
+    /** True while the code, not the player, is moving the language switch. */
+    private boolean syncingLanguage;
     private JButton openFolderButton;
+    private JButton browseExeButton;
     private JButton restartLauncherButton;
     private JButton reinstallButton;
     private JButton updateActionButton;
@@ -162,7 +168,6 @@ public final class CoopLauncherApp {
 
     // install / update mode controls
     private JTextField installPathField;
-    private JTextArea installModeSummary;
     private JCheckBox installRussianBox;
     private JButton installModeFixButton;
     private JButton installModeCheckButton;
@@ -225,6 +230,7 @@ public final class CoopLauncherApp {
     // footer + drawer
     private JButton launchButton;
     private JTextArea footerHint;
+    private Dot footerStatusDot;
     private boolean gameRunning;
     /**
      * Bumped by anything that takes the port away from a connection check in flight: a newer check,
@@ -232,8 +238,6 @@ public final class CoopLauncherApp {
      * launcher's listener afterwards.
      */
     private int checkGeneration;
-    private JButton advancedToggle;
-    private JButton logToggle;
     private JPanel drawer;
     private JDialog logDialog;
     private JDialog settingsDialog;
@@ -259,7 +263,15 @@ public final class CoopLauncherApp {
     private CoopPortMapper connectionMapper;
     private boolean mappingCleanupPending;
     private boolean updatingConnectionAddress;
-    private JTextArea statusArea;
+    private JTextPane statusArea;
+    private javax.swing.text.StyledDocument logDocument;
+    private JScrollPane logScroll;
+    private JButton pauseScrollButton;
+    private javax.swing.text.SimpleAttributeSet logMutedStyle;
+    private javax.swing.text.SimpleAttributeSet logWarnStyle;
+    private javax.swing.text.SimpleAttributeSet logErrorStyle;
+    /** True while the log follows the newest line; the player scrolling up turns it off. */
+    private boolean logAutoScroll = true;
     private JCheckBox includeSaveBox;
     private JButton bugReportButton;
 
@@ -465,7 +477,7 @@ public final class CoopLauncherApp {
             }
         });
 
-        JPanel root = CoopLauncherUi.panel();
+        JPanel root = new JPanel(new BorderLayout(0, 0));
         root.setOpaque(true);
         root.setBackground(CoopTheme.BG);
         root.add(buildHeader(), BorderLayout.NORTH);
@@ -481,21 +493,15 @@ public final class CoopLauncherApp {
         installDialog = CoopLauncherUi.dialog(frame, "Installation",
                 CoopLauncherUi.scroll(buildInstallCard()), 720, 500, false, "");
 
-        JPanel center = new JPanel(new BorderLayout(0, 10));
+        JPanel center = new JPanel(new BorderLayout(0, CoopTheme.BLOCK_GAP));
         center.setOpaque(false);
-        center.setBorder(BorderFactory.createEmptyBorder(8, 22, 12, 22));
-
-        JPanel topStack = new JPanel(new BorderLayout(0, 10));
-        topStack.setOpaque(false);
+        center.setBorder(BorderFactory.createEmptyBorder(0, CoopTheme.GUTTER, CoopTheme.BLOCK_GAP,
+                CoopTheme.GUTTER));
         updateBanner = buildUpdateBanner();
         installForm.setVisible(true);
-        topStack.add(updateBanner, BorderLayout.NORTH);
-        topStack.add(installForm, BorderLayout.CENTER);
-        center.add(topStack, BorderLayout.NORTH);
+        center.add(updateBanner, BorderLayout.NORTH);
+        center.add(installForm, BorderLayout.CENTER);
 
-        drawer = buildDrawer();
-        drawer.setName("embeddedLogPanel");
-        center.add(drawer, BorderLayout.CENTER);
         logDialog = CoopLauncherUi.dialog(frame, "Session log", new JPanel(), 760, 460, false, "");
 
         root.add(center, BorderLayout.CENTER);
@@ -504,34 +510,96 @@ public final class CoopLauncherApp {
         frame.setContentPane(root);
         java.awt.Rectangle screen = java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment()
                 .getMaximumWindowBounds();
+        Dimension size = new Dimension(
+                Math.min(com.formdev.flatlaf.util.UIScale.scale(900), Math.max(640, screen.width - 24)),
+                Math.min(com.formdev.flatlaf.util.UIScale.scale(660), Math.max(480, screen.height - 24)));
         frame.setMinimumSize(new Dimension(
-                Math.min(com.formdev.flatlaf.util.UIScale.scale(640), screen.width - 24),
-                Math.min(com.formdev.flatlaf.util.UIScale.scale(440), screen.height - 24)));
-        frame.setSize(Math.min(com.formdev.flatlaf.util.UIScale.scale(720), screen.width - 24),
-                Math.min(com.formdev.flatlaf.util.UIScale.scale(540), screen.height - 24));
+                Math.min(com.formdev.flatlaf.util.UIScale.scale(780), size.width),
+                Math.min(com.formdev.flatlaf.util.UIScale.scale(580), size.height)));
+        frame.setResizable(true);
+        frame.setSize(size);
         frame.setLocationRelativeTo(null);
     }
 
+    /**
+     * The top band: the wordmark with one quiet version line under it, and on the right the RU/EN
+     * switch and a single status pill. The three older copies of the version (chips in the header, a
+     * sentence in the install block, the pill) collapsed into that one line plus one pill.
+     */
     private JComponent buildHeader() {
-        JPanel header = CoopLauncherUi.panel();
-        header.setBorder(BorderFactory.createEmptyBorder(16, 22, 0, 22));
-        JLabel title = new JLabel("Starsector Coop");
+        JPanel header = new JPanel(new BorderLayout(CoopTheme.BLOCK_GAP, 0));
+        header.setOpaque(false);
+        header.setBorder(BorderFactory.createEmptyBorder(CoopTheme.GUTTER, CoopTheme.GUTTER,
+                CoopTheme.BLOCK_GAP, CoopTheme.GUTTER));
+
+        JLabel title = CoopTheme.wordmark("STARSECTOR COOP");
         title.setName("launcherTitle");
-        title.setFont(title.getFont().deriveFont(Font.BOLD, title.getFont().getSize() + 8f));
+        launcherVersionLabel = CoopTheme.dim("");
+        launcherVersionLabel.setName("launcherVersion");
+        modVersionLabel = CoopTheme.dim("");
+        modVersionLabel.setName("modVersion");
+
+        JPanel versions = new JPanel(new GridBagLayout());
+        versions.setOpaque(false);
+        GridBagConstraints versionLayout = new GridBagConstraints();
+        versionLayout.gridy = 0;
+        versionLayout.gridx = 0;
+        versionLayout.anchor = GridBagConstraints.WEST;
+        versionLayout.insets = new Insets(0, 0, 0, 0);
+        versions.add(launcherVersionLabel, versionLayout);
+        versionLayout.gridx = 1;
+        versionLayout.insets = new Insets(0, 4, 0, 4);
+        versions.add(CoopTheme.dim("·"), versionLayout);
+        versionLayout.gridx = 2;
+        versionLayout.insets = new Insets(0, 0, 0, 0);
+        versions.add(modVersionLabel, versionLayout);
+        versionLayout.gridx = 3;
+        versionLayout.weightx = 1;
+        versionLayout.fill = GridBagConstraints.HORIZONTAL;
+        versions.add(javax.swing.Box.createHorizontalGlue(), versionLayout);
+
         JPanel brand = new JPanel(new GridBagLayout());
         brand.setOpaque(false);
         GridBagConstraints brandLayout = new GridBagConstraints();
-        brandLayout.anchor = GridBagConstraints.BASELINE;
+        brandLayout.gridx = 0;
+        brandLayout.gridy = 0;
+        brandLayout.anchor = GridBagConstraints.WEST;
+        brandLayout.fill = GridBagConstraints.HORIZONTAL;
+        brandLayout.weightx = 1;
         brand.add(title, brandLayout);
-        launcherVersionLabel = CoopTheme.small("Launcher v" + launcherVersion);
-        launcherVersionLabel.setName("launcherVersion");
-        brandLayout.insets = new Insets(0, 10, 0, 0);
-        brand.add(launcherVersionLabel, brandLayout);
-        modVersionLabel = CoopTheme.small("Mod: —");
-        modVersionLabel.setName("modVersion");
-        brandLayout.insets = new Insets(0, 10, 0, 0);
-        brand.add(modVersionLabel, brandLayout);
-        updateChip = CoopTheme.ghost("Check updates");
+        brandLayout.gridy = 1;
+        brandLayout.insets = new Insets(4, 0, 0, 0);
+        brand.add(versions, brandLayout);
+
+        JPanel languages = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
+        languages.setOpaque(false);
+        langRuSegment = CoopTheme.segment("RU", true);
+        langRuSegment.setName("langRu");
+        langRuSegment.setToolTipText("Русский интерфейс");
+        langEnSegment = CoopTheme.segment("EN", true);
+        langEnSegment.setName("langEn");
+        langEnSegment.setToolTipText("English interface");
+        ButtonGroup languagesGroup = new ButtonGroup();
+        languagesGroup.add(langRuSegment);
+        languagesGroup.add(langEnSegment);
+        // The switch starts on the language the window is being built in; start() then applies the
+        // saved preference (RU by default) through setLanguage.
+        langRuSegment.setSelected(lang == CoopLauncherI18n.Lang.RU);
+        langEnSegment.setSelected(lang == CoopLauncherI18n.Lang.EN);
+        langRuSegment.addActionListener(event -> {
+            if (!syncingLanguage) {
+                setLanguage(CoopLauncherI18n.Lang.RU, true);
+            }
+        });
+        langEnSegment.addActionListener(event -> {
+            if (!syncingLanguage) {
+                setLanguage(CoopLauncherI18n.Lang.EN, true);
+            }
+        });
+        languages.add(langRuSegment);
+        languages.add(langEnSegment);
+
+        updateChip = CoopTheme.pill("Check updates");
         updateChip.setName("updateChip");
         updateChip.setToolTipText("Check GitHub for a newer Starsector Coop release.");
         updateChip.addActionListener(event -> {
@@ -541,24 +609,20 @@ public final class CoopLauncherApp {
                 startUpdateCheck(true);
             }
         });
-        JPanel actions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
+
+        JPanel actions = new JPanel(new GridBagLayout());
         actions.setOpaque(false);
-        advancedToggle = CoopTheme.ghost("Settings");
-        CoopIcons.apply(advancedToggle, CoopIcons.Symbol.SETTINGS);
-        advancedToggle.addActionListener(event -> showPanel(settingsDialog));
-        logToggle = CoopTheme.ghost("Logs");
-        CoopIcons.apply(logToggle, CoopIcons.Symbol.TERMINAL);
-        logToggle.addActionListener(event -> setDrawerVisible(!logDialog.isVisible()));
-        langToggle = CoopTheme.ghost("RU");
-        langToggle.setName("langToggle");
-        langToggle.setToolTipText("Switch interface language (RU / EN)");
-        langToggle.addActionListener(event -> setLanguage(lang.other(), true));
-        actions.add(updateChip);
-        actions.add(langToggle);
-        JPanel chrome = CoopLauncherUi.panel();
-        chrome.add(brand, BorderLayout.WEST);
-        chrome.add(CoopLauncherUi.centered(actions), BorderLayout.EAST);
-        header.add(chrome, BorderLayout.NORTH);
+        GridBagConstraints headerAction = new GridBagConstraints();
+        headerAction.gridy = 0;
+        headerAction.gridx = 0;
+        headerAction.anchor = GridBagConstraints.EAST;
+        headerAction.insets = new Insets(0, 0, 0, 8);
+        actions.add(languages, headerAction);
+        headerAction.gridx = 1;
+        headerAction.insets = new Insets(0, 0, 0, 0);
+        actions.add(updateChip, headerAction);
+        header.add(brand, BorderLayout.WEST);
+        header.add(actions, BorderLayout.EAST);
 
         // Kept instantiated (not added to header) for legacy lifecycle test seams.
         installSegment = CoopTheme.segment("Install / Update");
@@ -617,19 +681,31 @@ public final class CoopLauncherApp {
         return sessionBody;
     }
 
+    /**
+     * The three cards of the main window, stacked on the 8 px grid: the game folder, the one
+     * optional extra (the Russian translation), and the live log that takes the rest of the height.
+     */
     private JPanel buildInstallModeForm() {
-        JPanel panel = CoopLauncherUi.panel();
-        Form form = new Form(panel);
+        JPanel stack = new JPanel(new GridBagLayout());
+        stack.setOpaque(false);
+        stack.setName("installForm");
 
+        // ---- Game folder -------------------------------------------------------------------
+        Card folderCard = new Card("Game folder");
+        folderCard.setName("folderCard");
         installPathField = CoopTheme.textField("Select starsector.exe...");
         installPathField.setEditable(false);
         installPathField.setName("installPathField");
         JButton browseExe = CoopTheme.secondary("Browse .exe");
-        browseExe.setToolTipText("Select starsector.exe (or your Starsector install folder).");
+        browseExe.setName("browseExeButton");
+        browseExeButton = browseExe;
+        browseExe.setToolTipText(tr("Select starsector.exe (or your Starsector install folder).",
+                "Выберите starsector.exe (или папку установки Starsector)."));
         browseExe.addActionListener(event -> chooseInstallFolder());
-        openFolderButton = CoopTheme.secondary("Open folder");
+        openFolderButton = CoopTheme.ghost("Open folder");
         openFolderButton.setName("openFolderButton");
-        openFolderButton.setToolTipText("Open the Starsector game folder in Explorer.");
+        openFolderButton.setToolTipText(tr("Open the Starsector game folder in Explorer.",
+                "Открыть папку игры Starsector в проводнике."));
         openFolderButton.addActionListener(event -> {
             if (layout == null) {
                 chooseInstallFolder();
@@ -638,24 +714,40 @@ public final class CoopLauncherApp {
             LOG.info("Opening game folder " + layout.installRoot());
             openPath(layout.installRoot());
         });
-        JPanel pathActions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
-        pathActions.setOpaque(false);
-        pathActions.add(browseExe);
-        pathActions.add(openFolderButton);
-        form.full("Starsector folder", CoopLauncherUi.beside(installPathField, pathActions));
+        JPanel pathRow = new JPanel(new GridBagLayout());
+        pathRow.setOpaque(false);
+        GridBagConstraints pathLayout = new GridBagConstraints();
+        pathLayout.gridy = 0;
+        pathLayout.gridx = 0;
+        pathLayout.weightx = 1;
+        pathLayout.fill = GridBagConstraints.HORIZONTAL;
+        pathLayout.anchor = GridBagConstraints.WEST;
+        pathRow.add(installPathField, pathLayout);
+        pathLayout.gridx = 1;
+        pathLayout.weightx = 0;
+        pathLayout.fill = GridBagConstraints.NONE;
+        pathLayout.insets = new Insets(0, 8, 0, 0);
+        pathRow.add(browseExe, pathLayout);
+        pathLayout.gridx = 2;
+        pathLayout.insets = new Insets(0, 8, 0, 0);
+        pathRow.add(openFolderButton, pathLayout);
+        folderCard.body.add(pathRow, wideRow(0));
 
-        installModeSummary = CoopLauncherUi.summary(2);
-        installModeSummary.setName("installModeSummary");
-        installModeSummary.setText("Select starsector.exe to install or update Starsector Coop from GitHub.");
-        form.raw(installModeSummary);
-
-        installRussianBox = CoopTheme.checkBox("Also install Starsector 0.98.5a-RC9 Russian translation (auto-download)");
+        // ---- Translation -------------------------------------------------------------------
+        Card translationCard = new Card("Translation");
+        translationCard.setName("translationCard");
+        installRussianBox = CoopTheme.checkBox("Also update the game's Russian translation");
         installRussianBox.setName("installRussianBox");
         installRussianBox.setToolTipText("Automatically downloads and installs the Starsector 0.98.5a-RC9"
                 + " Russian translation (vanilla-only, with automatic backup) from GitHub.");
         installRussianBox.addItemListener(event -> updateLaunchGate());
-        form.raw(installRussianBox);
+        translationCard.body.add(installRussianBox, wideRow(0));
 
+        // ---- Log ---------------------------------------------------------------------------
+        Card logCard = buildDrawer();
+
+        // Kept instantiated but out of the window: the single-screen design has no separate install
+        // block, and the install dialog still names these controls.
         installModeFixButton = CoopTheme.secondary("Fix vmparams & mods");
         installModeFixButton.addActionListener(event -> applyInstallFix(
                 List.of(CoopInstallFixer.Target.VMPARAMS, CoopInstallFixer.Target.ENABLED_MODS),
@@ -667,9 +759,33 @@ public final class CoopLauncherApp {
         installProgressBar.setStringPainted(true);
         installProgressBar.setString("");
         installProgressBar.setVisible(false);
-        form.raw(installProgressBar);
 
-        return panel;
+        GridBagConstraints cardLayout = new GridBagConstraints();
+        cardLayout.gridx = 0;
+        cardLayout.gridy = 0;
+        cardLayout.weightx = 1;
+        cardLayout.fill = GridBagConstraints.HORIZONTAL;
+        cardLayout.insets = new Insets(0, 0, CoopTheme.BLOCK_GAP, 0);
+        stack.add(folderCard, cardLayout);
+        cardLayout.gridy = 1;
+        stack.add(translationCard, cardLayout);
+        cardLayout.gridy = 2;
+        cardLayout.weighty = 1;
+        cardLayout.fill = GridBagConstraints.BOTH;
+        cardLayout.insets = new Insets(0, 0, 0, 0);
+        stack.add(logCard, cardLayout);
+        return stack;
+    }
+
+    /** GridBag constraints for a row that should take the card's full width. */
+    static GridBagConstraints wideRow(int gridy) {
+        GridBagConstraints c = new GridBagConstraints();
+        c.gridx = 0;
+        c.gridy = gridy;
+        c.weightx = 1;
+        c.fill = GridBagConstraints.HORIZONTAL;
+        c.anchor = GridBagConstraints.WEST;
+        return c;
     }
 
     private JPanel buildHostForm() {
@@ -1025,31 +1141,52 @@ public final class CoopLauncherApp {
     }
 
 
+    /**
+     * The action bar: install status on the left with the one-line "co-op lives inside the game"
+     * hint under it, and the three actions on the right - Reinstall, Update (greyed out when there is
+     * nothing to update) and the single amber Launch.
+     */
     private JComponent buildFooter() {
-        JPanel footer = CoopLauncherUi.panel();
+        JPanel footer = new JPanel(new BorderLayout(CoopTheme.BLOCK_GAP, 0));
         footer.setOpaque(true);
         footer.setBackground(CoopTheme.CARD);
         footer.setBorder(BorderFactory.createCompoundBorder(
                 BorderFactory.createMatteBorder(1, 0, 0, 0, CoopTheme.CARD_BORDER),
-                BorderFactory.createEmptyBorder(8, 22, 10, 22)));
+                BorderFactory.createEmptyBorder(14, CoopTheme.GUTTER, 14, CoopTheme.GUTTER)));
         footer.setName("launchFooter");
-        JPanel install = new JPanel(new FlowLayout(FlowLayout.LEFT, 0, 0));
-        install.setOpaque(false);
-        install.setName("installStatusRow");
-        install.add(installSummary);
+
+        footerStatusDot = new Dot(CoopTheme.OK);
+        footerStatusDot.setName("statusDot");
+        JPanel statusRow = new JPanel(new GridBagLayout());
+        statusRow.setOpaque(false);
+        statusRow.setName("installStatusRow");
+        GridBagConstraints row = new GridBagConstraints();
+        row.gridy = 0;
+        row.gridx = 0;
+        row.anchor = GridBagConstraints.WEST;
+        row.insets = new Insets(0, 0, 0, 0);
+        statusRow.add(footerStatusDot, row);
+        row.gridx = 1;
+        row.insets = new Insets(0, 8, 0, 0);
+        statusRow.add(installSummary, row);
         JButton details = CoopTheme.inline("Details");
-        details.setMargin(new Insets(2, 6, 2, 6));
+        details.setName("installDetailsButton");
+        details.setMargin(new Insets(2, 8, 2, 8));
         details.setFont(installSummary.getFont());
         details.addActionListener(event -> showPanel(installDialog));
-        install.add(details);
+        row.gridx = 2;
+        row.insets = new Insets(0, 4, 0, 0);
+        statusRow.add(details, row);
+
         footerHint = CoopTheme.paragraph("");
-        footerHint.setFont(footerHint.getFont().deriveFont(footerHint.getFont().getSize() - 1f));
-        JPanel status = CoopLauncherUi.statusBlock(install, footerHint, 2);
+        footerHint.setName("footerHint");
+        footerHint.setFont(footerHint.getFont().deriveFont(11f));
+        footerHint.setForeground(CoopTheme.MUTED);
+        JPanel status = CoopLauncherUi.statusBlock(statusRow, footerHint, 2);
         status.setName("launchStatus");
-        reinstallButton = CoopTheme.ghost("Reinstall");
+
+        reinstallButton = CoopTheme.secondary("Reinstall");
         reinstallButton.setName("reinstallButton");
-        reinstallButton.setMargin(new Insets(4, 10, 4, 10));
-        reinstallButton.setFont(reinstallButton.getFont().deriveFont(reinstallButton.getFont().getSize() - 1f));
         reinstallButton.setToolTipText("Re-download and reinstall the current release (or repair files).");
         reinstallButton.addActionListener(event -> {
             if (layout == null) {
@@ -1073,8 +1210,12 @@ public final class CoopLauncherApp {
         launchButton = CoopTheme.primary("Launch");
         launchButton.setName("launchButton");
         CoopIcons.apply(launchButton, CoopIcons.Symbol.PLAY);
-        CoopLauncherUi.stableWidth(launchButton, "Launch", "Game running", "Select game .exe",
-                "Запустить", "Игра запущена", "Выбрать .exe");
+        // The primary action keeps one size: it is the anchor of the whole window, and a button that
+        // grew and shrank as its label changed made the footer jump.
+        Dimension launchSize = new Dimension(com.formdev.flatlaf.util.UIScale.scale(168),
+                com.formdev.flatlaf.util.UIScale.scale(44));
+        launchButton.setPreferredSize(launchSize);
+        launchButton.setMinimumSize(launchSize);
         launchButton.addActionListener(event -> {
             if (layout == null) {
                 chooseInstallFolder();
@@ -1088,38 +1229,56 @@ public final class CoopLauncherApp {
         restartLauncherButton.setToolTipText("Restart Coop Launcher to apply staged jar updates.");
         restartLauncherButton.addActionListener(event -> restartLauncherNow());
 
-        JPanel footerActions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
+        JPanel footerActions = new JPanel(new GridBagLayout());
         footerActions.setOpaque(false);
-        footerActions.add(restartLauncherButton);
-        footerActions.add(reinstallButton);
-        footerActions.add(updateActionButton);
-        footerActions.add(launchButton);
+        GridBagConstraints action = new GridBagConstraints();
+        action.gridy = 0;
+        action.anchor = GridBagConstraints.EAST;
+        action.fill = GridBagConstraints.NONE;
+        action.insets = new Insets(0, 0, 0, 0);
+        action.gridx = 0;
+        footerActions.add(restartLauncherButton, action);
+        action.gridx = 1;
+        action.insets = new Insets(0, 8, 0, 0);
+        footerActions.add(reinstallButton, action);
+        action.gridx = 2;
+        footerActions.add(updateActionButton, action);
+        action.gridx = 3;
+        footerActions.add(launchButton, action);
         footer.add(status, BorderLayout.CENTER);
-        footer.add(CoopLauncherUi.centered(footerActions), BorderLayout.EAST);
+        footer.add(footerActions, BorderLayout.EAST);
         return footer;
     }
 
-    private JPanel buildDrawer() {
-        JPanel panel = new JPanel(new BorderLayout());
-        panel.setBackground(CoopTheme.FIELD);
-        panel.setBorder(BorderFactory.createLineBorder(CoopTheme.CARD_BORDER));
+    /**
+     * The log card. A quiet header with three compact actions, then a wrapped, colour-coded log that
+     * scrolls vertically only. The pane follows the newest line until the player scrolls up, when a
+     * small button appears in the header to start following again.
+     */
+    private Card buildDrawer() {
+        Card card = new Card("Log");
+        card.setName("embeddedLogPanel");
+        card.growBody();
+        drawer = card;
 
-        JPanel headerRow = new JPanel(new BorderLayout(8, 0));
-        headerRow.setOpaque(true);
-        headerRow.setBackground(CoopTheme.CARD);
-        headerRow.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createMatteBorder(0, 0, 1, 0, CoopTheme.CARD_BORDER),
-                BorderFactory.createEmptyBorder(4, 12, 4, 8)));
-        JLabel logTitle = new JLabel("Log");
-        logTitle.setFont(logTitle.getFont().deriveFont(Font.BOLD));
-        logTitle.setForeground(CoopTheme.TEXT);
+        pauseScrollButton = CoopTheme.ghost("Auto-scroll");
+        pauseScrollButton.setName("pauseScrollButton");
+        pauseScrollButton.setVisible(false);
+        pauseScrollButton.setToolTipText("Auto-scroll paused; click to follow the newest line again.");
+        pauseScrollButton.addActionListener(event -> {
+            logAutoScroll = true;
+            pauseScrollButton.setVisible(false);
+            scrollLogToBottom();
+        });
 
-        JPanel toolbar = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
-        toolbar.setOpaque(false);
         bugReportButton = CoopTheme.ghost("Bug report");
+        bugReportButton.setName("bugReportButton");
         bugReportButton.addActionListener(event -> saveBugReport());
+        // Kept off the toolbar (the report has always included the newest save); the field stays so
+        // the report code keeps one source for that choice.
         includeSaveBox = new JCheckBox("Include my newest save", true);
         JButton openLogFolder = CoopTheme.ghost("Log folder");
+        openLogFolder.setName("openLogFolderButton");
         openLogFolder.addActionListener(event -> {
             if (layout == null) {
                 append("There is no install to open a log folder for yet.");
@@ -1129,30 +1288,89 @@ public final class CoopLauncherApp {
             openPath(layout.starsectorCore());
         });
         JButton clear = CoopTheme.ghost("Clear");
+        clear.setName("clearLogButton");
         clear.addActionListener(event -> statusArea.setText(""));
-        toolbar.add(bugReportButton);
-        toolbar.add(openLogFolder);
-        toolbar.add(clear);
+        card.trailing.add(pauseScrollButton);
+        card.trailing.add(bugReportButton);
+        card.trailing.add(openLogFolder);
+        card.trailing.add(clear);
 
-        headerRow.add(logTitle, BorderLayout.WEST);
-        headerRow.add(toolbar, BorderLayout.EAST);
-
-        statusArea = new JTextArea(10, 60);
+        statusArea = new JTextPane();
+        statusArea.setName("logPane");
         statusArea.setEditable(false);
-        statusArea.setLineWrap(true);
-        statusArea.setWrapStyleWord(true);
-        statusArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
+        statusArea.setFocusable(true);
+        statusArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN,
+                Math.max(11, com.formdev.flatlaf.util.UIScale.scale(11))));
         ((javax.swing.text.DefaultCaret) statusArea.getCaret())
                 .setUpdatePolicy(javax.swing.text.DefaultCaret.NEVER_UPDATE);
-        statusArea.setForeground(CoopTheme.TEXT);
+        statusArea.setForeground(CoopTheme.MUTED);
         statusArea.setBackground(CoopTheme.FIELD);
-        statusArea.setBorder(BorderFactory.createEmptyBorder(8, 12, 10, 12));
-        JScrollPane scroll = new JScrollPane(statusArea);
-        scroll.setBorder(BorderFactory.createEmptyBorder());
+        statusArea.setBorder(BorderFactory.createEmptyBorder(10, 12, 10, 12));
+        statusArea.setSelectedTextColor(CoopTheme.BG);
+        statusArea.setSelectionColor(CoopTheme.ACCENT);
+        logDocument = statusArea.getStyledDocument();
+        logMutedStyle = logStyle(CoopTheme.MUTED);
+        logWarnStyle = logStyle(CoopTheme.WARN);
+        logErrorStyle = logStyle(CoopTheme.FAIL);
 
-        panel.add(headerRow, BorderLayout.NORTH);
-        panel.add(scroll, BorderLayout.CENTER);
-        return panel;
+        logScroll = new JScrollPane(statusArea,
+                ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED,
+                ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
+        logScroll.setName("logScroll");
+        logScroll.setBorder(BorderFactory.createEmptyBorder());
+        logScroll.getViewport().setBackground(CoopTheme.FIELD);
+        logScroll.getVerticalScrollBar().setUnitIncrement(
+                com.formdev.flatlaf.util.UIScale.scale(18));
+        logScroll.getVerticalScrollBar().addAdjustmentListener(this::logScrolled);
+        logScroll.setPreferredSize(new Dimension(0,
+                com.formdev.flatlaf.util.UIScale.scale(200)));
+
+        card.body.add(logScroll, growRow(0));
+        return card;
+    }
+
+    private static GridBagConstraints growRow(int gridy) {
+        GridBagConstraints c = new GridBagConstraints();
+        c.gridx = 0;
+        c.gridy = gridy;
+        c.weightx = 1;
+        c.weighty = 1;
+        c.fill = GridBagConstraints.BOTH;
+        return c;
+    }
+
+    private static javax.swing.text.SimpleAttributeSet logStyle(java.awt.Color color) {
+        javax.swing.text.SimpleAttributeSet style = new javax.swing.text.SimpleAttributeSet();
+        javax.swing.text.StyleConstants.setForeground(style, color);
+        return style;
+    }
+
+    /** The log follows the newest line until the player scrolls away from the bottom. */
+    private void logScrolled(java.awt.event.AdjustmentEvent event) {
+        javax.swing.JScrollBar bar = logScroll == null ? null : logScroll.getVerticalScrollBar();
+        if (bar == null || bar.getMaximum() <= bar.getVisibleAmount()) {
+            return;
+        }
+        boolean atBottom = bar.getValue() + bar.getVisibleAmount() >= bar.getMaximum() - 8;
+        logAutoScroll = atBottom;
+        if (pauseScrollButton != null && pauseScrollButton.isVisible() == atBottom) {
+            pauseScrollButton.setVisible(!atBottom);
+        }
+    }
+
+    private void scrollLogToBottom() {
+        Runnable scroll = () -> {
+            if (logScroll == null) {
+                return;
+            }
+            javax.swing.JScrollBar bar = logScroll.getVerticalScrollBar();
+            bar.setValue(bar.getMaximum());
+        };
+        if (SwingUtilities.isEventDispatchThread()) {
+            scroll.run();
+        } else {
+            SwingUtilities.invokeLater(scroll);
+        }
     }
 
 
@@ -1275,11 +1493,16 @@ public final class CoopLauncherApp {
         if (persist) {
             CoopLauncherI18n.savePreferred(target);
         }
-        if (langToggle != null) {
-            langToggle.setText(target == CoopLauncherI18n.Lang.RU ? "EN" : "RU");
-            langToggle.setToolTipText(target == CoopLauncherI18n.Lang.RU
-                    ? "Переключить язык интерфейса на English (EN)"
-                    : "Switch interface language to Русский (RU)");
+        syncingLanguage = true;
+        try {
+            if (langRuSegment != null) {
+                langRuSegment.setSelected(target == CoopLauncherI18n.Lang.RU);
+            }
+            if (langEnSegment != null) {
+                langEnSegment.setSelected(target == CoopLauncherI18n.Lang.EN);
+            }
+        } finally {
+            syncingLanguage = false;
         }
         CoopLauncherI18n.applyTree(frame, lang);
         CoopLauncherI18n.applyTree(settingsDialog, lang);
@@ -1290,6 +1513,9 @@ public final class CoopLauncherApp {
         CoopLauncherI18n.applyTree(guestNetworkDialog, lang);
         CoopLauncherI18n.applyTree(connectionDialog, lang);
 
+        if (pauseScrollButton != null) {
+            refreshMainWindowTooltips();
+        }
         refreshInstallModeView();
         renderRows();
         refreshInvitePreview();
@@ -1303,6 +1529,34 @@ public final class CoopLauncherApp {
         if (frame != null) {
             frame.revalidate();
             frame.repaint();
+        }
+    }
+
+    /** Tooltips are not part of the label dictionary, so the main window's are re-stated here. */
+    private void refreshMainWindowTooltips() {
+        if (browseExeButton != null) {
+            browseExeButton.setToolTipText(tr(
+                    "Select starsector.exe (or your Starsector install folder).",
+                    "Выберите starsector.exe (или папку установки Starsector)."));
+        }
+        if (openFolderButton != null) {
+            openFolderButton.setToolTipText(tr("Open the Starsector game folder in Explorer.",
+                    "Открыть папку игры Starsector в проводнике."));
+        }
+        if (installRussianBox != null) {
+            installRussianBox.setToolTipText(tr(
+                    "Automatically downloads and installs the Starsector 0.98.5a-RC9 Russian"
+                            + " translation (vanilla-only, with automatic backup) from GitHub.",
+                    "Автоматически скачивает и ставит русификатор Starsector 0.98.5a-RC9"
+                            + " (только ваниль, с резервной копией) с GitHub."));
+        }
+        if (updateChip != null && latestUpdateOutcome == null) {
+            updateChip.setToolTipText(tr("Check GitHub for a newer Starsector Coop release.",
+                    "Проверить на GitHub новую версию Starsector Coop."));
+        }
+        if (pauseScrollButton != null) {
+            pauseScrollButton.setToolTipText(
+                    t("Auto-scroll paused; click to follow the newest line again."));
         }
     }
 
@@ -1368,66 +1622,61 @@ public final class CoopLauncherApp {
         return pending != null && pending.length > 0;
     }
 
+    /** The version token alone, without the commit in brackets: "v0.3.0 (abc)" becomes "0.3.0". */
+    static String versionToken(String value) {
+        if (value == null) {
+            return "";
+        }
+        String text = value.trim();
+        int cut = text.indexOf(' ');
+        if (cut > 0) {
+            text = text.substring(0, cut);
+        }
+        return text.startsWith("v") || text.startsWith("V") ? text.substring(1) : text;
+    }
+
+    /** The installed mod's version as one short token, or "not installed". */
+    private String modVersionToken() {
+        if (layout == null || !layout.isModInstalled()) {
+            return tr("not installed", "не установлен");
+        }
+        String modVer = CoopInstallCheck.readJarVersion(layout.coopJar());
+        if (modVer == null || modVer.isBlank()) {
+            modVer = CoopInstallCheck.readModInfoVersion(layout.modInfo());
+        }
+        return modVer == null || modVer.isBlank() ? "unknown" : modVer.trim();
+    }
+
+    /**
+     * The one line under the wordmark: {@code лаунчер 0.3.0 · мод 0.3.0}. Commits stay in the
+     * tooltips - the header is a label, not a changelog.
+     */
     private void refreshVersionLabels() {
-        String lVer = formattedLauncherVersion();
-        String mVer = formattedModVersion();
         if (launcherVersionLabel != null) {
-            launcherVersionLabel.setText(tr("Launcher: ", "Лаунчер: ") + lVer);
-            launcherVersionLabel.setToolTipText(tr("Running launcher version", "Версия запущенного лаунчера"));
+            launcherVersionLabel.setText(tr("launcher ", "лаунчер ")
+                    + versionToken(formattedLauncherVersion()));
+            launcherVersionLabel.setToolTipText(tr("Running launcher ", "Запущенный лаунчер ")
+                    + formattedLauncherVersion());
         }
         if (modVersionLabel != null) {
-            modVersionLabel.setText("·  " + tr("Mod: ", "Мод: ") + mVer);
-            modVersionLabel.setToolTipText(tr("Installed Starsector Coop mod version (mods\\coop)",
-                    "Версия установленного мода Starsector Coop (mods\\coop)"));
+            modVersionLabel.setText(tr("mod ", "мод ") + modVersionToken());
+            modVersionLabel.setToolTipText(tr("Installed Starsector Coop mod ",
+                    "Установленный мод Starsector Coop ") + formattedModVersion());
         }
     }
 
     private void refreshInstallModeView() {
         refreshVersionLabels();
-        if (installPathField == null || installModeSummary == null) {
+        if (installPathField == null) {
             return;
         }
         if (layout == null) {
             installPathField.setText("");
-            installModeSummary.setText(tr(
-                    "No Starsector folder selected yet.\n"
-                            + "Click Browse .exe and pick starsector.exe to install Starsector Coop from GitHub.",
-                    "Папка Starsector ещё не выбрана.\n"
-                            + "Нажмите «Выбрать .exe» и укажите starsector.exe для установки Starsector Coop с GitHub."));
+            installPathField.setToolTipText(
+                    t("Select starsector.exe to install or update Starsector Coop from GitHub."));
         } else {
             installPathField.setText(layout.starsectorExe().getPath());
-            String versionsLine = tr("Launcher: ", "Лаунчер: ") + formattedLauncherVersion()
-                    + "  ·  " + tr("Mod: ", "Мод: ") + formattedModVersion();
-            String github;
-            if (latestUpdateOutcome == null) {
-                github = tr("GitHub: checking...", "GitHub: проверка...");
-            } else if (latestUpdateOutcome.kind() == CoopUpdateCheck.Kind.UPDATE_AVAILABLE) {
-                github = "GitHub: v" + latestUpdateOutcome.version()
-                        + tr(" (update available)", " (доступно обновление)");
-            } else if (latestUpdateOutcome.kind() == CoopUpdateCheck.Kind.UP_TO_DATE) {
-                github = "GitHub: v" + latestUpdateOutcome.version()
-                        + tr(" (up to date)", " (актуально)");
-            } else {
-                github = tr("GitHub: unavailable (", "GitHub: недоступен (")
-                        + latestUpdateOutcome.reason() + ")";
-            }
-            int fails = 0;
-            for (CoopInstallCheck.Row row : installRows) {
-                if (row.status() == CoopInstallCheck.Status.FAIL) {
-                    fails++;
-                }
-            }
-            String readiness = !layout.isModInstalled()
-                    ? tr("Click Install below to download the mod and configure vmparams.",
-                            "Нажмите «Установить» ниже, чтобы скачать мод и настроить vmparams.")
-                    : (fails == 0
-                    ? tr("Ready to play — press Launch and open the green CO-OP button in game.",
-                            "Готово к игре — нажмите «Запустить» и откройте зелёную кнопку CO-OP в игре.")
-                    : tr(fails + (fails == 1 ? " setup issue" : " setup issues")
-                            + " found — click Update or Details to fix.",
-                            "Найдено проблем установки: " + fails
-                            + " — нажмите «Обновить» или «Подробнее»."));
-            installModeSummary.setText(versionsLine + "  ·  " + github + "\n" + readiness);
+            installPathField.setToolTipText(layout.starsectorExe().getPath());
         }
         if (installModeFixButton != null) {
             installModeFixButton.setEnabled(layout != null && !modInstallRunning.get() && !gameRunning);
@@ -1436,13 +1685,7 @@ public final class CoopLauncherApp {
             installModeCheckButton.setEnabled(!updateCheckRunning.get() && !modInstallRunning.get());
         }
         if (installRussianBox != null) {
-            boolean ruPresent = layout != null && layout.isRussianInstalled();
-            String ruText = t(ruPresent
-                    ? "Also update Starsector Russian translation (installed — auto-download)"
-                    : "Also install Starsector 0.98.5a-RC9 Russian translation (auto-download)");
-            if (!ruText.equals(installRussianBox.getText())) {
-                installRussianBox.setText(ruText);
-            }
+            // The label itself is one short line in both states; applyTree keeps it translated.
             installRussianBox.setEnabled(!modInstallRunning.get() && !gameRunning);
         }
     }
@@ -1804,7 +2047,8 @@ public final class CoopLauncherApp {
         } else {
             launchButton.setText(t("Launch"));
             launchButton.setEnabled(true);
-            footerHint.setText(t("Host & Join are inside the game (green CO-OP button & F7)."));
+            footerHint.setText(t(
+                    "Host and guest are inside the game: the green CO-OP button and F7."));
             footerHint.setForeground(CoopTheme.MUTED);
         }
         launchButton.setToolTipText(footerHint.getText());
@@ -2023,6 +2267,9 @@ public final class CoopLauncherApp {
             installSummary.set(t("no install"), CoopTheme.INFO);
         } else {
             installSummary.set(t("Install ready"), CoopTheme.OK);
+        }
+        if (footerStatusDot != null) {
+            footerStatusDot.set(installSummary.getForeground());
         }
         updateLaunchGate();
         refreshInstallModeView();
@@ -2925,7 +3172,7 @@ public final class CoopLauncherApp {
             if (available) {
                 updateChip.setIcon(CoopIcons.of(CoopIcons.Symbol.ALERT, 14));
                 updateChip.setForeground(CoopTheme.WARN);
-                updateChip.setText(tr("Update ", "Обновить ") + outcome.version());
+                updateChip.setText(t("Update available"));
                 updateChip.setToolTipText(tr(
                         "Installed " + version + " -> GitHub " + outcome.version()
                                 + ". Both players must install the same release. Click to update.",
@@ -3685,17 +3932,57 @@ public final class CoopLauncherApp {
         listener = null;
     }
 
+    /** The most lines the live log keeps before the oldest ones fall off. */
+    private static final int MAX_LOG_LINES = 3000;
+    /** The log levels the pane colours; everything else is quiet muted text. */
+    private static final java.util.regex.Pattern ERROR_LEVEL =
+            java.util.regex.Pattern.compile("\\b(ERROR|FATAL)\\b");
+    private static final java.util.regex.Pattern WARN_LEVEL =
+            java.util.regex.Pattern.compile("\\bWARN\\b");
+
+    /**
+     * Appends one stamped line to the live log. The timestamp keeps its own column because the pane
+     * is monospaced; the colour is the line's level, so an error is visible in a wall of INFO.
+     */
     private void append(String line) {
-        if (statusArea == null) {
+        if (logDocument == null) {
             return;
         }
-        String stamped = LocalTime.now().format(CLOCK) + "  " + line;
-        JScrollPane scroll = (JScrollPane) SwingUtilities.getAncestorOfClass(JScrollPane.class, statusArea);
-        javax.swing.JScrollBar bar = scroll == null ? null : scroll.getVerticalScrollBar();
-        boolean following = bar == null || bar.getValue() + bar.getVisibleAmount() >= bar.getMaximum() - 4;
-        statusArea.append(stamped + "\n");
-        if (following) {
-            statusArea.setCaretPosition(statusArea.getDocument().getLength());
+        String stamped = LocalTime.now().format(CLOCK) + "  " + (line == null ? "" : line);
+        try {
+            logDocument.insertString(logDocument.getLength(), stamped + "\n", levelStyle(stamped));
+        } catch (javax.swing.text.BadLocationException ex) {
+            LOG.debug("Could not append a line to the log pane", ex);
+            return;
+        }
+        trimLog();
+        if (logAutoScroll) {
+            scrollLogToBottom();
+        }
+    }
+
+    private javax.swing.text.SimpleAttributeSet levelStyle(String line) {
+        if (ERROR_LEVEL.matcher(line).find()) {
+            return logErrorStyle;
+        }
+        if (WARN_LEVEL.matcher(line).find()) {
+            return logWarnStyle;
+        }
+        return logMutedStyle;
+    }
+
+    /** Bounds the pane: once it is long enough, the oldest lines are dropped from the top. */
+    private void trimLog() {
+        javax.swing.text.Element root = logDocument.getDefaultRootElement();
+        int excess = root.getElementCount() - MAX_LOG_LINES;
+        if (excess <= 0) {
+            return;
+        }
+        int cut = root.getElement(excess).getStartOffset();
+        try {
+            logDocument.remove(0, cut);
+        } catch (javax.swing.text.BadLocationException ignored) {
+            // A concurrent clear took the text away first; nothing to trim.
         }
     }
 

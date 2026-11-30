@@ -65,7 +65,10 @@ final class CoopTheme {
     static final Color FAIL = hex("#ff5e57");
     static final Color INFO = hex("#7ab4cc");
 
-    static final int CARD_ARC = 14;
+    static final int CARD_ARC = 10;
+    /** The 8 px grid the whole window is laid out on: 24 outside, 16 between blocks, 12/16 inside. */
+    static final int GUTTER = 24;
+    static final int BLOCK_GAP = 16;
     private static Font baseDefaultFont;
 
     private CoopTheme() {
@@ -149,13 +152,15 @@ final class CoopTheme {
         Card(String title, boolean compact) {
             setOpaque(false);
             setLayout(new GridBagLayout());
-            setBorder(compact ? BorderFactory.createEmptyBorder(10, 14, 10, 14)
-                    : BorderFactory.createEmptyBorder(16, 18, 16, 18));
+            setBorder(compact ? BorderFactory.createEmptyBorder(12, 16, 12, 16)
+                    : BorderFactory.createEmptyBorder(16, 16, 16, 16));
 
             header.setOpaque(false);
             titleLabel = new JLabel(title);
-            titleLabel.setFont(titleLabel.getFont().deriveFont(Font.BOLD, titleLabel.getFont().getSize() + 3f));
-            titleLabel.setForeground(TEXT);
+            // A section heading: small, quiet, spaced out - it labels the card, it does not compete
+            // with the field values inside it.
+            titleLabel.setFont(tracked(titleLabel.getFont(), 12f, Font.BOLD, 0.06f));
+            titleLabel.setForeground(MUTED);
             trailing.setOpaque(false);
             GridBagConstraints c = new GridBagConstraints();
             c.gridx = 0;
@@ -181,6 +186,22 @@ final class CoopTheme {
             c.insets = new Insets(0, 0, compact ? 6 : 12, 0);
             add(header, c);
             c.gridy = 1;
+            c.insets = new Insets(0, 0, 0, 0);
+            add(body, c);
+        }
+
+        /**
+         * Lets the card hand its extra height to its body. A card that holds a log needs it: without
+         * the weight the body keeps its preferred height and the log sits in a band at the top.
+         */
+        void growBody() {
+            remove(body);
+            GridBagConstraints c = new GridBagConstraints();
+            c.gridx = 0;
+            c.gridy = 1;
+            c.weightx = 1;
+            c.weighty = 1;
+            c.fill = GridBagConstraints.BOTH;
             c.insets = new Insets(0, 0, 0, 0);
             add(body, c);
         }
@@ -298,6 +319,33 @@ final class CoopTheme {
         return label;
     }
 
+    /** The quiet line under the wordmark: 11 px, muted, never bold. */
+    static JLabel dim(String text) {
+        JLabel label = new JLabel(text);
+        label.setForeground(MUTED);
+        label.setFont(fontWithSize(label.getFont(), 11f));
+        return label;
+    }
+
+    /** A font with letter spacing (Java tracks as a fraction of the point size). */
+    static Font tracked(Font base, float size, int style, float tracking) {
+        return base.deriveFont(java.util.Map.of(
+                        java.awt.font.TextAttribute.TRACKING, tracking))
+                .deriveFont(style, size);
+    }
+
+    static Font fontWithSize(Font base, float size) {
+        return base.deriveFont(size);
+    }
+
+    /** The product wordmark: 20 px bold, wide tracking, in the brightest text colour. */
+    static JLabel wordmark(String text) {
+        JLabel label = new JLabel(text);
+        label.setForeground(TEXT);
+        label.setFont(tracked(label.getFont(), 20f, Font.BOLD, 0.12f));
+        return label;
+    }
+
     static JLabel small(String text) {
         JLabel label = muted(text);
         label.setFont(label.getFont().deriveFont((float) label.getFont().getSize() - 1f));
@@ -364,6 +412,7 @@ final class CoopTheme {
                 "background: #ff9e2c; foreground: #0a1118; hoverBackground: #ffb652;"
                         + " pressedBackground: #e08318; disabledBackground: #182c3b;"
                         + " disabledText: #6f93a8; borderColor: #ffc470; borderWidth: 1;"
+                        + " disabledBorderColor: #24405a;"
                         + " focusedBorderColor: #ffe0a8; focusWidth: 1; arc: 8;"
                         + " margin: 9,20,9,20");
         button.setFont(button.getFont().deriveFont(Font.BOLD, (float) button.getFont().getSize() + 1f));
@@ -377,6 +426,7 @@ final class CoopTheme {
                 "background: #174557; foreground: #cbf5ff; hoverBackground: #216078;"
                         + " pressedBackground: #103444; disabledBackground: #112433;"
                         + " disabledText: #5e8296; borderColor: #3597b8;"
+                        + " disabledBorderColor: #26445a;"
                         + " hoverBorderColor: #46deff; focusedBorderColor: #46deff;"
                         + " borderWidth: 1; arc: 8; margin: 6,16,6,16");
         button.setForeground(BUTTON_TEXT);
@@ -390,9 +440,23 @@ final class CoopTheme {
                 "background: #132e40; foreground: #aadeff; hoverBackground: #1d4961;"
                         + " pressedBackground: #103042; disabledBackground: #0e1e2b;"
                         + " disabledText: #5a7b8f; borderColor: #29617a;"
+                        + " disabledBorderColor: #1f3c50;"
                         + " hoverBorderColor: #46deff; focusedBorderColor: #46deff;"
                         + " borderWidth: 1; margin: 5,11,5,11; arc: 8");
         button.setForeground(hex("#aadeff"));
+        return button;
+    }
+
+    /** A compact status pill in the header: flat, thin-bordered, one short line. */
+    static JButton pill(String text) {
+        JButton button = new JButton(text);
+        button.putClientProperty("FlatLaf.style",
+                "background: #0d1e2c; foreground: #8fb5cc; hoverBackground: #173a4f;"
+                        + " pressedBackground: #103042; borderColor: #245169;"
+                        + " hoverBorderColor: #46deff; focusedBorderColor: #46deff;"
+                        + " borderWidth: 1; arc: 18; margin: 5,13,5,13");
+        button.setFont(CoopTheme.fontWithSize(button.getFont(), 12f));
+        button.setIconTextGap(6);
         return button;
     }
 
@@ -408,16 +472,36 @@ final class CoopTheme {
     }
 
     static JToggleButton segment(String text) {
+        return segment(text, false);
+    }
+
+    /**
+     * One half of a segmented switch. {@code accentFill} is the language switch: the active half is
+     * filled with the cyan accent so the current language is unmistakable at a glance.
+     */
+    static JToggleButton segment(String text, boolean accentFill) {
         JToggleButton button = new JToggleButton(text);
-        button.putClientProperty("FlatLaf.style",
-                "background: #0d1e2c; foreground: #8fb5cc; hoverBackground: #173a4f;"
+        button.putClientProperty("FlatLaf.style", accentFill
+                ? "background: #0d1e2c; foreground: #8fb5cc; hoverBackground: #173a4f;"
+                        + " selectedBackground: #46deff; selectedForeground: #0a1118;"
+                        + " pressedBackground: #28b8db; borderColor: #245169;"
+                        + " selectedBorderColor: #46deff; borderWidth: 1; focusWidth: 1; arc: 8;"
+                        + " margin: 6,14,6,14"
+                : "background: #0d1e2c; foreground: #8fb5cc; hoverBackground: #173a4f;"
                         + " selectedBackground: #1f5e70; selectedForeground: #e8faff;"
                         + " pressedBackground: #27738a; borderColor: #245169;"
                         + " selectedBorderColor: #46deff; borderWidth: 1; focusWidth: 1; arc: 8;"
                         + " margin: 8,20,8,20");
-        button.setFont(button.getFont().deriveFont(Font.BOLD));
+        button.setFont(button.getFont().deriveFont(Font.BOLD, 12f));
         button.setForeground(MUTED);
-        button.addItemListener(event -> button.setForeground(button.isSelected() ? TEXT : MUTED));
+        button.addItemListener(event -> {
+            if (accentFill) {
+                button.setForeground(button.isSelected() ? ON_ACCENT : MUTED);
+            } else {
+                button.setForeground(button.isSelected() ? TEXT : MUTED);
+            }
+        });
+        button.setForeground(button.isSelected() ? (accentFill ? ON_ACCENT : TEXT) : MUTED);
         return button;
     }
 
