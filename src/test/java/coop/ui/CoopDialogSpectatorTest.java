@@ -397,4 +397,283 @@ class CoopDialogSpectatorTest {
         assertFalse(state.remoteDialogStale(System.currentTimeMillis()));
         assertFalse(state.shouldSpectatorClose(System.currentTimeMillis(), true));
     }
+
+    // ---- R6.1: the native read-only observation window ------------------------------------------
+
+    @Test
+    void nativeWindowIsAllowedOnlyForAResolvableNonFleetTarget() {
+        CoopDialogSpectatorNativeState.TargetRef market =
+                new CoopDialogSpectatorNativeState.TargetRef(
+                        CoopDialogSpectatorNativeState.TargetKind.MARKET, "jangala");
+        CoopDialogSpectatorNativeState.TargetRef entity =
+                new CoopDialogSpectatorNativeState.TargetRef(
+                        CoopDialogSpectatorNativeState.TargetKind.ENTITY, "corvus_gate");
+        CoopDialogSpectatorNativeState.TargetRef ownFleet =
+                new CoopDialogSpectatorNativeState.TargetRef(
+                        CoopDialogSpectatorNativeState.TargetKind.PLAYER_FLEET, "");
+        CoopDialogSpectatorNativeState.TargetRef npcFleet =
+                new CoopDialogSpectatorNativeState.TargetRef(
+                        CoopDialogSpectatorNativeState.TargetKind.NPC_FLEET, "coop_fleet_7");
+
+        // A station or a plain entity that exists on this side: the vanilla window is fine.
+        assertTrue(CoopDialogSpectatorNativeState.decide("DIALOG", market, true).nativeAllowed());
+        assertTrue(CoopDialogSpectatorNativeState.decide("DIALOG", entity, true).nativeAllowed());
+
+        // Fleets are never opened natively: the engine fleet dialog joins the local player fleet to
+        // a battle during init(), which is a world change before any option is pressed.
+        assertFalse(CoopDialogSpectatorNativeState.decide("DIALOG", ownFleet, true).nativeAllowed());
+        assertEquals(CoopDialogSpectatorNativeState.Refusal.FLEET_ENCOUNTER_UNSAFE,
+                CoopDialogSpectatorNativeState.decide("DIALOG", ownFleet, true).refusal());
+        assertFalse(CoopDialogSpectatorNativeState.decide("DIALOG", npcFleet, true).nativeAllowed());
+
+        // No target at all: nothing to point a vanilla dialog at.
+        assertFalse(CoopDialogSpectatorNativeState.decide("DIALOG", null, true).nativeAllowed());
+        assertEquals(CoopDialogSpectatorNativeState.Refusal.NO_TARGET,
+                CoopDialogSpectatorNativeState.decide("DIALOG",
+                        CoopDialogSpectatorNativeState.TargetRef.NONE, true).refusal());
+
+        // A target this side cannot resolve, and a target that is not backed by a dialog at all.
+        assertEquals(CoopDialogSpectatorNativeState.Refusal.UNRESOLVED,
+                CoopDialogSpectatorNativeState.decide("DIALOG", market, false).refusal());
+        assertEquals(CoopDialogSpectatorNativeState.Refusal.UNRESOLVED,
+                CoopDialogSpectatorNativeState.decide("DIALOG",
+                        new CoopDialogSpectatorNativeState.TargetRef(
+                                CoopDialogSpectatorNativeState.TargetKind.MARKET, ""), true).refusal());
+        assertEquals(CoopDialogSpectatorNativeState.Refusal.NOT_A_DIALOG_VIEW,
+                CoopDialogSpectatorNativeState.decide("TRADE", market, true).refusal());
+        assertEquals(CoopDialogSpectatorNativeState.Refusal.NOT_A_DIALOG_VIEW,
+                CoopDialogSpectatorNativeState.decide("FLEET", market, true).refusal());
+    }
+
+    @Test
+    void targetDescriptorTravelsInTheSyncPayload() {
+        CoopDialogSpectatorState.SyncPayload withTarget = new CoopDialogSpectatorState.SyncPayload(
+                "dlg-t", "host", "Host", "corvus", "DIALOG", true, "Jangala", "",
+                List.of("Welcome."), List.of(), List.of(), List.of(), -1, 0.5f, 0.5f, -1, "",
+                new CoopDialogSpectatorNativeState.TargetRef(
+                        CoopDialogSpectatorNativeState.TargetKind.MARKET, "jangala"));
+
+        CoopDialogSpectatorState.SyncPayload decoded =
+                CoopDialogSpectatorState.decodeSync(CoopDialogSpectatorState.encodeSync(withTarget));
+        assertNotNull(decoded);
+        assertEquals(CoopDialogSpectatorNativeState.TargetKind.MARKET, decoded.target().kind());
+        assertEquals("jangala", decoded.target().id());
+
+        // A payload from an older peer carries no descriptor and must read as "no target".
+        CoopDialogSpectatorState.SyncPayload legacy =
+                CoopDialogSpectatorState.decodeSync("{\"id\":\"x\",\"open\":true,\"sn\":\"Host\"}");
+        assertNotNull(legacy);
+        assertEquals(CoopDialogSpectatorNativeState.TargetKind.NONE, legacy.target().kind());
+        assertEquals("", legacy.target().id());
+    }
+
+    /** Records what the wrapper and the panel actually did, with no engine behind them. */
+    private static final class FakeOptionPanel {
+        final java.util.List<String> optionIds = new java.util.ArrayList<>();
+        final java.util.List<String> escapeOptionIds = new java.util.ArrayList<>();
+        int clears;
+
+        com.fs.starfarer.api.campaign.OptionPanelAPI proxy() {
+            return (com.fs.starfarer.api.campaign.OptionPanelAPI) java.lang.reflect.Proxy.newProxyInstance(
+                    com.fs.starfarer.api.campaign.OptionPanelAPI.class.getClassLoader(),
+                    new Class<?>[] {com.fs.starfarer.api.campaign.OptionPanelAPI.class},
+                    (proxy, method, args) -> switch (method.getName()) {
+                        case "hasOption" -> optionIds.contains(String.valueOf(args[0]));
+                        case "hasOptions" -> !optionIds.isEmpty();
+                        case "clearOptions" -> {
+                            clears++;
+                            optionIds.clear();
+                            yield null;
+                        }
+                        case "addOption" -> {
+                            optionIds.add(String.valueOf(args[1]));
+                            yield null;
+                        }
+                        default -> defaultValue(method.getReturnType());
+                    });
+        }
+    }
+
+    private static InteractionDialogAPI fakeNativeDialog(FakeOptionPanel panel,
+                                                         java.util.concurrent.atomic.AtomicInteger dismisses) {
+        return (InteractionDialogAPI) java.lang.reflect.Proxy.newProxyInstance(
+                InteractionDialogAPI.class.getClassLoader(),
+                new Class<?>[] {InteractionDialogAPI.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getOptionPanel" -> panel.proxy();
+                    case "setOptionOnEscape" -> {
+                        panel.escapeOptionIds.add(String.valueOf(args[1]));
+                        yield null;
+                    }
+                    case "dismiss" -> {
+                        dismisses.incrementAndGet();
+                        yield null;
+                    }
+                    default -> defaultValue(method.getReturnType());
+                });
+    }
+
+    /** A vanilla-ish plugin that also re-adds a page of options the way the engine does. */
+    private static final class RecordingPlugin implements InteractionDialogPlugin {
+        int advances;
+        int optionSelections;
+        Runnable onAdvance;
+
+        @Override public void init(InteractionDialogAPI dialog) {}
+        @Override public void optionSelected(String text, Object data) { optionSelections++; }
+        @Override public void optionMousedOver(String text, Object data) {}
+        @Override public void advance(float amount) {
+            advances++;
+            if (onAdvance != null) {
+                onAdvance.run();
+            }
+        }
+        @Override public void backFromEngagement(EngagementResultAPI battleResult) {}
+        @Override public Object getContext() { return null; }
+        @Override public Map<String, MemoryAPI> getMemoryMap() { return null; }
+    }
+
+    @Test
+    void theReadOnlyPanelEndsUpWithExactlyOneCloseOption() {
+        CoopUiLang.setRussian(true);
+        FakeOptionPanel panel = new FakeOptionPanel();
+        java.util.concurrent.atomic.AtomicInteger dismisses = new java.util.concurrent.atomic.AtomicInteger();
+        InteractionDialogAPI dialog = fakeNativeDialog(panel, dismisses);
+
+        // A full vanilla page, as freshly opened: every one of those would trade, jump or engage.
+        panel.optionIds.add("FleetInteractionDialogPluginImpl.ENGAGE");
+        panel.optionIds.add("FleetInteractionDialogPluginImpl.OPEN_COMM");
+
+        assertTrue(CoopDialogSpectatorNativeState.enforceReadOnlyOptions(
+                panel.proxy(), dialog, 2, null));
+        assertEquals(List.of(CoopDialogSpectatorPlugin.OPTION_CLOSE_ID), panel.optionIds);
+        assertEquals(1, panel.clears);
+        assertEquals(List.of(CoopDialogSpectatorPlugin.OPTION_CLOSE_ID), panel.escapeOptionIds,
+                "Escape must go through the same close option");
+
+        // A steady frame: the panel provably holds only our option, so nothing is rebuilt.
+        assertFalse(CoopDialogSpectatorNativeState.enforceReadOnlyOptions(
+                panel.proxy(), dialog, 1, null));
+        assertEquals(1, panel.clears);
+
+        // The vanilla plugin put its next page back between frames: replaced again.
+        panel.optionIds.add("RuleBasedInteractionDialogPluginImpl.BACK");
+        assertTrue(CoopDialogSpectatorNativeState.enforceReadOnlyOptions(
+                panel.proxy(), dialog, 2, null));
+        assertEquals(List.of(CoopDialogSpectatorPlugin.OPTION_CLOSE_ID), panel.optionIds);
+        assertEquals(2, panel.clears);
+
+        // Our option is present but the engine reports more than one button: rebuild rather than trust.
+        assertTrue(CoopDialogSpectatorNativeState.enforceReadOnlyOptions(
+                panel.proxy(), dialog, 3, null));
+        assertEquals(3, panel.clears);
+    }
+
+    @Test
+    void theNativeWindowIsRepairedAfterEveryDelegatedFrame() {
+        // The engine rebuilds options in the delegate's own advance(); the wrapper must fix the panel
+        // afterwards, every frame — not once at open time.
+        CoopDialogSpectatorState state = new CoopDialogSpectatorState();
+        state.applyRemoteSync(payload("dlg-native", true));
+
+        FakeOptionPanel panel = new FakeOptionPanel();
+        java.util.concurrent.atomic.AtomicInteger dismisses = new java.util.concurrent.atomic.AtomicInteger();
+        InteractionDialogAPI dialog = fakeNativeDialog(panel, dismisses);
+        RecordingPlugin vanilla = new RecordingPlugin();
+        vanilla.onAdvance = () -> {
+            panel.optionIds.clear();
+            panel.optionIds.add("RuleBasedInteractionDialogPluginImpl.BACK");
+            panel.optionIds.add("RuleBasedInteractionDialogPluginImpl.LEAVE");
+        };
+
+        CoopDialogSpectatorNativePlugin wrapper = new CoopDialogSpectatorNativePlugin(
+                vanilla, dialog, state, "dlg-native", "Артур", () -> true, null);
+
+        wrapper.advance(0.1f);
+        wrapper.advance(0.1f);
+        wrapper.advance(0.1f);
+
+        assertEquals(3, vanilla.advances, "the vanilla plugin keeps running and drawing");
+        assertEquals(List.of(CoopDialogSpectatorPlugin.OPTION_CLOSE_ID), panel.optionIds,
+                "after each frame only the close option may remain");
+        assertTrue(panel.clears >= 4, "open + three frames each had to rebuild, got " + panel.clears);
+        assertEquals(0, dismisses.get());
+    }
+
+    @Test
+    void theNativeWindowNeverForwardsAnOptionToTheVanillaPlugin() {
+        CoopDialogSpectatorState state = new CoopDialogSpectatorState();
+        state.applyRemoteSync(payload("dlg-native", true));
+        FakeOptionPanel panel = new FakeOptionPanel();
+        java.util.concurrent.atomic.AtomicInteger dismisses = new java.util.concurrent.atomic.AtomicInteger();
+        RecordingPlugin vanilla = new RecordingPlugin();
+        CoopDialogSpectatorNativePlugin wrapper = new CoopDialogSpectatorNativePlugin(
+                vanilla, fakeNativeDialog(panel, dismisses), state, "dlg-native", "Артур",
+                () -> true, null);
+
+        wrapper.optionSelected("Engage", "FleetInteractionDialogPluginImpl.ENGAGE");
+        wrapper.optionSelected("Open comm link", "FleetInteractionDialogPluginImpl.OPEN_COMM");
+
+        assertEquals(0, vanilla.optionSelections, "a forwarded selection would be a world change");
+        assertFalse(wrapper.isDismissedForTest());
+        assertEquals(List.of(CoopDialogSpectatorPlugin.OPTION_CLOSE_ID), panel.optionIds);
+    }
+
+    @Test
+    void theNativeWindowAutoClosesOnTheThreeAbandonmentEventsAndOnClose() {
+        CoopUiLang.setRussian(true);
+
+        // (1) the speaker closed the dialog
+        CoopDialogSpectatorState closedState = new CoopDialogSpectatorState();
+        closedState.applyRemoteSync(payload("dlg-a", true), System.currentTimeMillis());
+        java.util.concurrent.atomic.AtomicInteger dismissesA = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger closedCallbacks = new java.util.concurrent.atomic.AtomicInteger();
+        CoopDialogSpectatorNativePlugin a = new CoopDialogSpectatorNativePlugin(
+                new RecordingPlugin(), fakeNativeDialog(new FakeOptionPanel(), dismissesA),
+                closedState, "dlg-a", "Артур", () -> true, closedCallbacks::incrementAndGet);
+        closedState.applyRemoteSync(payload("dlg-a", false), System.currentTimeMillis());
+        a.advance(0.1f);
+        assertTrue(a.isDismissedForTest());
+        assertEquals(1, dismissesA.get());
+        assertEquals(1, closedCallbacks.get(), "the pump must forget the window");
+
+        // (2) nothing has arrived from the speaker for the TTL
+        CoopDialogSpectatorState staleState = new CoopDialogSpectatorState();
+        staleState.applyRemoteSync(payload("dlg-b", true),
+                System.currentTimeMillis() - CoopDialogSpectatorState.REMOTE_DIALOG_TTL_MILLIS - 5L);
+        java.util.concurrent.atomic.AtomicInteger dismissesB = new java.util.concurrent.atomic.AtomicInteger();
+        CoopDialogSpectatorNativePlugin b = new CoopDialogSpectatorNativePlugin(
+                new RecordingPlugin(), fakeNativeDialog(new FakeOptionPanel(), dismissesB),
+                staleState, "dlg-b", "Артур", () -> true, null);
+        b.advance(0.1f);
+        assertTrue(b.isDismissedForTest());
+        assertEquals(1, dismissesB.get());
+
+        // (3) the partner is gone
+        CoopDialogSpectatorState liveState = new CoopDialogSpectatorState();
+        liveState.applyRemoteSync(payload("dlg-c", true), System.currentTimeMillis());
+        java.util.concurrent.atomic.AtomicInteger dismissesC = new java.util.concurrent.atomic.AtomicInteger();
+        CoopDialogSpectatorNativePlugin c = new CoopDialogSpectatorNativePlugin(
+                new RecordingPlugin(), fakeNativeDialog(new FakeOptionPanel(), dismissesC),
+                liveState, "dlg-c", "Артур", () -> false, null);
+        c.advance(0.1f);
+        assertTrue(c.isDismissedForTest());
+        assertEquals(1, dismissesC.get());
+
+        // (4) the player presses "Close" (or Escape, which is bound to the same option)
+        CoopDialogSpectatorState userState = new CoopDialogSpectatorState();
+        userState.applyRemoteSync(payload("dlg-d", true), System.currentTimeMillis());
+        FakeOptionPanel userPanel = new FakeOptionPanel();
+        java.util.concurrent.atomic.AtomicInteger dismissesD = new java.util.concurrent.atomic.AtomicInteger();
+        CoopDialogSpectatorNativePlugin d = new CoopDialogSpectatorNativePlugin(
+                new RecordingPlugin(), fakeNativeDialog(userPanel, dismissesD),
+                userState, "dlg-d", "Артур", () -> true, null);
+        d.optionSelected(CoopDialogSpectatorPlugin.closeOptionLabel(),
+                CoopDialogSpectatorPlugin.OPTION_CLOSE_ID);
+        assertTrue(d.isDismissedForTest());
+        assertEquals(1, dismissesD.get());
+        assertFalse(userState.shouldAutoOpenSpectator("corvus"),
+                "a window the player closed must not reopen itself");
+        assertTrue(userState.hasRejoinableRemoteDialog("corvus"));
+    }
 }

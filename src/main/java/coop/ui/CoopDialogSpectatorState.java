@@ -78,7 +78,21 @@ public final class CoopDialogSpectatorState {
             float cursorNormX,
             float cursorNormY,
             int votedOptionIndex,
-            String voterName) {
+            String voterName,
+            CoopDialogSpectatorNativeState.TargetRef target) {
+
+        /** Payload built before target descriptors existed; reads as "no world target". */
+        public SyncPayload(String dialogId, String speakerId, String speakerName, String locationId,
+                           String viewMode, boolean open, String targetName, String subHeader,
+                           List<String> paragraphs, List<OptionView> options,
+                           List<TradeItemView> tradeItems, List<CommEntryView> commEntries,
+                           int hoveredOptionIndex, float cursorNormX, float cursorNormY,
+                           int votedOptionIndex, String voterName) {
+            this(dialogId, speakerId, speakerName, locationId, viewMode, open, targetName, subHeader,
+                    paragraphs, options, tradeItems, commEntries, hoveredOptionIndex,
+                    cursorNormX, cursorNormY, votedOptionIndex, voterName,
+                    CoopDialogSpectatorNativeState.TargetRef.NONE);
+        }
 
         public SyncPayload {
             dialogId = dialogId == null ? "" : dialogId;
@@ -95,6 +109,7 @@ public final class CoopDialogSpectatorState {
             cursorNormX = clamp01(cursorNormX);
             cursorNormY = clamp01(cursorNormY);
             voterName = voterName == null ? "" : voterName.trim();
+            target = target == null ? CoopDialogSpectatorNativeState.TargetRef.NONE : target;
         }
 
         /** Structural key excluding cursor movement so the spectator panel only rebuilds on content changes. */
@@ -103,6 +118,7 @@ public final class CoopDialogSpectatorState {
             sb.append(dialogId).append('|').append(locationId).append('|').append(viewMode)
                     .append('|').append(speakerName).append('|').append(targetName)
                     .append('|').append(subHeader)
+                    .append('|').append(target.kind()).append(':').append(target.id())
                     .append('|').append(hoveredOptionIndex).append('|').append(votedOptionIndex)
                     .append('|').append(voterName).append('|');
             for (String p : paragraphs) {
@@ -477,6 +493,8 @@ public final class CoopDialogSpectatorState {
             o.put("vm", p.viewMode());
             o.put("open", p.open());
             o.put("tgt", p.targetName());
+            o.put("tk", p.target().kind().name());
+            o.put("tid", p.target().id());
             o.put("sh", p.subHeader());
             o.put("hv", p.hoveredOptionIndex());
             o.put("mx", Math.round(p.cursorNormX() * 1000f));
@@ -605,7 +623,10 @@ public final class CoopDialogSpectatorState {
                     o.optInt("mx", 500) / 1000f,
                     o.optInt("my", 500) / 1000f,
                     o.optInt("vi", -1),
-                    o.optString("vn", ""));
+                    o.optString("vn", ""),
+                    new CoopDialogSpectatorNativeState.TargetRef(
+                            CoopDialogSpectatorNativeState.TargetKind.fromWire(o.optString("tk", "")),
+                            o.optString("tid", "")));
         } catch (Exception ex) {
             return null;
         }

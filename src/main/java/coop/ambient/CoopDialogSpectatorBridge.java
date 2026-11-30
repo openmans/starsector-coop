@@ -70,6 +70,8 @@ public final class CoopDialogSpectatorBridge {
     public record CapturedDialog(
             String viewMode,
             String targetName,
+            String targetKind,
+            String targetId,
             String subHeader,
             List<String> paragraphs,
             List<CapturedOption> options,
@@ -78,6 +80,15 @@ public final class CoopDialogSpectatorBridge {
             float cursorNormX,
             float cursorNormY,
             int hoveredOptionIndex) {
+
+        /** Older engine-agnostic call sites that carry no target descriptor. */
+        public CapturedDialog(String viewMode, String targetName, String subHeader,
+                              List<String> paragraphs, List<CapturedOption> options,
+                              List<CapturedTradeItem> tradeItems, List<CapturedCommEntry> commEntries,
+                              float cursorNormX, float cursorNormY, int hoveredOptionIndex) {
+            this(viewMode, targetName, "NONE", "", subHeader, paragraphs, options, tradeItems,
+                    commEntries, cursorNormX, cursorNormY, hoveredOptionIndex);
+        }
     }
 
     private static volatile boolean resolved;
@@ -226,7 +237,8 @@ public final class CoopDialogSpectatorBridge {
             float[] box = computeDialogBounds(textPanel, optionPanel, screenW, screenH);
             float normX = clamp01((mouseX - box[0]) / Math.max(1f, box[2]));
             float normY = clamp01((mouseY - box[1]) / Math.max(1f, box[3]));
-            return new CapturedDialog("DIALOG", targetName, "", paragraphs, options,
+            String[] ref = targetRef(dialog);
+            return new CapturedDialog("DIALOG", targetName, ref[0], ref[1], "", paragraphs, options,
                     List.of(), List.of(), normX, normY, hoveredIndex);
         } catch (Throwable ignored) {
             return null;
@@ -540,6 +552,90 @@ public final class CoopDialogSpectatorBridge {
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    /**
+     * R6.1: what the speaker's dialog is pointed at, as {@code {kind, id}}.
+     *
+     * <p>The id is the entity's native id — shared across engines for everything the sector generates
+     * — or, for an NPC fleet, its native id as a diagnostic only: a fleet is never opened natively on
+     * the observing side (see {@code CoopDialogSpectatorNativeState}), because the engine's fleet
+     * dialog joins the local player fleet to a battle during {@code init()}.
+     *
+     * <p>Returns {@code "NONE"} rather than throwing when any engine call misbehaves: a missing target
+     * descriptor only costs the observer the native window, never the reproduced one.
+     */
+    private static String[] targetRef(InteractionDialogAPI dialog) {
+        String[] none = {"NONE", ""};
+        if (dialog == null) {
+            return none;
+        }
+        SectorEntityToken target;
+        try {
+            target = dialog.getInteractionTarget();
+        } catch (Throwable ignored) {
+            return none;
+        }
+        if (target == null) {
+            return none;
+        }
+        if (target instanceof CampaignFleetAPI fleet) {
+            try {
+                CampaignFleetAPI localPlayer = Global.getSector() == null
+                        ? null : Global.getSector().getPlayerFleet();
+                if (localPlayer != null && localPlayer == fleet) {
+                    return new String[] {"PLAYER_FLEET", ""};
+                }
+            } catch (Throwable ignored) {
+                // Fall through to the NPC reading; either way the fleet is not opened natively.
+            }
+            return new String[] {"NPC_FLEET", fleet.getId() == null ? "" : fleet.getId()};
+        }
+        String id = "";
+        try {
+            id = target.getId() == null ? "" : target.getId().trim();
+        } catch (Throwable ignored) {
+        }
+        boolean hasMarket = false;
+        try {
+            hasMarket = target.getMarket() != null;
+        } catch (Throwable ignored) {
+        }
+        return new String[] {hasMarket ? "MARKET" : "ENTITY", id};
+    }
+
+    /**
+     * How many option buttons the live panel holds, or {@code -1} when the engine cannot say.
+     *
+     * <p>Read before every read-only enforcement pass: with a count of exactly one the pass can leave
+     * the panel alone, and any other count (including "unknown") makes it rebuild. The handle is the
+     * same one {@link #readSortedOptionButtons} already uses, so this adds no new engine surface.
+     */
+    public static int optionButtonCount(OptionPanelAPI optionPanel) {
+        if (optionPanel == null) {
+            return -1;
+        }
+        ensureHandles();
+        if (optionGetButtonMap == null) {
+            return -1;
+        }
+        try {
+            Object rawMap = optionGetButtonMap.invoke(optionPanel);
+            if (rawMap instanceof Map<?, ?> map) {
+                int count = 0;
+                for (Object key : map.keySet()) {
+                    if (key instanceof ButtonAPI btn) {
+                        String text = btn.getText();
+                        if (text != null && !text.trim().isEmpty()) {
+                            count++;
+                        }
+                    }
+                }
+                return count;
+            }
+        } catch (Throwable ignored) {
+        }
+        return -1;
     }
 
     private static List<String> readParagraphs(TextPanelAPI textPanel) {

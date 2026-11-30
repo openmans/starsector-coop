@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.50 (R6.1: watching a partner at a station now shows the real interface)
+
+- **The spectator window is the game's own dialog wherever the engine allows it.** Watching a partner
+  dock at a station opens the same vanilla interaction dialog on the same target, in read-only: the
+  option panel is replaced with a single Close every frame, option selection is never forwarded to
+  vanilla, and the window still closes on Close/Esc, when the partner's dialog ends, on disconnect, or
+  when no update arrives for two seconds. Real text, real panels, no actions - the engine draws it.
+- **Fleet dialogs cannot be shown natively, and that is an engine fact, not a shortcut.**
+  `FleetInteractionDialogPluginImpl.init()` creates a battle and pulls the player fleet into it before
+  any option is pressed (`createBattle` + `pullInNearbyFleets` -> `battle.join(playerFleet)`), so simply
+  opening one would drag the watching player into a fight. Those targets fall back to the text mirror
+  with a feed line saying the native view is unavailable. Ship cards for a fleet therefore still need
+  a safe path (`visual.showFleetInfo` / `showCore(FLEET, mirror)` is the next thing to test in game).
+- Player-owned screens (trade, fleet, refit, comm) and dialogs without a world target stay on the
+  mirror as before; the capture now carries the target kind and id so the decision is made from data
+  rather than guessed.
+- Tests: 6 new in the spectator suite, 5 064 total.
+
 ## 0.2.49 (R6.2: ordinary hullmods travel with the roster)
 
 - **A mirrored ship keeps its ordinary hullmods.** Until now the roster carried only the permanent

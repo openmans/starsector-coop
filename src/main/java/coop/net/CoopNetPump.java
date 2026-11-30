@@ -651,6 +651,20 @@ public class CoopNetPump implements EveryFrameScript {
     private String lastDialogSyncWireKey = "";
     private long nextDialogSyncAtMillis;
     private long nextDialogHeartbeatAtMillis;
+    /**
+     * R6.1: the native read-only observation window, or null when the reproduced window owns the
+     * slot. Tracked separately from {@link #dialogSpectatorDialogs} because the native window is not
+     * our plugin in the slot the engine picked — it is the engine's own plugin wearing our wrapper —
+     * so the controller's "is it still the plugin we asked for" test cannot drive it.
+     */
+    private coop.ui.CoopDialogSpectatorNativePlugin nativeWatchDialog;
+    /** The last remote dialog we told the feed had no native target, so it is said once per dialog. */
+    private String nativeWatchFallbackNotedFor = "";
+    /**
+     * A remote dialog the engine opened and then took away on its own. Not retried: a plugin that
+     * dismisses itself on open would otherwise be reopened — and its rules re-fired — every frame.
+     */
+    private String nativeWatchRefusedDialog = "";
     private final coop.combat.CoopAllyReinforceCoordinator allyReinforce =
             new coop.combat.CoopAllyReinforceCoordinator();
     private final coop.combat.live.CoopLiveCombatSession liveCombatSession =
@@ -11767,6 +11781,12 @@ public class CoopNetPump implements EveryFrameScript {
                 if (dialogSpectatorDialogs.isRequested()) {
                     dialogSpectatorDialogs.close();
                 }
+                // R6.1: the native observation window holds the same exclusive dialog slot.
+                if (nativeWatchDialog != null) {
+                    coop.ui.CoopDialogSpectatorNativePlugin openNative = nativeWatchDialog;
+                    nativeWatchDialog = null;
+                    openNative.close();
+                }
                 openTradeDialog(activeTradeSession, localId, remoteId);
             } else if (st == coop.trade.CoopTradeSession.State.COMMITTED && !tradeDialogs.isShown()) {
                 tradeDialogs.close();
@@ -13864,6 +13884,13 @@ public class CoopNetPump implements EveryFrameScript {
         if (dialogSpectatorDialogs.isRequested()) {
             dialogSpectatorDialogs.close();
         }
+        if (nativeWatchDialog != null) {
+            coop.ui.CoopDialogSpectatorNativePlugin open = nativeWatchDialog;
+            nativeWatchDialog = null;
+            open.close();
+        }
+        nativeWatchFallbackNotedFor = "";
+        nativeWatchRefusedDialog = "";
     }
 
     private boolean dialogSpectatorMayRequest() {
@@ -13914,6 +13941,21 @@ public class CoopNetPump implements EveryFrameScript {
                 }
                 dialogSpectatorDialogs.close();
             }
+            // R6.1: the native window's own advance() closes it on the same three events, but the
+            // pump also clears the state the reopen decision reads — otherwise a stale payload would
+            // make every frame open a window the wrapper immediately closes again.
+            if (nativeWatchDialog != null
+                    && dialogSpectatorState.shouldSpectatorClose(now, dialogSpectatorPartnerPresent())) {
+                if (dialogSpectatorState.remoteDialogStale(now)) {
+                    CoopLog.info(CoopNetPump.class,
+                            "Coop closed the native dialog spectator: no update from the partner for "
+                                    + coop.ui.CoopDialogSpectatorState.REMOTE_DIALOG_TTL_MILLIS + " ms");
+                    dialogSpectatorState.clearRemoteDialog();
+                }
+                coop.ui.CoopDialogSpectatorNativePlugin openNative = nativeWatchDialog;
+                nativeWatchDialog = null;
+                openNative.close();
+            }
             com.fs.starfarer.api.campaign.CampaignFleetAPI localFleet = sector.getPlayerFleet();
             com.fs.starfarer.api.campaign.LocationAPI localLoc =
                     localFleet == null ? null : localFleet.getContainingLocation();
@@ -13928,6 +13970,27 @@ public class CoopNetPump implements EveryFrameScript {
                     && (coreTab == com.fs.starfarer.api.campaign.CoreUITabId.FLEET
                     || coreTab == com.fs.starfarer.api.campaign.CoreUITabId.REFIT);
             boolean spectatable = dialogOpen || fleetOrRefitOpen;
+
+            // R6.1: a native window the engine took away (a transition, another plugin, a dismiss we
+            // never asked for) must not be remembered as ours — that would keep the observer from
+            // reopening a window over a dialog that is still live.
+            if (nativeWatchDialog != null && !nativeWatchStillOpen(ui)) {
+                // Only a dialog that is still there but is not ours means the engine replaced us; a
+                // null dialog is just the window being gone and must not disable the native path.
+                com.fs.starfarer.api.campaign.InteractionDialogAPI onScreen = null;
+                try {
+                    onScreen = ui.getCurrentInteractionDialog();
+                } catch (RuntimeException | LinkageError ignored) {
+                }
+                if (onScreen != null) {
+                    coop.ui.CoopDialogSpectatorState.SyncPayload live =
+                            dialogSpectatorState.activeRemoteDialog();
+                    if (live != null && live.open()) {
+                        nativeWatchRefusedDialog = live.dialogId();
+                    }
+                }
+                nativeWatchDialog = null;
+            }
 
             // 1. Speaker broadcast (only inside a star system; never in hyperspace).
             if (spectatable) {
@@ -13979,7 +14042,11 @@ public class CoopNetPump implements EveryFrameScript {
                                     cap.cursorNormX(),
                                     cap.cursorNormY(),
                                     dialogSpectatorState.incomingVotedIndexFor(localSpectatedDialogId),
-                                    dialogSpectatorState.incomingVoterNameFor(localSpectatedDialogId));
+                                    dialogSpectatorState.incomingVoterNameFor(localSpectatedDialogId),
+                                    new coop.ui.CoopDialogSpectatorNativeState.TargetRef(
+                                            coop.ui.CoopDialogSpectatorNativeState.TargetKind
+                                                    .fromWire(cap.targetKind()),
+                                            cap.targetId()));
                     String structural = payload.structuralKey();
                     String wireKey = structural + "|" + Math.round(payload.cursorNormX() * 50f)
                             + "," + Math.round(payload.cursorNormY() * 50f);
@@ -14035,6 +14102,12 @@ public class CoopNetPump implements EveryFrameScript {
             } else if (!spectatable && canSpectateHere
                     && dialogSpectatorMayRequest()
                     && current == null && !ui.isShowingDialog() && !ui.isShowingMenu()) {
+                // R6.1: the engine's own window at the partner's target, when it can be opened and
+                // made read-only. Everything that cannot (a fleet target, a core tab, a target this
+                // side does not have) falls through to the reproduced window below, unchanged.
+                if (nativeWatchDialog == null && openNativeDialogSpectator(ui)) {
+                    return;
+                }
                 coop.ui.CoopDialogSpectatorPlugin plugin = new coop.ui.CoopDialogSpectatorPlugin(
                         dialogSpectatorState,
                         this::sendDialogSpectatorVote,
@@ -14045,6 +14118,160 @@ public class CoopNetPump implements EveryFrameScript {
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopNetPump.class, "Coop dialog spectator tick failed", ex);
         }
+    }
+
+    /**
+     * R6.1: opens the engine's own dialog at the partner's target and hands it to
+     * {@link coop.ui.CoopDialogSpectatorNativePlugin}, which keeps the option panel at a single
+     * "Close". Returns true only when the window is up <em>and</em> ours; every failure is a normal,
+     * logged fallback to the reproduced window.
+     */
+    private boolean openNativeDialogSpectator(CampaignUIAPI ui) {
+        coop.ui.CoopDialogSpectatorState.SyncPayload remote = dialogSpectatorState.activeRemoteDialog();
+        if (remote == null || !remote.open()) {
+            return false;
+        }
+        if (remote.dialogId().equals(nativeWatchRefusedDialog)) {
+            // This dialog already had a native window the engine refused to keep up; do not retry.
+            return false;
+        }
+        coop.ui.CoopDialogSpectatorNativeState.TargetRef ref = remote.target();
+        com.fs.starfarer.api.campaign.SectorEntityToken target = resolveNativeWatchTarget(ref);
+        coop.ui.CoopDialogSpectatorNativeState.Decision decision =
+                coop.ui.CoopDialogSpectatorNativeState.decide(remote.viewMode(), ref, target != null);
+        if (!decision.nativeAllowed()) {
+            noteNativeWatchFallback(remote, decision.refusal());
+            return false;
+        }
+        boolean shown;
+        try {
+            // The one-argument form: it runs the engine's plugin picker, which is what makes the
+            // result the real vanilla dialog rather than a reproduction.
+            shown = ui.showInteractionDialog(target);
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop could not open the native observation window", ex);
+            noteNativeWatchFallback(remote,
+                    coop.ui.CoopDialogSpectatorNativeState.Refusal.UNRESOLVED);
+            return false;
+        }
+        if (!shown) {
+            noteNativeWatchFallback(remote,
+                    coop.ui.CoopDialogSpectatorNativeState.Refusal.UNRESOLVED);
+            return false;
+        }
+        com.fs.starfarer.api.campaign.InteractionDialogAPI dialog = ui.getCurrentInteractionDialog();
+        if (dialog == null) {
+            return false;
+        }
+        com.fs.starfarer.api.campaign.InteractionDialogPlugin enginePlugin;
+        try {
+            enginePlugin = dialog.getPlugin();
+        } catch (RuntimeException | LinkageError ex) {
+            enginePlugin = null;
+        }
+        if (enginePlugin == null) {
+            try {
+                dialog.dismiss();
+            } catch (Throwable ignored) {
+            }
+            noteNativeWatchFallback(remote,
+                    coop.ui.CoopDialogSpectatorNativeState.Refusal.UNRESOLVED);
+            return false;
+        }
+        coop.ui.CoopDialogSpectatorNativePlugin wrapper = new coop.ui.CoopDialogSpectatorNativePlugin(
+                enginePlugin,
+                dialog,
+                dialogSpectatorState,
+                remote.dialogId(),
+                remote.speakerName(),
+                this::dialogSpectatorPartnerPresent,
+                this::forgetNativeWatchDialog);
+        try {
+            dialog.setPlugin(wrapper);
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop could not take over the native observation window", ex);
+        }
+        if (dialog.getPlugin() != wrapper) {
+            // Without the wrapper there is no way to police the option panel, and a vanilla dialog
+            // whose options can be pressed is a trade, a jump or a battle the observer never chose.
+            try {
+                dialog.dismiss();
+            } catch (Throwable ignored) {
+            }
+            noteNativeWatchFallback(remote,
+                    coop.ui.CoopDialogSpectatorNativeState.Refusal.UNRESOLVED);
+            return false;
+        }
+        nativeWatchDialog = wrapper;
+        nativeWatchFallbackNotedFor = "";
+        CoopLog.info(CoopNetPump.class, "Coop opened the native read-only observation window at "
+                + ref.kind() + " " + ref.id());
+        return true;
+    }
+
+    /** Whether the dialog on screen is still our wrapper (the engine may replace or dismiss it). */
+    private boolean nativeWatchStillOpen(CampaignUIAPI ui) {
+        try {
+            com.fs.starfarer.api.campaign.InteractionDialogAPI dialog = ui.getCurrentInteractionDialog();
+            return dialog != null && dialog.getPlugin() == nativeWatchDialog;
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    /** Forgets a closed native window; the plugin calls this once, from whichever path closed it. */
+    private void forgetNativeWatchDialog() {
+        nativeWatchDialog = null;
+    }
+
+    /** The same three-events test the reproduced window uses, against this session's live state. */
+    private boolean dialogSpectatorPartnerPresent() {
+        try {
+            return isGameplaySessionActive() && service.isConnected() && !reconnect.active();
+        } catch (RuntimeException | LinkageError ex) {
+            return true;
+        }
+    }
+
+    /**
+     * Resolves the speaker's target on this side. Only market and entity targets are ever opened
+     * natively (fleets are refused by the policy), so this never looks for a fleet.
+     */
+    private com.fs.starfarer.api.campaign.SectorEntityToken resolveNativeWatchTarget(
+            coop.ui.CoopDialogSpectatorNativeState.TargetRef ref) {
+        if (ref == null || ref.id().isEmpty() || ref.isFleet()) {
+            return null;
+        }
+        try {
+            return coop.fleet.CoopEntityIds.byId(Global.getSector(), ref.id());
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop could not resolve a native observation target", ex);
+            return null;
+        }
+    }
+
+    /**
+     * One feed line per remote dialog that had a target we could not open natively. Silent for
+     * targetless dialogs (bars, quests, intel): those never had a world object to open, so
+     * "native view unavailable" would be noise rather than information.
+     */
+    private void noteNativeWatchFallback(coop.ui.CoopDialogSpectatorState.SyncPayload remote,
+                                         coop.ui.CoopDialogSpectatorNativeState.Refusal refusal) {
+        if (remote == null || remote.dialogId().isEmpty()
+                || refusal == coop.ui.CoopDialogSpectatorNativeState.Refusal.NO_TARGET) {
+            return;
+        }
+        if (remote.dialogId().equals(nativeWatchFallbackNotedFor)) {
+            return;
+        }
+        nativeWatchFallbackNotedFor = remote.dialogId();
+        CoopLog.info(CoopNetPump.class, "Coop native observation window refused: " + refusal
+                + " for " + remote.target().kind() + " " + remote.target().id());
+        coop.ui.CoopFeed.post(
+                coop.ui.CoopUiLang.tr(
+                        "Native view of this dialog is not available — showing the read-only mirror.",
+                        "Нативный просмотр этого диалога недоступен — показано окно только для чтения."),
+                new java.awt.Color(150, 200, 230), coop.ui.CoopFeed.Severity.INFO);
     }
 
     private void sendDialogSpectatorVote(int optionIndex, String optionText) {
@@ -14093,6 +14320,12 @@ public class CoopNetPump implements EveryFrameScript {
             dialogSpectatorState.applyRemoteSync(payload, clockMillis.getAsLong());
             if (!payload.open() && dialogSpectatorDialogs.isRequested()) {
                 dialogSpectatorDialogs.close();
+            }
+            // R6.1: the native window closes on the same frame the "speaker closed it" frame arrives.
+            if (!payload.open() && nativeWatchDialog != null) {
+                coop.ui.CoopDialogSpectatorNativePlugin openNative = nativeWatchDialog;
+                nativeWatchDialog = null;
+                openNative.close();
             }
             // Host relays a guest's dialog to any other connected guests (3+ player sessions).
             if (service.role() == CoopConnectionRole.HOST) {
