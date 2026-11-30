@@ -61,6 +61,7 @@ class CoopSessionHelpTest {
 
         assertTrue(all.contains("F7"), "the host / join dialog key is the first question: " + all);
         assertTrue(all.contains("F8"), "chat key: " + all);
+        assertTrue(all.contains("F9"), "the partner-fleet cards key (R6.4): " + all);
         assertTrue(all.contains("F11"), "the log marker key: " + all);
         assertTrue(all.contains("COOP-MARK"), "what F11 actually writes: " + all);
         assertTrue(all.contains("observer"), "the AI-ally observer join: " + all);
@@ -83,6 +84,8 @@ class CoopSessionHelpTest {
 
         assertTrue(all.contains("F7") && all.contains("F8") && all.contains("F11"),
                 "keys are not translated: " + all);
+        assertTrue(all.contains("F9") && all.contains("флот напарника"),
+                "the R6.4 key is in the Russian list too: " + all);
         assertTrue(all.contains("COOP-MARK"), all);
         assertTrue(all.contains("наблюдателем"), "the observer join: " + all);
         assertTrue(all.contains("Выгнать"), "the kick control: " + all);

@@ -134,6 +134,8 @@ public class CoopSessionIntel extends BaseIntelPlugin {
      * while that is true, right under the Players section where the Kick rows live.
      */
     static final String BUTTON_RELEASE_PAUSE = "coop_release_partner_pause";
+    /** R6.4: the native fleet-info cards for the partner's mirror; disabled when it is elsewhere. */
+    static final String BUTTON_PARTNER_FLEET = "coop_partner_fleet";
 
     /**
      * R2: button id for one guest's Kick row.
@@ -467,6 +469,7 @@ public class CoopSessionIntel extends BaseIntelPlugin {
 
         renderPlayers(info, value, highlight, gray);
         renderPauseRelease(info, highlight, gray);
+        renderPartnerFleet(info, gray);
         renderLink(info, value, highlight, gray);
         renderPeer(info, value, gray);
         renderReachability(info, value, highlight);
@@ -554,6 +557,43 @@ public class CoopSessionIntel extends BaseIntelPlugin {
         info.addPara(CoopUiLang.tr(
                         "Use it when the other player is gone or stuck on a screen and the world will not run.",
                         "Нажмите, если напарник пропал или завис на экране, а мир не идёт."),
+                3f, gray);
+    }
+
+    /**
+     * R6.4: the native fleet-info cards for the partner's mirror, next to the pause and Kick controls
+     * because that is the block a player already goes to for "something about the other side".
+     *
+     * <p>Drawn whenever a session is live and disabled when the mirror is not in this system: a row
+     * that vanishes on a system jump reads as a bug, while a greyed row plus the same line the hotkey
+     * posts is an answer. The card itself is the engine's own fleet view
+     * ({@code VisualPanelAPI.showFleetInfo}), so it cannot start a battle.
+     */
+    private void renderPartnerFleet(TooltipMakerAPI info, Color gray) {
+        if (!CoopSessionIntelFeed.isPartnerFleetButtonShown()) {
+            return;
+        }
+        boolean available = CoopSessionIntelFeed.isPartnerFleetInfoAvailable();
+        try {
+            com.fs.starfarer.api.ui.ButtonAPI button = info.addButton(
+                    CoopUiLang.tr("Partner's Fleet", "Флот напарника"), BUTTON_PARTNER_FLEET,
+                    240f, 24f, 6f);
+            if (button != null) {
+                button.setEnabled(available);
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            logRenderFailureOnce(ex);
+            return;
+        }
+        if (!available) {
+            info.addPara(CoopPartnerFleetCards.noFleetLine(), 3f, gray);
+            return;
+        }
+        info.addPara(CoopUiLang.tr(
+                        "Native cards: hull, weapons, hullmods and CR. Nothing is bought and no battle"
+                                + " starts.",
+                        "Нативные карточки: корпус, оружие, моды и CR. Ничего не покупается, бой не"
+                                + " начинается."),
                 3f, gray);
     }
 
@@ -674,6 +714,10 @@ public class CoopSessionIntel extends BaseIntelPlugin {
             if (ui != null) {
                 ui.updateUIForItem(this);
             }
+        } else if (BUTTON_PARTNER_FLEET.equals(buttonId)) {
+            // R6.4: the pump opens the engine's fleet cards and posts the feed line when the mirror is
+            // not here; the page itself is unchanged either way, so no re-render is needed.
+            CoopSessionIntelFeed.requestShowPartnerFleetInfo();
         } else if (buttonId instanceof KickButton kick) {
             // The pump answers whether the guest was actually dropped. Either way the page is
             // re-rendered: on a success the row is gone, and on a refusal the row is still there,

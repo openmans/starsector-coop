@@ -122,7 +122,10 @@ public final class CoopRosterCache {
                     // ...and the fit (2026-11-29): recombining must not strip what the roster carried.
                     member.weapons(), member.fluxVents(), member.fluxCaps(),
                     // ...nor the ordinary hullmods (R6.2), for exactly the same reason.
-                    member.hullModIds()));
+                    member.hullModIds(),
+                    // ...nor the firing groups (R6.3): same reason again, and the tick cannot carry
+                    // them — they are roster structure, not per-ship state.
+                    member.weaponGroups()));
         }
         return out;
     }

@@ -114,6 +114,18 @@ public final class CoopDialogSpectatorNativeState {
         }
     }
 
+    /** The label of the optional second option a native station window carries (R6.4). */
+    public static String partnerFleetOptionLabel() {
+        return CoopUiLang.tr("Show Partner's Fleet", "Показать флот напарника");
+    }
+
+    /**
+     * The id of the optional second option a native station window carries (R6.4). Deliberately
+     * distinct from the close id, because the wrapper answers the two differently and never forwards
+     * either to the vanilla plugin.
+     */
+    public static final String OPTION_PARTNER_FLEET_ID = "spectator.option.partnerfleet";
+
     private CoopDialogSpectatorNativeState() {
     }
 
@@ -160,23 +172,52 @@ public final class CoopDialogSpectatorNativeState {
      */
     public static boolean enforceReadOnlyOptions(OptionPanelAPI options, InteractionDialogAPI dialog,
                                                  int shownOptionCount, String closeLabel) {
+        return enforceReadOnlyOptions(options, dialog, shownOptionCount, closeLabel, false);
+    }
+
+    /**
+     * As above, with the R6.4 optional "Show Partner's Fleet" row.
+     *
+     * <p>The second option is still ours: pressing it runs a pump callback that closes this window and
+     * opens the partner's cards, and it is never forwarded to the vanilla plugin. It exists only while
+     * the pump says a partner mirror is actually in this system, so the window never offers a row that
+     * would do nothing.
+     *
+     * @param withPartnerFleet whether the partner-fleet option belongs on the panel this frame
+     */
+    public static boolean enforceReadOnlyOptions(OptionPanelAPI options, InteractionDialogAPI dialog,
+                                                 int shownOptionCount, String closeLabel,
+                                                 boolean withPartnerFleet) {
         if (options == null) {
             return false;
         }
         String label = closeLabel == null || closeLabel.isBlank()
                 ? CoopDialogSpectatorPlugin.closeOptionLabel() : closeLabel;
+        int expected = withPartnerFleet ? 2 : 1;
         boolean hasClose;
         try {
             hasClose = options.hasOption(CoopDialogSpectatorPlugin.OPTION_CLOSE_ID);
         } catch (Throwable ex) {
             hasClose = false;
         }
-        if (hasClose && shownOptionCount == 1) {
+        boolean hasPartnerFleet = true;
+        if (withPartnerFleet) {
+            try {
+                hasPartnerFleet = options.hasOption(OPTION_PARTNER_FLEET_ID);
+            } catch (Throwable ex) {
+                hasPartnerFleet = false;
+            }
+        }
+        if (hasClose && hasPartnerFleet && shownOptionCount == expected) {
             armEscape(dialog, label);
             return false;
         }
         try {
             options.clearOptions();
+            if (withPartnerFleet) {
+                options.addOption(partnerFleetOptionLabel(), OPTION_PARTNER_FLEET_ID);
+                options.setEnabled(OPTION_PARTNER_FLEET_ID, true);
+            }
             options.addOption(label, CoopDialogSpectatorPlugin.OPTION_CLOSE_ID);
             options.setEnabled(CoopDialogSpectatorPlugin.OPTION_CLOSE_ID, true);
         } catch (Throwable ex) {

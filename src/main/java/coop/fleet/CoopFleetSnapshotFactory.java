@@ -12,6 +12,8 @@ import com.fs.starfarer.api.combat.ShipVariantAPI;
 import com.fs.starfarer.api.fleet.FleetMemberAPI;
 import com.fs.starfarer.api.impl.campaign.ids.Tags;
 import com.fs.starfarer.api.loading.HullModSpecAPI;
+import com.fs.starfarer.api.loading.WeaponGroupSpec;
+import com.fs.starfarer.api.loading.WeaponGroupType;
 import coop.campaign.CoopAllyToggleAbility;
 import coop.util.CoopLog;
 import org.lwjgl.util.vector.Vector2f;
@@ -381,6 +383,13 @@ public final class CoopFleetSnapshotFactory {
         List<String> hullModIds = withOfficers
                 ? captureHullModIds(variant, dmodIds, sModIds, sModdedBuiltInIds)
                 : List.of();
+        // R6.3: the firing groups ride the same full-fidelity switch. Weapons travel (R6.2's
+        // predecessor) but the slot → group → autofire binding does not, so without this the guest
+        // rebuilds its own layout from the same slots and the owner's selectedGroup/autofireMask land
+        // on different weapons.
+        List<CoopFleetSnapshot.WeaponGroup> weaponGroups = withOfficers
+                ? captureWeaponGroups(variant)
+                : List.of();
 
         return new CoopFleetSnapshot.Member(
                 member.getId(),
@@ -403,7 +412,48 @@ public final class CoopFleetSnapshotFactory {
                 weapons,
                 fluxVents,
                 fluxCaps,
-                hullModIds);
+                hullModIds,
+                weaponGroups);
+    }
+
+    /**
+     * The owner's firing groups (R6.3): every entry of {@code variant.getWeaponGroups()}, in list
+     * order — that order <em>is</em> the group index, so it is never sorted or filtered beyond the
+     * broken entries. A null spec is skipped, a spec whose type cannot be read is skipped, and a
+     * group with no slots is <b>kept</b>: it still occupies an index, and dropping it here would
+     * renumber every group after it on the receiver.
+     *
+     * <p>Best-effort like every other per-member read: a variant that cannot report its groups
+     * replicates as a ship whose layout the engine regenerates, rather than costing the roster a
+     * member. Empty means "not captured", never "no groups": the engine autogenerates groups for a
+     * variant that has none, so the two are the same to the receiver anyway.
+     */
+    static List<CoopFleetSnapshot.WeaponGroup> captureWeaponGroups(ShipVariantAPI variant) {
+        if (variant == null) {
+            return List.of();
+        }
+        try {
+            List<WeaponGroupSpec> specs = variant.getWeaponGroups();
+            if (specs == null || specs.isEmpty()) {
+                return List.of();
+            }
+            List<CoopFleetSnapshot.WeaponGroup> groups = new ArrayList<>(specs.size());
+            for (WeaponGroupSpec spec : specs) {
+                if (spec == null) {
+                    continue;
+                }
+                WeaponGroupType type = spec.getType();
+                List<String> slotIds = spec.getSlots() == null
+                        ? List.of() : new ArrayList<>(spec.getSlots());
+                groups.add(new CoopFleetSnapshot.WeaponGroup(
+                        type == null ? WeaponGroupType.LINKED.name() : type.name(),
+                        spec.isAutofireOnByDefault(),
+                        slotIds));
+            }
+            return groups;
+        } catch (RuntimeException | LinkageError ex) {
+            return List.of();
+        }
     }
 
     /**

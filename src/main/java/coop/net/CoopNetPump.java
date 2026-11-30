@@ -63,6 +63,7 @@ import coop.time.CoopSharedPauseCoordinator;
 import coop.time.CoopTimeLock;
 import coop.ui.CoopIntelPages;
 import coop.ui.CoopCampaignNotice;
+import coop.ui.CoopFeed;
 import coop.ui.CoopHudState;
 import coop.ui.CoopSessionStatus;
 import coop.ui.CoopUiLang;
@@ -642,6 +643,13 @@ public class CoopNetPump implements EveryFrameScript {
     /** Baldur's Gate 3-style live dialog spectator window (auto-pulls partner into Host/Guest dialogs). */
     private final coop.ui.CoopDialogController dialogSpectatorDialogs =
             new coop.ui.CoopDialogController("dialogSpectator", this::nowMillis);
+    /**
+     * R6.4: the partner fleet cards window. A controller rather than a direct
+     * {@code showInteractionDialog} because the observer's own window has to be torn down first and
+     * the engine may refuse the new dialog for a frame while it does.
+     */
+    private final coop.ui.CoopDialogController partnerFleetCardsDialogs =
+            new coop.ui.CoopDialogController("partnerFleetCards", this::nowMillis);
     private final coop.ui.CoopDialogSpectatorState dialogSpectatorState =
             new coop.ui.CoopDialogSpectatorState();
     private Object localSpectatedDialogRef;
@@ -1328,6 +1336,9 @@ public class CoopNetPump implements EveryFrameScript {
         // read live, like the Players list, because a button that is one frame stale is a button the
         // player presses for nothing.
         this.intelFeed.setPauseReleaseHook(this::isPauseHeldByPartner, this::releasePartnerPause);
+        // R6.4: the "Partner's Fleet" row. Availability is read live (a mirror that jumped away must
+        // grey the button on the same frame), and the press is the same entry point as F9.
+        this.intelFeed.setPartnerFleetHook(this::isPartnerFleetInfoAvailable, this::showPartnerFleetInfo);
         this.sessionState.setMaxGuests(this.service.peerCapacity());
         coop.ui.CoopSessionIntelFeed.install(this.intelFeed);
         // Phase 28: same static-handle argument. The options page is constructed by the intel screen
@@ -4219,6 +4230,7 @@ public class CoopNetPump implements EveryFrameScript {
         t = profiler.split(SECTION_CFG_MEMORY_FLAGS, t);
         pollConnectMenuHotkey();
         pollDialogRejoinHotkey();
+        pollPartnerFleetHotkey();
         service.flushOutbound();
         // net-fix-7: before the producers below tick, so a snapshot the queue cap threw away is
         // re-sent on this frame rather than the next one.
@@ -4728,6 +4740,12 @@ public class CoopNetPump implements EveryFrameScript {
 
     private boolean connectMenuKeyWasDown;
     private boolean dialogRejoinKeyWasDown;
+    /** R6.4: F9's edge state, and the once-per-session line that teaches the key. */
+    private boolean partnerFleetKeyWasDown;
+    private boolean partnerFleetHotkeyHintPosted;
+    /** Last answer of {@link #isPartnerFleetInfoAvailable()} and when it was computed. */
+    private boolean partnerFleetAvailable;
+    private long partnerFleetAvailableAtMillis;
 
     /**
      * Polls {@code F6} (edge-triggered) inside the campaign as a fallback to reopen a minimized
@@ -12270,6 +12288,272 @@ public class CoopNetPump implements EveryFrameScript {
         return null;
     }
 
+    // ---- R6.4: native fleet cards for the partner's mirror ---------------------------------------
+
+    /** Feed colour for the cards' confirmations and refusals; the same cyan the UI uses for targets. */
+    private static final java.awt.Color PARTNER_FLEET_FEED_COLOR = new java.awt.Color(130, 225, 255);
+
+    /**
+     * R6.4: opens the engine's own fleet-info cards for the partner's mirror fleet.
+     *
+     * <p><b>What it is.</b> {@code VisualPanelAPI.showFleetInfo(title, fleet, caption, null)} — the
+     * passive card view vanilla uses when a player inspects a fleet. The overload without a
+     * {@code FleetEncounterContextPlugin} does not create a battle, unlike
+     * {@code FleetInteractionDialogPluginImpl}, whose {@code init()} forms a {@code BattleAPI} and
+     * pulls nearby fleets in. Everything the roster replicates (fits, hullmods, weapon groups, CR)
+     * is therefore what the cards show.
+     *
+     * <p><b>Three entry points, one method.</b> The Intel page's "Partner's Fleet" button, the F9
+     * polling below, and the "Show Partner's Fleet" option of the native station observer all land
+     * here. When the observer window is the one on screen it is closed first and the cards are opened
+     * through {@link #partnerFleetCardsDialogs}, which retries until the engine releases the dialog
+     * slot.
+     *
+     * <p><b>Nothing to show is a feed line, not an exception.</b> No live session, no player fleet,
+     * or no mirror in this system posts
+     * {@link coop.ui.CoopPartnerFleetCards#noFleetLine()} and answers false.
+     *
+     * @return true when the cards were put on screen or queued behind the engine's dialog slot
+     */
+    public boolean showPartnerFleetInfo() {
+        try {
+            if (!isGameplaySessionActive()) {
+                return false;
+            }
+            SectorAPI sector = Global.getSector();
+            CampaignUIAPI ui = sector == null ? null : sector.getCampaignUI();
+            if (ui == null) {
+                return false;
+            }
+            coop.ui.CoopPartnerFleetCards.Candidate target = coop.ui.CoopPartnerFleetCards.pick(
+                    partnerFleetCandidates(sector), sessionState.remotePlayerId());
+            if (target == null) {
+                CoopFeed.post(coop.ui.CoopPartnerFleetCards.noFleetLine(), PARTNER_FLEET_FEED_COLOR,
+                        CoopFeed.Severity.IMPORTANT);
+                notePartnerFleetFirstUse();
+                return false;
+            }
+            // A window can only be in the way when it is our own read-only observer: F9 and the Intel
+            // button are both unreachable while a dialog owns the screen. Closing it is safe — it has
+            // no pending action, and its own option set is rebuilt from our read-only shell.
+            if (ui.isShowingDialog()) {
+                com.fs.starfarer.api.campaign.InteractionDialogAPI open = ui.getCurrentInteractionDialog();
+                if (open == null || nativeWatchDialog == null || open.getPlugin() != nativeWatchDialog) {
+                    CoopFeed.post(CoopUiLang.tr(
+                                    "Close the open window first — the partner's fleet cards open on the"
+                                            + " campaign map.",
+                                    "Сначала закройте открытое окно — карточки флота напарника"
+                                            + " открываются на карте."),
+                            PARTNER_FLEET_FEED_COLOR, CoopFeed.Severity.IMPORTANT);
+                    return false;
+                }
+                coop.ui.CoopDialogSpectatorNativePlugin watcher = nativeWatchDialog;
+                nativeWatchDialog = null;
+                watcher.close();
+            }
+            CampaignFleetAPI fleet = (CampaignFleetAPI) target.fleet();
+            coop.ui.CoopPartnerFleetInfoDialogPlugin plugin =
+                    new coop.ui.CoopPartnerFleetInfoDialogPlugin(
+                            coop.ui.CoopPartnerFleetCards.title(target), fleet,
+                            coop.ui.CoopPartnerFleetCards.caption(target),
+                            this::forgetPartnerFleetCardsWindow);
+            boolean shown = false;
+            try {
+                shown = ui.showInteractionDialog(plugin, fleet);
+            } catch (RuntimeException | LinkageError ex) {
+                CoopLog.warn(CoopNetPump.class, "Coop could not open the partner fleet cards", ex);
+            }
+            if (!shown) {
+                // The engine is still tearing the observation window down; the controller retries on
+                // its own cadence and is what makes this work on the frame after a close.
+                partnerFleetCardsDialogs.request(plugin);
+                partnerFleetCardsDialogs.tick();
+            }
+            notePartnerFleetFirstUse();
+            CoopLog.info(CoopNetPump.class, "Coop opened the partner fleet cards for "
+                    + coop.ui.CoopPartnerFleetCards.describe(target) + " shown=" + shown);
+            return true;
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop failed to open the partner fleet cards", ex);
+            return false;
+        }
+    }
+
+    /**
+     * Whether {@link #showPartnerFleetInfo()} would open a card right now: a live session and a
+     * partner mirror standing in the local player's location.
+     *
+     * <p>Cached for {@link #PARTNER_FLEET_AVAILABILITY_TTL_MILLIS} because the native observer asks
+     * once per frame for its option panel, and each answer walks the location's fleet list and copies
+     * rosters. A quarter-second staleness cannot be seen: the mirror crosses a system boundary once
+     * every few minutes.
+     */
+    public boolean isPartnerFleetInfoAvailable() {
+        long now = clockMillis.getAsLong();
+        if (partnerFleetAvailableAtMillis != 0L && now >= partnerFleetAvailableAtMillis
+                && now - partnerFleetAvailableAtMillis < PARTNER_FLEET_AVAILABILITY_TTL_MILLIS) {
+            return partnerFleetAvailable;
+        }
+        boolean value = false;
+        try {
+            if (isGameplaySessionActive()) {
+                value = coop.ui.CoopPartnerFleetCards.pick(partnerFleetCandidates(Global.getSector()),
+                        sessionState.remotePlayerId()) != null;
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            value = false;
+        }
+        partnerFleetAvailable = value;
+        partnerFleetAvailableAtMillis = now;
+        return value;
+    }
+
+    /** How long {@link #isPartnerFleetInfoAvailable()} may answer from the last scan. */
+    private static final long PARTNER_FLEET_AVAILABILITY_TTL_MILLIS = 500L;
+
+    /**
+     * The cards window closed — by the player, by Escape, or because the mirror died. Dropping the
+     * controller's request here is what stops it from reopening a window the player just dismissed.
+     */
+    private void forgetPartnerFleetCardsWindow() {
+        partnerFleetCardsDialogs.close();
+    }
+
+    /**
+     * Every mirror this client knows about, as the cards' choice needs it: the session's partners in
+     * the remote one's own order, each resolved to the fleet at its current position.
+     *
+     * <p>A mirror in another system is included on purpose (with {@code inCurrentLocation} false) so
+     * the caller can tell "the partner exists but is elsewhere" from "no mirror has arrived yet" —
+     * both end in the same feed line, but only the first is worth the diagnostic log.
+     */
+    private java.util.List<coop.ui.CoopPartnerFleetCards.Candidate> partnerFleetCandidates(SectorAPI sector) {
+        java.util.List<coop.ui.CoopPartnerFleetCards.Candidate> out = new java.util.ArrayList<>();
+        CampaignFleetAPI player = sector == null ? null : sector.getPlayerFleet();
+        com.fs.starfarer.api.campaign.LocationAPI here =
+                player == null ? null : player.getContainingLocation();
+        for (String playerId : partnerPlayerIds()) {
+            CampaignFleetAPI fleet = findPartnerMirrorFleet(playerId);
+            if (fleet == null) {
+                fleet = partnerMirrorElsewhere(playerId);
+            }
+            if (fleet == null) {
+                continue;
+            }
+            boolean inHere = false;
+            int members = 0;
+            float x = 0f;
+            float y = 0f;
+            String systemName = "";
+            try {
+                com.fs.starfarer.api.campaign.LocationAPI location = fleet.getContainingLocation();
+                inHere = here != null && location == here;
+                if (location != null && location.getName() != null) {
+                    systemName = location.getName();
+                }
+                if (fleet.getFleetData() != null) {
+                    members = fleet.getFleetData().getMembersListCopy().size();
+                }
+                org.lwjgl.util.vector.Vector2f position = fleet.getLocation();
+                if (position != null) {
+                    x = position.x;
+                    y = position.y;
+                }
+            } catch (RuntimeException | LinkageError ex) {
+                // A mirror that cannot answer for itself is not worth aborting the card lookup over;
+                // it simply arrives with a zero position and no roster.
+            }
+            out.add(new coop.ui.CoopPartnerFleetCards.Candidate(playerId, displayNameForPeer(playerId),
+                    fleet, members, systemName, x, y, inHere));
+        }
+        return out;
+    }
+
+    /** The session's partners, remote one first; a host with several guests lists every guest once. */
+    private java.util.List<String> partnerPlayerIds() {
+        java.util.List<String> ids = new java.util.ArrayList<>();
+        String remote = sessionState.remotePlayerId();
+        if (remote != null && !remote.isBlank()) {
+            ids.add(remote);
+        }
+        try {
+            if (service.role() == CoopConnectionRole.HOST) {
+                for (String guestId : sessionState.guestIds()) {
+                    if (guestId != null && !guestId.isBlank() && !ids.contains(guestId)) {
+                        ids.add(guestId);
+                    }
+                }
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // The local side's own id is still in the list; a guest table that cannot be read costs
+            // the extra players' cards, not the partner's.
+        }
+        return ids;
+    }
+
+    /**
+     * The player's mirror wherever it is, without a location scan: used only to report "elsewhere"
+     * for a mirror {@link #findPartnerMirrorFleet} did not find in this system.
+     */
+    private CampaignFleetAPI partnerMirrorElsewhere(String playerId) {
+        try {
+            CoopFleetMirror mirror = playerId == null || playerId.equals(sessionState.remotePlayerId())
+                    ? fleetMirror : extraPlayerMirrors.get(playerId);
+            CampaignFleetAPI live = mirror == null ? null : mirror.mirrorFleetOrNull();
+            return live != null && live.isAlive() ? live : null;
+        } catch (RuntimeException | LinkageError ex) {
+            return null;
+        }
+    }
+
+    /**
+     * The one-time feed line that teaches F9. Posted on the first press of the key or the first
+     * successful open from any entry point, because the help list is the only other place the key is
+     * written down and a player who has just used it is the one who will remember it.
+     */
+    private void notePartnerFleetFirstUse() {
+        if (partnerFleetHotkeyHintPosted) {
+            return;
+        }
+        partnerFleetHotkeyHintPosted = true;
+        CoopFeed.post(CoopUiLang.tr(
+                        "F9 - the partner's fleet as the game's own cards (hull, weapons, mods, CR);"
+                                + " nothing is bought and no battle starts.",
+                        "F9 - флот напарника родными карточками игры (корпус, оружие, моды, CR);"
+                                + " ничего не покупается, бой не начинается."),
+                PARTNER_FLEET_FEED_COLOR, CoopFeed.Severity.IMPORTANT);
+    }
+
+    /**
+     * R6.4: F9. Polled rather than installed as a {@code CampaignInputListener} for the same reason
+     * F7 is: the key is not an engine-bindable control, and the poll is skipped whenever a dialog or
+     * menu owns the screen, which is exactly when a new interaction dialog cannot open anyway.
+     * Edge-triggered so a held key opens one card window, not sixty a second.
+     */
+    private void pollPartnerFleetHotkey() {
+        try {
+            if (!org.lwjgl.input.Keyboard.isCreated()) {
+                return;
+            }
+            boolean down = org.lwjgl.input.Keyboard.isKeyDown(org.lwjgl.input.Keyboard.KEY_F9);
+            boolean pressed = down && !partnerFleetKeyWasDown;
+            partnerFleetKeyWasDown = down;
+            if (!pressed || !isGameplaySessionActive()) {
+                return;
+            }
+            SectorAPI sector = Global.getSector();
+            if (sector == null || sector.getCampaignUI() == null) {
+                return;
+            }
+            if (sector.getCampaignUI().isShowingDialog() || sector.getCampaignUI().isShowingMenu()) {
+                return;
+            }
+            showPartnerFleetInfo();
+        } catch (Throwable ignored) {
+            // Headless tests or LWJGL unavailable.
+        }
+    }
+
     /** Bidirectional in-game co-op text chat message (host relays to other guests). */
     private void handleChatMsg(CoopMessages.Message message) {
         if (droppedBeforeTheSession(message.type())) {
@@ -13306,6 +13590,7 @@ public class CoopNetPump implements EveryFrameScript {
     private void tickCommsDialogs() {
         chatDialogs.tick();
         tradeDialogs.tick();
+        partnerFleetCardsDialogs.tick();
         tickLiveCombatCampaign();
     }
 
@@ -13732,6 +14017,10 @@ public class CoopNetPump implements EveryFrameScript {
             if (tradeDialogs.isRequested()) {
                 tradeDialogs.close();
             }
+            // R6.4: a card window must not outlive the campaign map it is drawn over.
+            if (partnerFleetCardsDialogs.isRequested()) {
+                partnerFleetCardsDialogs.close();
+            }
             CampaignFleetAPI localPlayerFleet = sector.getPlayerFleet();
             com.fs.starfarer.api.campaign.LocationAPI loc =
                     localPlayerFleet == null ? null : localPlayerFleet.getContainingLocation();
@@ -13894,6 +14183,12 @@ public class CoopNetPump implements EveryFrameScript {
     }
 
     private boolean dialogSpectatorMayRequest() {
+        // R6.4: the partner fleet cards replace the observer window they were opened from. Without
+        // this gate the spectator's auto-pull would reopen its window on the very next frame and the
+        // two would spend the session swapping the dialog slot.
+        if (partnerFleetCardsDialogs.isRequested()) {
+            return false;
+        }
         return coop.ui.CoopDialogArbiter.mayRequest(coop.ui.CoopDialogArbiter.DIALOG_SPECTATOR,
                 reconnectDialogs.isRequested() ? coop.ui.CoopDialogArbiter.RECONNECT : null,
                 desyncDialogs.isRequested() ? coop.ui.CoopDialogArbiter.DESYNC : null,
@@ -14185,7 +14480,9 @@ public class CoopNetPump implements EveryFrameScript {
                 remote.dialogId(),
                 remote.speakerName(),
                 this::dialogSpectatorPartnerPresent,
-                this::forgetNativeWatchDialog);
+                this::forgetNativeWatchDialog,
+                this::isPartnerFleetInfoAvailable,
+                this::showPartnerFleetInfo);
         try {
             dialog.setPlugin(wrapper);
         } catch (RuntimeException | LinkageError ex) {

@@ -44,16 +44,19 @@ final class CoopInflationLatch {
      * (2026-11-29): the inflater autofits weapons too, and a replay that dropped them would strip the
      * fit off every replayed member on the way to the mirror. The ordinary hullmods ride along for the
      * same reason (R6.2): {@code DefaultFleetInflater} autofits hullmods as part of the same pass.
+     * The firing groups ride along too (R6.3): the inflater autofits onto its own variant, and a replay
+     * that dropped the owner's layout would hand the guest group indices that name other weapons.
      */
     record Fitted(String hullId, String variantId, String dmodIds, String sModIds,
                   String sModdedBuiltInIds,
                   List<CoopFleetSnapshot.WeaponSlot> weapons, int fluxVents, int fluxCaps,
-                  List<String> hullModIds) {
+                  List<String> hullModIds, List<CoopFleetSnapshot.WeaponGroup> weaponGroups) {
 
         static Fitted of(CoopFleetSnapshot.Member member) {
             return new Fitted(member.hullId(), member.variantId(), member.dmodIds(),
                     member.sModIds(), member.sModdedBuiltInIds(),
-                    member.weapons(), member.fluxVents(), member.fluxCaps(), member.hullModIds());
+                    member.weapons(), member.fluxVents(), member.fluxCaps(), member.hullModIds(),
+                    member.weaponGroups());
         }
 
         boolean matches(CoopFleetSnapshot.Member member) {
@@ -65,7 +68,8 @@ final class CoopInflationLatch {
                     && weapons.equals(member.weapons())
                     && fluxVents == member.fluxVents()
                     && fluxCaps == member.fluxCaps()
-                    && hullModIds.equals(member.hullModIds());
+                    && hullModIds.equals(member.hullModIds())
+                    && weaponGroups.equals(member.weaponGroups());
         }
 
         /** The same member, wearing the latched fit instead of the freshly-read (stripped) one. */
@@ -78,7 +82,7 @@ final class CoopInflationLatch {
                     member.mothballed(),
                     // Live state for the same reason; inflation does not touch the officer.
                     member.captainLevel(), member.captainPersonality(), member.captainSkills(),
-                    weapons, fluxVents, fluxCaps, hullModIds);
+                    weapons, fluxVents, fluxCaps, hullModIds, weaponGroups);
         }
     }
 

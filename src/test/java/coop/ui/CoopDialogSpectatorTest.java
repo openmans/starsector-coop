@@ -570,6 +570,47 @@ class CoopDialogSpectatorTest {
     }
 
     @Test
+    void thePartnerFleetOptionIsAddedOnlyWhenTheMirrorIsHereAndNeverForwarded() {
+        CoopUiLang.setRussian(true);
+        FakeOptionPanel panel = new FakeOptionPanel();
+        java.util.concurrent.atomic.AtomicInteger dismisses = new java.util.concurrent.atomic.AtomicInteger();
+        InteractionDialogAPI dialog = fakeNativeDialog(panel, dismisses);
+        RecordingPlugin vanilla = new RecordingPlugin();
+        java.util.concurrent.atomic.AtomicInteger presses = new java.util.concurrent.atomic.AtomicInteger();
+
+        CoopDialogSpectatorNativePlugin wrapper = new CoopDialogSpectatorNativePlugin(
+                vanilla, dialog, new CoopDialogSpectatorState(), "dlg-partner", "Артур",
+                () -> true, null, () -> true, presses::incrementAndGet);
+
+        assertEquals(List.of(CoopDialogSpectatorNativeState.OPTION_PARTNER_FLEET_ID,
+                        CoopDialogSpectatorPlugin.OPTION_CLOSE_ID), panel.optionIds,
+                "the R6.4 row sits next to Close and nothing vanilla survives");
+        assertEquals(List.of(CoopDialogSpectatorPlugin.OPTION_CLOSE_ID), panel.escapeOptionIds,
+                "Escape still goes through Close, never through the cards");
+
+        wrapper.optionSelected("Показать флот напарника",
+                CoopDialogSpectatorNativeState.OPTION_PARTNER_FLEET_ID);
+
+        assertEquals(1, presses.get(), "the press reaches the pump's opener");
+        assertEquals(0, vanilla.optionSelections, "the vanilla plugin never sees the option");
+        assertEquals(0, dismisses.get(), "the window stays up unless the pump closes it");
+    }
+
+    @Test
+    void withoutAPartnerMirrorTheNativeWindowIsCloseOnlyAgain() {
+        FakeOptionPanel panel = new FakeOptionPanel();
+        java.util.concurrent.atomic.AtomicInteger dismisses = new java.util.concurrent.atomic.AtomicInteger();
+        RecordingPlugin vanilla = new RecordingPlugin();
+
+        new CoopDialogSpectatorNativePlugin(vanilla, fakeNativeDialog(panel, dismisses),
+                new CoopDialogSpectatorState(), "dlg-partner", "Artur", () -> true, null,
+                () -> false, () -> { });
+
+        assertEquals(List.of(CoopDialogSpectatorPlugin.OPTION_CLOSE_ID), panel.optionIds,
+                "no mirror in this system, no cards row");
+    }
+
+    @Test
     void theNativeWindowIsRepairedAfterEveryDelegatedFrame() {
         // The engine rebuilds options in the delegate's own advance(); the wrapper must fix the panel
         // afterwards, every frame — not once at open time.

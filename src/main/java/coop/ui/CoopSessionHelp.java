@@ -57,11 +57,11 @@ public final class CoopSessionHelp {
     public static List<String> items() {
         return List.of(
                 CoopUiLang.tr(
-                        "F7 - host / join: opens the co-op host-or-join dialog (the same lobby as the title screen).",
-                        "F7 - хост / подключение: окно \"хост или подключиться\" (то же лобби, что на титульном экране)."),
+                        "F7 - host / join: opens the co-op host-or-join lobby; F8 - chat: Enter sends, Esc closes.",
+                        "F7 - хост / подключение: лобби \"хост или подключиться\"; F8 - чат: Enter отправляет, Esc закрывает."),
                 CoopUiLang.tr(
-                        "F8 - chat: opens co-op chat; Enter sends, Esc closes.",
-                        "F8 - чат: открывает чат коопа; Enter отправляет, Esc закрывает."),
+                        "F9 - partner's fleet: the game's own ship cards for the other player (hull, weapons, mods, CR); no trade, no battle.",
+                        "F9 - флот напарника: родные карточки кораблей второго игрока (корпус, оружие, моды, CR); без торговли и боя."),
                 CoopUiLang.tr(
                         "F11 - marker: writes a COOP-MARK line into both players' starsector.log. Press it the moment a bug happens.",
                         "F11 - метка: пишет строку COOP-MARK в starsector.log обоих игроков. Жмите сразу в момент бага."),

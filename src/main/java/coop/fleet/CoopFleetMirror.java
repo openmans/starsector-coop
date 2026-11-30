@@ -19,6 +19,8 @@ import com.fs.starfarer.api.fleet.RepairTrackerAPI;
 import com.fs.starfarer.api.impl.campaign.DModManager;
 import com.fs.starfarer.api.impl.campaign.ids.MemFlags;
 import com.fs.starfarer.api.loading.VariantSource;
+import com.fs.starfarer.api.loading.WeaponGroupSpec;
+import com.fs.starfarer.api.loading.WeaponGroupType;
 import coop.debug.CoopOwnFleetProbe;
 import coop.util.CoopDebug;
 import coop.util.CoopFrameProfiler;
@@ -1805,7 +1807,7 @@ public class CoopFleetMirror implements CoopNpcMirror {
      * weapons cleared.
      */
     static boolean carriesStreamedVariantState(CoopFleetSnapshot.Member member) {
-        return member != null && (member.hasFit() || member.hasHullMods());
+        return member != null && (member.hasFit() || member.hasHullMods() || member.hasWeaponGroups());
     }
 
     /**
@@ -1825,6 +1827,10 @@ public class CoopFleetMirror implements CoopNpcMirror {
      *
      * <p><b>The ordinary hullmods go on last (R6.2)</b>, after the slots and the flux distribution,
      * so each is added to the same variant copy the fit produced and nothing later can clear them.
+     *
+     * <p><b>The firing groups go on after those (R6.3)</b>, because a group is a list of slot ids and
+     * the slots have to be filled before a group can be rebuilt against them
+     * ({@link #applyWeaponGroups}).
      */
     static ShipVariantAPI buildFittedVariant(CoopFleetSnapshot.Member member, String creationId,
                                              SettingsAPI settings) {
@@ -1853,6 +1859,7 @@ public class CoopFleetMirror implements CoopNpcMirror {
         }
         applyStreamedFit(variant, member);
         applyPlainHullMods(variant, member.hullModIds(), hullModExists);
+        applyWeaponGroups(variant, member.weaponGroups());
         return variant;
     }
 
@@ -1973,6 +1980,153 @@ public class CoopFleetMirror implements CoopNpcMirror {
             }
         }
         return skipped;
+    }
+
+    /**
+     * Rebuilds the owner's firing groups on a variant copy, <b>index for index</b> (R6.3).
+     *
+     * <p><b>Why a rebuild and not a merge.</b> The clone already carries the stock variant's groups
+     * (the engine generated them, or the variant file named them). Those are exactly the layout that
+     * does not match the owner's, so they are cleared first and the wire's list is written from
+     * scratch. An empty wire list is <em>not</em> "clear everything": it is the pre-R6.3 shape and
+     * means the sender said nothing, so the stock groups are left alone and this method does nothing —
+     * {@code autoGenerateWeaponGroups()} is never called from the mirror, because the clone's own
+     * groups already are the engine's answer.
+     *
+     * <p><b>How the list is cleared.</b> {@code ShipVariantAPI#getWeaponGroups()} returns the
+     * implementation's own backing field — verified on {@code HullVariantSpec} (0.98a-RC8):
+     * {@code getWeaponGroups()} is a plain getter over a {@code java.util.ArrayList} initialised in
+     * every constructor and deep-copied (one {@code WeaponGroupSpec#clone} per entry) by
+     * {@code clone()}. It is mutable, so {@code clear()} empties this variant copy and nothing else;
+     * the clone's groups are its own objects, so the spec store's shared variant is untouched. The
+     * call is still guarded, because a future build could hand out a read-only view: on failure the
+     * stock groups stay and the log names the ship, which is the old behaviour rather than a lost
+     * ship.
+     *
+     * <p><b>Index fidelity, and the one case it cannot have.</b> An empty group cannot be represented:
+     * {@code HullVariantSpec#addWeaponGroup} <em>silently drops</em> a spec with no slots
+     * ({@code return} before the {@code List.add}), and the combat constructor
+     * ({@code com.fs.starfarer.loading.specs.intsuper}) skips every spec whose {@code WeaponGroup} came
+     * out with no weapons — so the engine's own combat group numbering is the numbering of the groups
+     * that actually hold weapons. A group whose slots this install does not carry is therefore dropped
+     * here and called out in the log: its own index is gone either way, and inventing an empty spec
+     * would only put a group on the variant that combat then skips. Everything else lands in wire
+     * order, so when the weapons did arrive, group N is the owner's group N.
+     *
+     * <p>Unknown slot ids are skipped inside a group, not instead of it: one slot this hull does not
+     * have must cost exactly that slot.
+     *
+     * @return how many groups were written, 0 when the member carried none or the list refused the
+     *         clear (nothing was touched in either case)
+     */
+    static int applyWeaponGroups(ShipVariantAPI variant,
+                                 List<CoopFleetSnapshot.WeaponGroup> groups) {
+        if (variant == null || groups == null || groups.isEmpty()) {
+            return 0;
+        }
+        List<WeaponGroupSpec> live;
+        try {
+            live = variant.getWeaponGroups();
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopFleetMirror.class, "Coop mirror could not read the variant's weapon"
+                    + " groups; leaving the stock groups in place", ex);
+            return 0;
+        }
+        if (live == null) {
+            CoopLog.warn(CoopFleetMirror.class, "The variant exposed no weapon-group list at all, so"
+                    + " the owner's layout cannot be rebuilt; keeping the stock groups");
+            return 0;
+        }
+        return rebuildWeaponGroups(variant, live, groups);
+    }
+
+    /** {@link #applyWeaponGroups} against a list the caller has already resolved. */
+    private static int rebuildWeaponGroups(ShipVariantAPI variant, List<WeaponGroupSpec> live,
+                                           List<CoopFleetSnapshot.WeaponGroup> groups) {
+        try {
+            live.clear();
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopFleetMirror.class, "The variant's weapon-group list refused to be"
+                    + " cleared, so the owner's layout cannot be rebuilt and the indices stay"
+                    + " whoever the engine put there; keeping the stock groups", ex);
+            return 0;
+        }
+        int skippedSlots = 0;
+        int droppedGroups = 0;
+        int written = 0;
+        for (int index = 0; index < groups.size(); index++) {
+            CoopFleetSnapshot.WeaponGroup group = groups.get(index);
+            WeaponGroupSpec spec = new WeaponGroupSpec(typeOf(group.type()));
+            spec.setAutofireOnByDefault(group.autofire());
+            for (String slotId : group.slots()) {
+                if (slotHoldsAWeapon(variant, slotId)) {
+                    spec.addSlot(slotId);
+                } else {
+                    skippedSlots++;
+                }
+            }
+            if (spec.getSlots().isEmpty()) {
+                droppedGroups++;
+                continue;
+            }
+            try {
+                variant.addWeaponGroup(spec);
+                written++;
+            } catch (RuntimeException | LinkageError ex) {
+                CoopLog.warn(CoopFleetMirror.class, "Could not add weapon group " + (index + 1)
+                        + " of " + groups.size() + "; the groups after it are renumbered on this"
+                        + " mirror", ex);
+            }
+        }
+        if (skippedSlots > 0 || droppedGroups > 0) {
+            // One line per member, not one per slot: a manifest mismatch would otherwise write a WARN
+            // per unknown slot per rebuild for the life of the fleet.
+            CoopLog.warn(CoopFleetMirror.class, "Coop mirror rebuilt " + written + " firing group(s);"
+                    + " it skipped " + skippedSlots + " slot(s) this hull carries no weapon in and"
+                    + " dropped " + droppedGroups + " group(s) left with no slot. A dropped group is"
+                    + " one the engine could not number in combat either (its weapons are not here),"
+                    + " so the groups after it sit one index lower on this mirror than on the owner.");
+        }
+        return written;
+    }
+
+    /**
+     * The engine enum for a wire type name. An unknown name becomes {@code LINKED} — the engine's own
+     * default for a new group — rather than dropping the group: keeping the index matters more than
+     * the firing order of a group this build cannot name, and dropping it would renumber the rest.
+     */
+    private static WeaponGroupType typeOf(String type) {
+        if (type != null) {
+            try {
+                return WeaponGroupType.valueOf(type);
+            } catch (IllegalArgumentException ignored) {
+                // Fall through: a name this build does not know.
+            }
+        }
+        return WeaponGroupType.LINKED;
+    }
+
+    /**
+     * Whether {@code slotId} is a slot this variant can put in a firing group: one that holds a
+     * mounted weapon, or one the hull spec fills itself. Same rule the listing rebuild uses
+     * ({@code CoopCampaignReplicator#slotHoldsAWeapon}) — {@code getNonBuiltInWeaponSlots} never
+     * captures built-ins, and an Onslaught's TPC group is built-in slots.
+     */
+    private static boolean slotHoldsAWeapon(ShipVariantAPI variant, String slotId) {
+        if (slotId == null || slotId.isEmpty()) {
+            return false;
+        }
+        try {
+            if (variant.getWeaponId(slotId) != null) {
+                return true;
+            }
+            ShipHullSpecAPI hull = variant.getHullSpec();
+            Map<String, String> builtIn = hull == null ? null : hull.getBuiltInWeapons();
+            return builtIn != null && builtIn.containsKey(slotId);
+        } catch (RuntimeException | LinkageError ignored) {
+            // A variant that cannot answer costs this one slot, never the layout.
+            return false;
+        }
     }
 
     /**

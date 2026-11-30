@@ -136,6 +136,17 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
      * ({@link CoopFleetMirror}). An empty list with both counts zero is the pre-fit wire shape and
      * means "nothing to apply": the mirror then keeps the stock variant exactly as before.
      *
+     * <p><b>{@code weaponGroups} (R6.3)</b> is the owner's firing-group layout: which slots fire
+     * together, in which order, whether the group is LINKED or ALTERNATING and whether its autofire
+     * starts on. Weapons and hullmods alone were not enough: the engine builds the slot → group →
+     * autofire binding on each side from the variant, and a guest whose variant grouped its slots
+     * differently read the owner's {@code selectedGroup}/{@code autofireMask} as <em>different
+     * weapons</em> — a Conquest's broadsides merged into one group on one side and split into four
+     * alternating ones on the other. The list order <b>is</b> the group index (index 0 is the
+     * engine's group 1), so it is transmitted verbatim and never sorted; it is structural for
+     * {@link #computeFleetHash} because the mirror rebuilds it only when it builds the member.
+     * Empty is the pre-R6.3 wire shape and means "the engine generated the groups itself".
+     *
      * <p><b>{@code hullModIds} (R6.2)</b> is the ship's <em>ordinary</em> hullmods — every id in
      * {@code variant.getHullMods()} that is not one of the hull's own built-ins and not already
      * carried by {@code dmodIds}/{@code sModIds}/{@code sModdedBuiltInIds}. Those three lists only
@@ -154,7 +165,7 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
                          boolean mothballed,
                          int captainLevel, String captainPersonality, String captainSkills,
                          List<WeaponSlot> weapons, int fluxVents, int fluxCaps,
-                         List<String> hullModIds) {
+                         List<String> hullModIds, List<WeaponGroup> weaponGroups) {
         public Member {
             fleetMemberId = normalize(fleetMemberId);
             hullId = normalize(hullId);
@@ -171,6 +182,30 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
             fluxVents = Math.max(0, fluxVents);
             fluxCaps = Math.max(0, fluxCaps);
             hullModIds = normalizeHullMods(hullModIds);
+            weaponGroups = normalizeWeaponGroups(weaponGroups);
+        }
+
+        /**
+         * The owner's firing-group layout, canonicalised: null groups and groups that named no type
+         * are dropped — neither can be rebuilt on the receiver, and a group with no type would have to
+         * be given a fabricated one to keep its index. Everything else keeps <b>capture order</b>,
+         * because that order <em>is</em> the group index: sorting the list would hand the guest's
+         * {@code selectedGroup} a different group, which is the bug this field exists to fix.
+         *
+         * <p>That is the one place this field differs from {@link #normalizeHullMods}: hullmod order is
+         * not part of any contract, group order is the whole payload.
+         */
+        private static List<WeaponGroup> normalizeWeaponGroups(List<WeaponGroup> groups) {
+            if (groups == null || groups.isEmpty()) {
+                return List.of();
+            }
+            List<WeaponGroup> safe = new ArrayList<>(groups.size());
+            for (WeaponGroup group : groups) {
+                if (group != null && !group.type().isEmpty()) {
+                    safe.add(group);
+                }
+            }
+            return List.copyOf(safe);
         }
 
         /**
@@ -247,6 +282,23 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
                     captainPersonality, captainSkills, weapons, fluxVents, fluxCaps, List.of());
         }
 
+        /**
+         * The R6.2 shape without the firing groups (pre-R6.3). "No groups sent" means "let the engine
+         * generate them", which is exactly what every call site that predates the field wants.
+         */
+        public Member(String fleetMemberId, String hullId, String variantId, String shipName,
+                      String captainName, float cr, float hullFraction,
+                      String dmodIds, String sModIds, String sModdedBuiltInIds,
+                      boolean mothballed,
+                      int captainLevel, String captainPersonality, String captainSkills,
+                      List<WeaponSlot> weapons, int fluxVents, int fluxCaps,
+                      List<String> hullModIds) {
+            this(fleetMemberId, hullId, variantId, shipName, captainName, cr, hullFraction,
+                    dmodIds, sModIds, sModdedBuiltInIds, mothballed, captainLevel,
+                    captainPersonality, captainSkills, weapons, fluxVents, fluxCaps, hullModIds,
+                    List.of());
+        }
+
         /** True when this member carries a combat fit the mirror should lay down. */
         public boolean hasFit() {
             return !weapons.isEmpty() || fluxVents > 0 || fluxCaps > 0;
@@ -255,6 +307,14 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
         /** True when this member carries ordinary hullmods the mirror should add. */
         public boolean hasHullMods() {
             return !hullModIds.isEmpty();
+        }
+
+        /**
+         * True when the owner's firing groups have to be rebuilt on the mirror (R6.3). Empty means
+         * "the sender did not say", and the mirror then leaves the stock variant's groups alone.
+         */
+        public boolean hasWeaponGroups() {
+            return !weaponGroups.isEmpty();
         }
 
         /**
@@ -298,6 +358,41 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
         public WeaponSlot {
             slotId = normalize(slotId);
             weaponId = normalize(weaponId);
+        }
+    }
+
+    /**
+     * One firing group as it travels on the wire (R6.3): the engine's {@code WeaponGroupType} by
+     * <em>name</em> ({@code "LINKED"} or {@code "ALTERNATING"}), whether its autofire starts on, and
+     * the hull slot ids assigned to it, in the owner's order.
+     *
+     * <p>The type is a name rather than the engine enum for the same reason
+     * {@code CoopShipDetail.WeaponGroup} keeps a boolean: this record is a wire DTO, and the codec and
+     * its tests must read it without a game install under them. Keeping the name (and not a boolean)
+     * is what lets the two-value enum stay a two-value enum if the game ever adds a third type: an
+     * unknown name is skipped at apply time instead of being silently mis-encoded here.
+     *
+     * <p>Slots are pruned of blanks and duplicates but <b>not sorted</b> — a group's slot order is the
+     * order the refit screen draws them in, and two spells of one layout must encode identically for
+     * {@link #computeFleetHash} to be stable.
+     */
+    public record WeaponGroup(String type, boolean autofire, List<String> slots) {
+        public WeaponGroup {
+            type = normalize(type).trim().toUpperCase(java.util.Locale.ROOT);
+            slots = normalizeGroupSlots(slots);
+        }
+
+        private static List<String> normalizeGroupSlots(List<String> slots) {
+            if (slots == null || slots.isEmpty()) {
+                return List.of();
+            }
+            List<String> safe = new ArrayList<>(slots.size());
+            for (String slot : slots) {
+                if (slot != null && !slot.isEmpty() && !safe.contains(slot)) {
+                    safe.add(slot);
+                }
+            }
+            return List.copyOf(safe);
         }
     }
 
@@ -402,7 +497,13 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
                     // mirror adds them only when it builds the member, so a refit that did not move
                     // this hash would never reach an already-built mirror. A refit is a rare event,
                     // not per-tick churn. The list is sorted by the record, so this is stable.
-                    .append('|').append(CoopFleetCodec.encodeHullMods(member.hullModIds()));
+                    .append('|').append(CoopFleetCodec.encodeHullMods(member.hullModIds()))
+                    // R6.3: the firing groups are structural for the same reason. They are rebuilt on
+                    // the variant copy the mirror installs, and nothing else ever touches them, so a
+                    // regroup that did not move this hash would reach an already-built mirror never.
+                    // Regrouping is a refit-screen action, not per-second churn. Order is semantic
+                    // here, so the encoding preserves it rather than sorting.
+                    .append('|').append(CoopFleetCodec.encodeWeaponGroups(member.weaponGroups()));
         }
         return CoopChecksum.sha256Text(canonical.toString());
     }
@@ -429,7 +530,10 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
                     .thenComparingInt(Member::fluxCaps)
                     // R6.2, same reason: two ships that differ only by their ordinary hullmods must
                     // not hash in capture order.
-                    .thenComparing(member -> CoopFleetCodec.encodeHullMods(member.hullModIds()));
+                    .thenComparing(member -> CoopFleetCodec.encodeHullMods(member.hullModIds()))
+                    // R6.3, same reason again: two ships that differ only by their firing groups must
+                    // not hash in capture order.
+                    .thenComparing(member -> CoopFleetCodec.encodeWeaponGroups(member.weaponGroups()));
 
     /**
      * The permutation that puts {@code members} into the hash's canonical order: element {@code k} is

@@ -79,6 +79,9 @@ public final class CoopSessionIntelFeed {
     private volatile Runnable dialogSpectatorRejoinOpener;
     private volatile java.util.function.BooleanSupplier pauseReleaseAvailable;
     private volatile java.util.function.BooleanSupplier pauseReleaseAction;
+    /** R6.4: whether the partner's fleet cards can be opened, and the press that opens them. */
+    private volatile java.util.function.BooleanSupplier partnerFleetAvailable;
+    private volatile java.util.function.BooleanSupplier partnerFleetOpener;
 
     /** Wall-clock timestamp plus the line; the display age is derived at snapshot time. */
     private record EventEntry(long atMillis, String line) {
@@ -409,6 +412,61 @@ public final class CoopSessionIntelFeed {
         }
         try {
             return release.getAsBoolean();
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    /**
+     * R6.4: registers the two hooks behind the "Partner's Fleet" button — whether the cards can be
+     * opened at all, and the press that opens them.
+     *
+     * @param available read live, so the button is disabled on the frame the mirror leaves the system
+     * @param opener    the pump's {@code showPartnerFleetInfo}; answers whether cards were opened
+     */
+    public void setPartnerFleetHook(java.util.function.BooleanSupplier available,
+                                    java.util.function.BooleanSupplier opener) {
+        this.partnerFleetAvailable = available;
+        this.partnerFleetOpener = opener;
+    }
+
+    /**
+     * Whether the page should draw the "Partner's Fleet" row at all: a session is live and the pump
+     * installed the hook. Separate from availability because a disabled button is a better answer in
+     * this section than a control that vanishes whenever the partner jumps.
+     */
+    public static boolean isPartnerFleetButtonShown() {
+        CoopSessionIntelFeed feed = active;
+        return feed != null && feed.partnerFleetOpener != null
+                && feed.currentRole() != CoopConnectionRole.NONE;
+    }
+
+    /** Whether pressing that button would open the cards right now (the mirror is in this system). */
+    public static boolean isPartnerFleetInfoAvailable() {
+        CoopSessionIntelFeed feed = active;
+        if (feed == null || feed.currentRole() == CoopConnectionRole.NONE) {
+            return false;
+        }
+        java.util.function.BooleanSupplier check = feed.partnerFleetAvailable;
+        if (check == null) {
+            return false;
+        }
+        try {
+            return check.getAsBoolean();
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    /** Asks the pump to open the partner's fleet cards. False when nothing could be opened. */
+    public static boolean requestShowPartnerFleetInfo() {
+        CoopSessionIntelFeed feed = active;
+        java.util.function.BooleanSupplier opener = feed == null ? null : feed.partnerFleetOpener;
+        if (opener == null) {
+            return false;
+        }
+        try {
+            return opener.getAsBoolean();
         } catch (RuntimeException | LinkageError ex) {
             return false;
         }

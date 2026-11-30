@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.51 (R6.3 + R6.4: the owner's firing groups, and the partner's real ship cards)
+
+- **Firing groups travel with the roster (R6.3).** The mirror used to let the engine build its own
+  groups, so the guest's group numbers 1-5 could fire a different set of weapons than the owner's. The
+  roster now carries each group's type, autofire state and slot list, in order, and the mirror rebuilds
+  them on a clone of the variant so index 1 is the same group on both sides. A group left with no slot
+  the receiving install recognises is dropped - combat has no empty groups - and the groups below it
+  shift up one; that is logged once per ship.
+- **The partner's fleet opens as the game's own ship cards (R6.4).** `VisualPanelAPI.showFleetInfo` (the
+  passive overload, no encounter context) draws the real list with icons, weapons, hullmods and the CR
+  the roster carries. Three ways in: `F9`, a "Partner's Fleet" button on the Coop Session page, and an
+  extra option inside the read-only station watch window. A fleet that is not in your system answers
+  with a feed line instead of doing nothing, and the station window now says that its own ship tab is
+  your fleet, not the partner's.
+- Not visible in those cards: live armour cells, flux and ammo - the mirror is a snapshot carrying hull
+  fraction and CR only. The battle never starts by construction: the encounter overload is never used.
+- Tests: 43 new across the two features, 5 107 total.
+
 ## 0.2.50 (R6.1: watching a partner at a station now shows the real interface)
 
 - **The spectator window is the game's own dialog wherever the engine allows it.** Watching a partner
