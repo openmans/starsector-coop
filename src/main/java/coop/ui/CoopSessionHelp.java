@@ -5,7 +5,7 @@ import java.util.List;
 /**
  * R4: the short in-game reference shown by {@code Intel -> Coop Session -> Help}.
  *
- * <p><b>Why ten lines and not a manual.</b> Every question this answers is one a player asks in the
+ * <p><b>Why a dozen lines and not a manual.</b> Every question this answers is one a player asks in the
  * first ten minutes of a session — which key does what, where the kick control is, which file to
  * attach to a bug report — and every one of them is a dead end in a game with no clipboard: a player
  * cannot copy a paragraph out of the intel screen, so anything longer than a line gets re-typed by
@@ -26,10 +26,11 @@ public final class CoopSessionHelp {
 
     /**
      * The roadmap's floor and ceiling for this list. Held here rather than in a test so the page and
-     * the test agree on what "short" means; a growing list is a decision, not an accident.
+     * the test agree on what "short" means; a growing list is a decision, not an accident. Twelve
+     * since R8 added the two keys/rows a player has to know about (F10 mark, the partner-where row).
      */
     public static final int MIN_ITEMS = 8;
-    public static final int MAX_ITEMS = 10;
+    public static final int MAX_ITEMS = 12;
 
     private CoopSessionHelp() {
     }
@@ -65,6 +66,12 @@ public final class CoopSessionHelp {
                 CoopUiLang.tr(
                         "F11 - marker: writes a COOP-MARK line into both players' starsector.log. Press it the moment a bug happens.",
                         "F11 - метка: пишет строку COOP-MARK в starsector.log обоих игроков. Жмите сразу в момент бага."),
+                CoopUiLang.tr(
+                        "F10 - mark for the partner: the open dialog's target or your course on the map; he gets an arrow and the distance.",
+                        "F10 - метка напарнику: цель открытого диалога или ваш курс на карте; у напарника стрелка и дистанция."),
+                CoopUiLang.tr(
+                        "Row under COOP: where your partner is - Артур · Al Gebbar · 1 240 su, or another system, or no data.",
+                        "Строка под COOP: где напарник - Артур · Al Gebbar · 1 240 su, либо «другая система», либо «нет данных»."),
                 CoopUiLang.tr(
                         "Battle invite: live piloting, or an AI ally and an observer view of the fight.",
                         "Приглашение в бой: живое пилотирование или ИИ-союзник и просмотр боя наблюдателем."),

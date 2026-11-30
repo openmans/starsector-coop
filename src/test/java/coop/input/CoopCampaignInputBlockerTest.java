@@ -187,6 +187,21 @@ class CoopCampaignInputBlockerTest {
         }
     }
 
+    @Test
+    void theMapMarkKeyReachesItsListenerEvenWhileAnInteractionIsBlocked() {
+        CoopCampaignInputBlocker blocker = new CoopCampaignInputBlocker();
+        blocker.setInteractionBlocked(true);
+        RecordingInputEvent f10 = RecordingInputEvent.keyEvent(coop.ui.CoopLinkHud.MAP_MARK_KEY);
+        RecordingInputEvent otherKey = RecordingInputEvent.keyEvent(org.lwjgl.input.Keyboard.KEY_A);
+
+        blocker.processCampaignInputPreCore(List.of(f10.proxy(), otherKey.proxy()));
+
+        assertFalse(f10.consumed,
+                "F10 is how a player points at the dialog they are reading; blocking it disables the"
+                        + " feature exactly when it is wanted");
+        assertTrue(otherKey.consumed, "every other key stays blocked during the interaction");
+    }
+
     private static final class RecordingInputEvent {
         private final String controlName;
         private final boolean activated;

@@ -45,6 +45,14 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
     /** Hotkey to reopen a minimized/closed partner dialog spectator window. */
     public static final int REJOIN_DIALOG_KEY = Keyboard.KEY_F6;
 
+    /**
+     * R8.1: mark a spot for the partner. Chosen because it is the only free function key left on a
+     * stock install - F6 is the spectator rejoin above, F7 host/join, F8 chat, F9 the partner's
+     * fleet cards and F11 the log marker - and it is asserted in {@code CoopSessionHelp} so a
+     * future key cannot be claimed twice.
+     */
+    public static final int MAP_MARK_KEY = Keyboard.KEY_F10;
+
     /** Bounding box of the clickable top-center "Rejoin dialog" HUD pill in UI coordinates. */
     public record PillRect(float x, float y, float w, float h) {
         public boolean contains(float mx, float my) {
@@ -131,6 +139,19 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
      */
     private static final Color STATUS_OK_COLOR = new Color(150, 180, 150);
 
+    /**
+     * R8.2: the "where is my partner" row. A calm blue-white, brighter than the dim status row
+     * because it is the line a player scans for when deciding which way to jump, and distinct from
+     * the notice blue above it so the two are not read as one sentence.
+     */
+    private static final Color PARTNER_WHERE_COLOR = new Color(170, 210, 235);
+
+    /**
+     * R8.1: the partner's mark. The same warm amber the feed line uses for it, so the row and the
+     * feed entry are recognisably the same event - and not the pause amber, which sits two rows up.
+     */
+    private static final Color MAP_MARK_COLOR = new Color(255, 210, 140);
+
     private final CoopNetPump pump;
     /**
      * Phase 28 milestone 3: no longer fixed at install. {@code coop.hudCorner} and
@@ -185,6 +206,18 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
     private java.util.List<String> cachedEconomyLines = java.util.List.of();
     /** Log-once guard for a broken economy read, like {@link #statusFailureLogged}. */
     private static boolean economyFailureLogged;
+
+    /**
+     * R8.2: {@code Артур · Al Gebbar · 1 240 su}, or {@code ""} with no session. Its own row under
+     * the status line, filled from {@code CoopNetPump.partnerWhere()} - which reads the partner's
+     * mirror fleet, already in this engine, and caches its answer for a second.
+     */
+    private String cachedPartnerWhereLine = "";
+    /** R8.1: the partner's latest mark, arrow and distance included; {@code ""} when none is live. */
+    private String cachedMapMarkLine = "";
+    /** Log-once guards for the two R8 rows, like the ones above. */
+    private static boolean partnerWhereFailureLogged;
+    private static boolean mapMarkFailureLogged;
 
     private CoopLinkHud(CoopNetPump pump, CoopHudCorner corner) {
         this.pump = pump;
@@ -330,6 +363,7 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
         if (hiddenByOption
                 || (cachedLine.isEmpty() && cachedStatusLine.isEmpty()
                         && cachedNetFaultLine.isEmpty() && cachedNoticeLine.isEmpty()
+                        && cachedPartnerWhereLine.isEmpty() && cachedMapMarkLine.isEmpty()
                         && cachedEconomyLines.isEmpty())) {
             return;
         }
@@ -367,6 +401,27 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
             HudAnchor statusAnchor = anchor(corner, screenWidth, screenHeight, statusWidth, lineHeight);
             font.draw(cachedStatusLine, statusAnchor.x(),
                     rowY(corner, statusAnchor.y(), lineHeight, row), statusColor());
+            row++;
+        }
+
+        if (!cachedPartnerWhereLine.isEmpty()) {
+            // R8.2: where the partner is, one line, read from their mirror fleet. Directly under the
+            // link readout because it answers the question the COOP row raises ("is he there?" ->
+            // "there, that far away") and it changes slowly enough to be a permanent row.
+            float whereWidth = font.width(cachedPartnerWhereLine);
+            HudAnchor whereAnchor = anchor(corner, screenWidth, screenHeight, whereWidth, lineHeight);
+            font.draw(cachedPartnerWhereLine, whereAnchor.x(),
+                    rowY(corner, whereAnchor.y(), lineHeight, row), PARTNER_WHERE_COLOR);
+            row++;
+        }
+
+        if (!cachedMapMarkLine.isEmpty()) {
+            // R8.1: the partner's mark, with the compass arrow and the distance, for as long as it
+            // lives. Below the "where" row: a mark is a transient event, a position is a state.
+            float markWidth = font.width(cachedMapMarkLine);
+            HudAnchor markAnchor = anchor(corner, screenWidth, screenHeight, markWidth, lineHeight);
+            font.draw(cachedMapMarkLine, markAnchor.x(),
+                    rowY(corner, markAnchor.y(), lineHeight, row), MAP_MARK_COLOR);
             row++;
         }
 
@@ -556,7 +611,39 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
         cachedNoticeLine = CoopHudNotice.current(now);
         cachedVoteBanner = pump.dialogVoteBanner(now);
         cachedRejoinBanner = pump.dialogSpectatorRejoinBanner();
+        refreshPartnerRows(now);
         refreshEconomyPanel(now);
+    }
+
+    /**
+     * R8.1 + R8.2: the "where is my partner" row and the partner's live mark. One {@code catch} each
+     * and one log line each, for the same reason as the status row: a broken read must blank a row,
+     * not trip the render catch that turns the whole HUD off for the session.
+     *
+     * <p>Both come from the pump as data, never as pre-formatted strings, so the separator and the
+     * language stay properties of this HUD tick like every other row's.
+     */
+    private void refreshPartnerRows(long now) {
+        try {
+            cachedPartnerWhereLine = CoopPartnerWhere.format(pump.partnerWhere(), separator);
+        } catch (Throwable ex) {
+            cachedPartnerWhereLine = "";
+            if (!partnerWhereFailureLogged) {
+                partnerWhereFailureLogged = true;
+                CoopLog.warn(CoopLinkHud.class,
+                        "Coop partner-where row could not be read; drawing the HUD without it", ex);
+            }
+        }
+        try {
+            cachedMapMarkLine = CoopMapMarkText.hudLine(pump.partnerMapMark(now), separator);
+        } catch (Throwable ex) {
+            cachedMapMarkLine = "";
+            if (!mapMarkFailureLogged) {
+                mapMarkFailureLogged = true;
+                CoopLog.warn(CoopLinkHud.class,
+                        "Coop map mark row could not be read; drawing the HUD without it", ex);
+            }
+        }
     }
 
     /**
@@ -617,10 +704,20 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
 
     @Override
     public void processCampaignInputPreCore(List<InputEventAPI> events) {
-        if (events == null || disabled || pump == null) {
+        if (events == null || pump == null) {
             return;
         }
         try {
+            // R8.1 first, and before the dialog/menu guard below: the target of an open
+            // interaction dialog is one of the two things a mark can be put on, so a dialog must
+            // not make F10 dead. The key is consumed either way - vanilla has no use for F10 and a
+            // key that also toggled something would be a surprise at the wrong moment.
+            if (consumeMapMarkKey(events)) {
+                return;
+            }
+            if (disabled) {
+                return;
+            }
             SectorAPI sector = Global.getSector();
             CampaignUIAPI ui = sector == null ? null : sector.getCampaignUI();
             if (ui == null || ui.isShowingDialog() || ui.isShowingMenu()) {
@@ -654,6 +751,33 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
 
     @Override
     public void processCampaignInputPreFleetControl(List<InputEventAPI> events) {
+    }
+
+    /**
+     * R8.1: the F10 edge. One press, one mark; consumed whether or not the pump can act on it, so
+     * the key never falls through to whatever the player has bound to F10 in this install.
+     *
+     * <p>Deliberately outside the dialog/menu guard: a press costs the pump one wrapped read of the
+     * dialog target or the course, and a mark is most wanted exactly when a dialog is open.
+     *
+     * @return true when the key was seen and consumed
+     */
+    private boolean consumeMapMarkKey(List<InputEventAPI> events) {
+        for (InputEventAPI ev : events) {
+            if (ev == null || ev.isConsumed()) {
+                continue;
+            }
+            try {
+                if (ev.isKeyDownEvent() && !ev.isRepeat() && ev.getEventValue() == MAP_MARK_KEY) {
+                    ev.consume();
+                    pump.requestPartnerMapMark();
+                    return true;
+                }
+            } catch (RuntimeException | LinkageError ignored) {
+                // An event that cannot describe itself is not this key; keep looking.
+            }
+        }
+        return false;
     }
 
     @Override

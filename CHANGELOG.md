@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.52 (R8.1 + R8.2: point at something, and see where your partner is)
+
+- **F10 shows your partner a spot.** The point is the interaction dialog's target if one is open,
+  otherwise the course you last set on the map, otherwise your own location - the engine exposes no
+  cursor position in map coordinates, and reflection is refused at runtime, so that ladder is the
+  honest maximum. The partner gets a feed line (`Артур отметил: Derinkuyu — Al Gebbar, 1 240 su`) and a
+  HUD line with an ASCII arrow, distance and direction for five minutes. The key passes through the
+  guest input blocker, which otherwise swallows every key while the partner holds an interaction - and
+  that is exactly when a player wants to point at the dialog they are reading.
+- **The HUD says where your partner is**: `Артур · Al Gebbar · 1 240 su`, `Артур · Corvus · другая
+  система`, `Артур · гиперпространство` or `Артур · нет данных`. It reads the existing mirror fleet,
+  so no new traffic, cached for a second.
+- A marker pin on the map itself is not there yet: the intel-marker anchor needs an entity and could
+  not be verified without a client, so version one is the HUD arrow plus the feed line.
+- Tests: 39 new, 5 146 total.
+
 ## 0.2.51 (R6.3 + R6.4: the owner's firing groups, and the partner's real ship cards)
 
 - **Firing groups travel with the roster (R6.3).** The mirror used to let the engine build its own

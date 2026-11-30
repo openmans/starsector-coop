@@ -112,6 +112,12 @@ public class CoopCampaignInputBlocker implements CampaignInputListener {
             // Integer.MAX_VALUE, so the blocker declining the key is a fact rather than a race.
             return false;
         }
+        if (isMapMarkKey(event)) {
+            // F10 asks the partner to look at a spot on the map. It is useless exactly when the
+            // blocker is active (the player is looking at a dialog they want to point at), so the
+            // blocker must decline it for the same reason it declines the chat and marker keys.
+            return false;
+        }
         if (isMarkKey(event)) {
             // The log-marker hotkey is never world input. Both listeners sit at Integer.MAX_VALUE
             // and the engine gives equal priorities no defined order, so "install the marker
@@ -147,6 +153,16 @@ public class CoopCampaignInputBlocker implements CampaignInputListener {
                         && coop.ui.CoopLinkHud.isPointInRejoinPill(event.getX(), event.getY());
             }
             return false;
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+
+    /** True for the coop map-mark hotkey (F10), which must reach its listener in a dialog too. */
+    private boolean isMapMarkKey(InputEventAPI event) {
+        try {
+            return event.isKeyboardEvent() && event.getEventValue() == coop.ui.CoopLinkHud.MAP_MARK_KEY;
         } catch (RuntimeException | LinkageError ex) {
             return false;
         }

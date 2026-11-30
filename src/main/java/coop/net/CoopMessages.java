@@ -440,7 +440,28 @@ public final class CoopMessages {
          * describes a fleet the resume is about to re-describe anyway. A peer built before this type
          * existed cannot name it and drops the frame — no panel, no error.
          */
-        ALLY_ECONOMY
+        ALLY_ECONOMY,
+        /**
+         * R8.1 "mark for the partner": one player &rarr; the other, "look at this spot".
+         * Either direction, once per press of the map-mark key.
+         *
+         * <p>Body: {@code locationId|x|y|label|createdAtMillis|senderName} - one pipe-delimited
+         * string through {@link #bodyMessage}, like the other Phase 12 bodies. Floats are
+         * {@link #wireFloat}-style quoted decimals, {@code createdAtMillis} is the <em>sender's</em>
+         * wall clock (the receiver never compares it with its own), and {@code label} is free text
+         * truncated to {@link #MAP_MARK_MAX_LABEL} characters by
+         * {@link #mapMarkBody}. Only positions are carried; no entity ids and no engine objects,
+         * because a mark the peer cannot resolve must still be displayable.
+         *
+         * <p><b>Reliable and one-shot, unlike the marker's occasional frames.</b> There is no
+         * producer that sends a second one and no snapshot that rebuilds it: a mark lost in a drop
+         * is a player pointing at nothing. It survives the drop edge for the same reason a
+         * {@code MARK} does - the spot it names has not moved.
+         *
+         * <p>A peer built before this type existed counts the frame as invalid (one WARN, no
+         * disconnect), which the handshake's build pin makes acceptable.
+         */
+        MAP_MARK
     }
 
     /**
@@ -497,6 +518,9 @@ public final class CoopMessages {
                  REP_DELTA, GUEST_REP_DELTA, FACTION_REL_DELTA,
                  // A marker no producer ever sends again, whose point is to be in both logs.
                  MARK,
+                 // R8.1: one press, one send. Nothing re-derives "the spot I pointed at", and a
+                 // mark that reaches neither player is a key that does nothing.
+                 MAP_MARK,
                   // Phase 33: the only report of what a battle on the other engine did to this
                   // player's ships. Nothing re-sends it and nothing else carries the same facts.
                   ALLY_BATTLE_RESULT,
@@ -2989,6 +3013,149 @@ public final class CoopMessages {
                 payload.optionalString("location", ""),
                 payload.optionalLong("markSeq", message.seq()),
                 payload.optionalString("note", ""));
+    }
+
+    // ---- R8.1: a spot marked for the partner ------------------------------------------------------
+
+    /**
+     * Longest {@code label} that comes off the wire. A mark's label is "the thing I am pointing at",
+     * read in a feed line and one HUD row; past forty characters it is a sentence, and a sentence in
+     * a HUD row runs across the map. Truncated, never refused: half a name is still a place.
+     */
+    public static final int MAP_MARK_MAX_LABEL = 40;
+
+    /**
+     * Longest {@code locationId} that comes off the wire. A system id, {@code hyperspace} or an
+     * entity id - all comfortably inside this, and a peer's longer string is cut rather than trusted.
+     */
+    public static final int MAP_MARK_MAX_LOCATION = 96;
+
+    /**
+     * One marked spot, either direction. See {@link Type#MAP_MARK}.
+     *
+     * <p>The fields are the <em>sender's</em> view: where the press happened and what they called it.
+     * Deliberately no entity id and no engine object - a mark must survive arriving on a peer that
+     * cannot resolve the token, and the position plus the location id are all it takes to say "there,
+     * in that system, that far away".
+     *
+     * <p>{@code locationId} is the id of the contained {@code LocationAPI} (the same id the
+     * campaign replicator uses), so two players in one system compare equal strings, and one in
+     * another system is a name and a "other system" line rather than a distance in empty space.
+     * {@code createdAtMillis} is the sender's wall clock, carried for the log and for a receiver
+     * that wants to say how old a mark is; it is never compared against the local clock.
+     */
+    public record MapMark(String locationId, float x, float y, String label,
+                          long createdAtMillis, String senderName) {
+        public MapMark {
+            locationId = locationId == null ? "" : locationId;
+            label = label == null ? "" : label;
+            senderName = senderName == null ? "" : senderName;
+        }
+
+        /** True when the sender named the spot; an unnamed mark still has a position. */
+        public boolean hasLabel() {
+            return !label.isEmpty();
+        }
+    }
+
+    /**
+     * The wire body: {@code locationId|x|y|label|createdAtMillis|senderName}.
+     *
+     * <p>One string through {@link #bodyMessage}, which is what the other Phase 12 bodies do; the
+     * separator is a pipe and every field is therefore sanitised of pipes before it is written, so
+     * the split on the far side cannot drift by one field. Floats go through {@link #wireFloat} for
+     * the same reason every other coordinate on this wire does: a locale that formats
+     * {@code 1,5} would be a parse failure on the partner.
+     */
+    public static String mapMarkBody(String locationId, float x, float y, String label,
+                                     long createdAtMillis, String senderName) {
+        return mapMarkField(locationId, MAP_MARK_MAX_LOCATION) + "|"
+                + wireFloat(x) + "|" + wireFloat(y) + "|"
+                + mapMarkField(label, MAP_MARK_MAX_LABEL) + "|"
+                + createdAtMillis + "|"
+                + mapMarkField(senderName, MAP_MARK_MAX_LABEL);
+    }
+
+    /** One map mark, built from a marked spot. */
+    public static Message mapMark(String sessionId, long seq, long sentAtMillis,
+                                  String locationId, float x, float y, String label,
+                                  long createdAtMillis, String senderName) {
+        return bodyMessage(Type.MAP_MARK, sessionId, seq, sentAtMillis,
+                mapMarkBody(locationId, x, y, label, createdAtMillis, senderName));
+    }
+
+    /**
+     * Tolerant reader for {@link Type#MAP_MARK}.
+     *
+     * <p>Answers {@code null} only when there is no body at all, because "no body" is "not a mark".
+     * Everything else degrades: a short body fills the missing trailing fields with defaults (an
+     * older producer that carried fewer fields is exactly that shape), a number that will not parse
+     * reads as 0, and the timestamp falls back to the envelope's, which is when the sender's frame
+     * was stamped. A mark with a wrong number in it is still a place the partner can be told about,
+     * and refusing the frame would leave the sender's key looking broken.
+     */
+    public static MapMark parseMapMark(Message message) {
+        if (message == null) {
+            return null;
+        }
+        String body;
+        try {
+            body = parseBody(message);
+        } catch (RuntimeException ex) {
+            return null;
+        }
+        if (body == null || body.isBlank()) {
+            return null;
+        }
+        String[] parts = body.split("\\|", 6);
+        return new MapMark(
+                parts.length > 0 ? mapMarkField(parts[0], MAP_MARK_MAX_LOCATION) : "",
+                parts.length > 1 ? mapMarkFloat(parts[1]) : 0f,
+                parts.length > 2 ? mapMarkFloat(parts[2]) : 0f,
+                parts.length > 3 ? mapMarkField(parts[3], MAP_MARK_MAX_LABEL) : "",
+                parts.length > 4 ? mapMarkLong(parts[4], message.sentAtMillis()) : message.sentAtMillis(),
+                parts.length > 5 ? mapMarkField(parts[5], MAP_MARK_MAX_LABEL) : "");
+    }
+
+    /**
+     * One body field: pipes become slashes (they are the delimiter), newlines and tabs become
+     * spaces (a body with a line break in it is a body no reader expects), other control characters
+     * are dropped, and the result is cut to {@code maxChars}. Non-ASCII is left alone: the body is
+     * JSON-escaped on the way out, so Cyrillic crosses the wire intact and a Russian label reads as
+     * Russian on the partner's screen.
+     */
+    private static String mapMarkField(String value, int maxChars) {
+        String text = value == null ? "" : value;
+        StringBuilder out = new StringBuilder(Math.min(text.length(), Math.max(0, maxChars)));
+        for (int i = 0; i < text.length() && out.length() < maxChars; i++) {
+            char c = text.charAt(i);
+            if (c == '|') {
+                out.append('/');
+            } else if (c == '\n' || c == '\r' || c == '\t') {
+                out.append(' ');
+            } else if (c < 0x20) {
+                continue;
+            } else {
+                out.append(c);
+            }
+        }
+        return out.toString().trim();
+    }
+
+    private static float mapMarkFloat(String value) {
+        try {
+            return Float.parseFloat(value == null ? "" : value.trim());
+        } catch (RuntimeException ex) {
+            return 0f;
+        }
+    }
+
+    private static long mapMarkLong(String value, long fallback) {
+        try {
+            return Long.parseLong(value == null ? "" : value.trim());
+        } catch (RuntimeException ex) {
+            return fallback;
+        }
     }
 
     // ---- Extended sync messages (Phase 26 ambient, restore, consent, contacts, story, trade, chat, Nexerelin) ----

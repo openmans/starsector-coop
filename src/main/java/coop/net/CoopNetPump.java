@@ -769,6 +769,24 @@ public class CoopNetPump implements EveryFrameScript {
      */
     private coop.ui.CoopAllyEconomy partnerEconomy;
 
+    // ---- R8.1 / R8.2: the partner's mark and the partner's whereabouts ---------------------------
+
+    /** How long a {@link #partnerWhere()} answer is reused by the HUD's 10 Hz tick. */
+    private static final long PARTNER_WHERE_REFRESH_MILLIS = 1_000L;
+
+    /**
+     * The last spot the partner marked, or null. Kept until {@link coop.ui.CoopMapMark#TTL_MILLIS}
+     * runs out and cleared on a session change - a mark from the previous session points at a place
+     * the next partner has never been.
+     */
+    private CoopMessages.MapMark partnerMark;
+    private long partnerMarkReceivedAtMillis;
+    /** Cached {@link #partnerWhere()}: the HUD asks ten times a second, the mirror is read once. */
+    private coop.ui.CoopPartnerWhere partnerWhereCache;
+    private long partnerWhereComputedAtMillis;
+    /** The one-time F10 hint; a feature a player cannot discover is a feature they report as broken. */
+    private boolean mapMarkHotkeyHintPosted;
+
     /** Day count carried out of the save, so a reload does not freeze the monotonic gauge. */
     private float statsDayOffset;
     /** {@code getTimestamp()} at the first sample after a load; 0 means "not taken yet". */
@@ -5738,6 +5756,10 @@ public class CoopNetPump implements EveryFrameScript {
                  // undo it, and a marker the partner pressed a frame before its router died is
                  // exactly the one a tester will go looking for afterwards.
                  MARK,
+                 // R8.1: the spot has not moved, and a mark queued a frame before the socket died
+                 // is precisely the one the partner is still waiting to see. Same argument as MARK,
+                 // plus it is reliable, and a reliable type may not be dropped at the edge.
+                 MAP_MARK,
                  // Phase 33. Both halves describe a battle on the other engine that the drop edge
                  // does not un-fight. The result is reliable, so it has to survive by the
                  // cross-table rule anyway; the join is here for the same reason a battle banner is,
@@ -6622,6 +6644,7 @@ public class CoopNetPump implements EveryFrameScript {
                 }
             }
             case RESPAWN_PLAYER -> handleRespawnPlayer(message);
+            case MAP_MARK -> handleMapMark(message);
             case PING -> {
                 // Red-team A4: a connected stranger must not get a free reply channel.
                 if (mayAnswerUnprovenPeer(message.type())) {
@@ -12554,6 +12577,363 @@ public class CoopNetPump implements EveryFrameScript {
         }
     }
 
+    // ---- R8.1: marking a spot for the partner ----------------------------------------------------
+
+    /** Feed colour for both directions of a mark: the amber of "look over here", not of a fault. */
+    private static final java.awt.Color MAP_MARK_FEED_COLOR = new java.awt.Color(255, 210, 140);
+
+    /**
+     * R8.1, the F10 half: mark the spot the local player is pointing at and send it to the partner.
+     *
+     * <p><b>Which spot.</b> No reflection and no cursor raycast exists in this API build, so the
+     * point comes from the two things the engine already exposes about "what the player means":
+     *
+     * <ol>
+     *   <li>the <em>target of the open interaction dialog</em>
+     *   ({@code InteractionDialogAPI.getInteractionTarget()}) - the station, planet or fleet the
+     *   player is looking at, which is the case this key is pressed in most often;</li>
+     *   <li>otherwise the <em>current course target</em>
+     *   ({@code CampaignUIAPI.getCurrentCourseTarget()}) - what was last right-clicked on the
+     *   campaign map, i.e. the destination the player set;</li>
+     *   <li>otherwise the fleet's own location, so the key always produces something rather than
+     *   silently doing nothing.</li>
+     * </ol>
+     *
+     * <p>There is no supported way to read the raw cursor position in map coordinates (checked
+     * against {@code CampaignUIAPI} and the obfuscated map classes; the pointer lives inside the
+     * renderer and reading it would need reflection, which the script sandbox refuses at runtime).
+     * That limit is stated in the feature's reply rather than worked around.
+     *
+     * @return true when a mark was actually sent
+     */
+    public boolean requestPartnerMapMark() {
+        long now = clockMillis.getAsLong();
+        try {
+            if (service.role() == CoopConnectionRole.NONE || !isGameplaySessionActive()
+                    || !service.isConnected() || !peerProvenForOutbound()
+                    || sessionState.sessionId() == null) {
+                // No session is not an error: the HUD is installed solo too, and a key that posts
+                // "you have no partner" to a single player is noise about a feature they may not
+                // even be using.
+                return false;
+            }
+            CoopMapPoint point = collectMapMarkPoint();
+            if (point == null) {
+                CoopFeed.post(CoopUiLang.tr(
+                                "Nothing to mark here - open a station, planet or fleet, or set a course on the map.",
+                                "Здесь нечего отмечать - откройте станцию, планету или флот либо задайте курс на карте."),
+                        MAP_MARK_FEED_COLOR, coop.ui.CoopFeed.Severity.IMPORTANT);
+                return false;
+            }
+            CoopMessages.Message outgoing = CoopMessages.mapMark(sessionState.sessionId(),
+                    service.nextSeq(), now, point.locationId(), point.x(), point.y(), point.label(),
+                    now, safeLocalDisplayName());
+            service.send(outgoing);
+            log("outbound", outgoing);
+            String own = coop.ui.CoopMapMarkText.ownFeedLine(point.label(), point.locationName());
+            CoopFeed.post(own, MAP_MARK_FEED_COLOR, coop.ui.CoopFeed.Severity.IMPORTANT);
+            coop.ui.CoopHudNotice.show(own, now);
+            CoopLog.info(CoopNetPump.class, "Coop map mark sent: label=" + point.label()
+                    + " location=" + point.locationId() + " x=" + point.x() + " y=" + point.y());
+            noteMapMarkFirstUse();
+            return true;
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop could not send a map mark", ex);
+            return false;
+        }
+    }
+
+    /** One marked spot as the sender gathers it, before the codec truncates the label. */
+    private record CoopMapPoint(String locationId, String locationName, float x, float y, String label) {
+    }
+
+    /**
+     * What the player is pointing at, in the order documented on {@link #requestPartnerMapMark()}.
+     * Every engine read is wrapped: the key is pressed while playing, and a mark must not be able to
+     * cost a frame or a dialog.
+     *
+     * @return the point, or null when there is no sector, no fleet and no target
+     */
+    private CoopMapPoint collectMapMarkPoint() {
+        SectorAPI sector;
+        try {
+            sector = Global.getSector();
+        } catch (RuntimeException | LinkageError ex) {
+            return null;
+        }
+        if (sector == null) {
+            return null;
+        }
+        SectorEntityToken target = null;
+        try {
+            CampaignUIAPI ui = sector.getCampaignUI();
+            if (ui != null && ui.isShowingDialog()) {
+                InteractionDialogAPI dialog = ui.getCurrentInteractionDialog();
+                target = dialog == null ? null : dialog.getInteractionTarget();
+            }
+            if (target == null && ui != null) {
+                // The map's course target: what the player last right-clicked, i.e. the spot they
+                // mean when the key is pressed on the campaign screen.
+                target = ui.getCurrentCourseTarget();
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            target = null;
+        }
+        try {
+            CampaignFleetAPI player = sector.getPlayerFleet();
+            if (target != null && target != player) {
+                com.fs.starfarer.api.campaign.LocationAPI where = target.getContainingLocation();
+                org.lwjgl.util.vector.Vector2f position = target.getLocation();
+                if (where != null && position != null) {
+                    String name = entityName(target);
+                    return new CoopMapPoint(where.getId(), locationName(where), position.x, position.y,
+                            name);
+                }
+            }
+            com.fs.starfarer.api.campaign.LocationAPI own =
+                    player == null ? null : player.getContainingLocation();
+            org.lwjgl.util.vector.Vector2f position = player == null ? null : player.getLocation();
+            if (own != null && position != null) {
+                // The label is the bare name - "(hyperspace)" belongs in the location field of the
+                // feed line, not in the name of the spot the player marked.
+                String label = rawLocationName(own);
+                return new CoopMapPoint(own.getId(), locationName(own), position.x, position.y, label);
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop could not read the spot for a map mark", ex);
+        }
+        return null;
+    }
+
+    private static String entityName(SectorEntityToken token) {
+        try {
+            String name = token.getName();
+            return name == null || name.isBlank() ? "" : name.trim();
+        } catch (RuntimeException | LinkageError ex) {
+            return "";
+        }
+    }
+
+    /** A location's name, honoring the hyperspace case the way the marker's log line does. */
+    private static String locationName(com.fs.starfarer.api.campaign.LocationAPI location) {
+        try {
+            String name = location.getName();
+            return coop.mark.CoopMarkFormat.location(name, location.isHyperspace());
+        } catch (RuntimeException | LinkageError ex) {
+            return "";
+        }
+    }
+
+    /** A location's bare name, for use as a mark's own label. */
+    private static String rawLocationName(com.fs.starfarer.api.campaign.LocationAPI location) {
+        try {
+            String name = location.getName();
+            return name == null ? "" : name.trim();
+        } catch (RuntimeException | LinkageError ex) {
+            return "";
+        }
+    }
+
+    /**
+     * The partner's mark landed. Session-gated like the log marker - a pre-session frame must not
+     * put a line on a HUD belonging to no session - and a malformed body is a dropped frame, not an
+     * exception: the reader is {@link CoopMessages#parseMapMark}.
+     */
+    private void handleMapMark(CoopMessages.Message message) {
+        if (!isGameplaySessionActive()) {
+            if (!preSessionCampaignDropWarned) {
+                preSessionCampaignDropWarned = true;
+                CoopLog.warn(CoopNetPump.class,
+                        "Coop ignoring pre-session campaign message type=" + message.type());
+            }
+            return;
+        }
+        try {
+            CoopMessages.MapMark mark = CoopMessages.parseMapMark(message);
+            if (mark == null) {
+                return;
+            }
+            long now = clockMillis.getAsLong();
+            partnerMark = mark;
+            partnerMarkReceivedAtMillis = now;
+            coop.ui.CoopMapMark.View view = partnerMapMark(now);
+            if (view == null) {
+                return;
+            }
+            String line = coop.ui.CoopMapMarkText.feedLine(view);
+            CoopFeed.post(line, MAP_MARK_FEED_COLOR, coop.ui.CoopFeed.Severity.IMPORTANT);
+            // The same text on the HUD for a few seconds: the feed lives in the intel screen, and
+            // the whole point of a mark is that it arrives while the receiver is flying.
+            coop.ui.CoopHudNotice.show(line, now);
+            CoopLog.info(CoopNetPump.class, "Coop map mark received: "
+                    + coop.ui.CoopMapMarkText.describe(view));
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Failed to apply MAP_MARK", ex);
+        }
+    }
+
+    /**
+     * R8.1: the partner's mark as this side sees it, or null when there is none, it has expired, or
+     * there is no local fleet to measure from. Cosmetic and cheap: no traffic, no measurement.
+     */
+    public coop.ui.CoopMapMark.View partnerMapMark(long nowMillis) {
+        CoopMessages.MapMark mark = partnerMark;
+        if (mark == null || !coop.ui.CoopMapMark.isFresh(partnerMarkReceivedAtMillis, nowMillis)) {
+            return null;
+        }
+        coop.ui.CoopMapMark.Owner own = ownMapFrame();
+        if (own == null) {
+            return null;
+        }
+        return coop.ui.CoopMapMark.view(mark, own, markSystemName(mark.locationId()),
+                partnerMarkReceivedAtMillis);
+    }
+
+    /** The local fleet as the two "where" features need it, or null when there is no fleet yet. */
+    private coop.ui.CoopMapMark.Owner ownMapFrame() {
+        try {
+            SectorAPI sector = Global.getSector();
+            CampaignFleetAPI player = sector == null ? null : sector.getPlayerFleet();
+            com.fs.starfarer.api.campaign.LocationAPI location =
+                    player == null ? null : player.getContainingLocation();
+            org.lwjgl.util.vector.Vector2f position = player == null ? null : player.getLocation();
+            if (location == null || position == null) {
+                return null;
+            }
+            return new coop.ui.CoopMapMark.Owner(location.getId(),
+                    location.getName() == null ? "" : location.getName(),
+                    location.isHyperspace(), position.x, position.y);
+        } catch (RuntimeException | LinkageError ex) {
+            return null;
+        }
+    }
+
+    /**
+     * A marked location's name, resolved from its id: the local location when it is the local one,
+     * else the star system of that id. Answers {@code ""} for anything this sector cannot name - the
+     * rows then say "unknown system" rather than inventing one.
+     */
+    private String markSystemName(String locationId) {
+        if (locationId == null || locationId.isBlank()) {
+            return "";
+        }
+        try {
+            SectorAPI sector = Global.getSector();
+            if (sector == null) {
+                return "";
+            }
+            CampaignFleetAPI player = sector.getPlayerFleet();
+            com.fs.starfarer.api.campaign.LocationAPI own =
+                    player == null ? null : player.getContainingLocation();
+            if (own != null && locationId.equals(own.getId())) {
+                return own.getName() == null ? "" : own.getName();
+            }
+            com.fs.starfarer.api.campaign.StarSystemAPI system = sector.getStarSystem(locationId);
+            return system == null || system.getName() == null ? "" : system.getName();
+        } catch (RuntimeException | LinkageError ex) {
+            return "";
+        }
+    }
+
+    /**
+     * R8.1 discovery: F10 is written down in the help list, and this one-off line in the feed is the
+     * other half - posted on the first successful press, when the player is looking at the result.
+     */
+    private void noteMapMarkFirstUse() {
+        if (mapMarkHotkeyHintPosted) {
+            return;
+        }
+        mapMarkHotkeyHintPosted = true;
+        CoopFeed.post(CoopUiLang.tr(
+                        "F10 - mark a spot for the partner: the open dialog's target, or your course on the map.",
+                        "F10 - метка напарнику: цель открытого диалога или ваш курс на карте."),
+                MAP_MARK_FEED_COLOR, coop.ui.CoopFeed.Severity.IMPORTANT);
+    }
+
+    // ---- R8.2: where the partner is --------------------------------------------------------------
+
+    /**
+     * R8.2: one row answering "where is my partner", from the partner's mirror fleet.
+     *
+     * <p><b>No new traffic.</b> The mirror already stands in this engine - it is the same fleet the
+     * {@code F9} cards and the arena seats are built from - so the row reads its containing location
+     * and position and sends nothing. That is also why the row has three answers rather than a
+     * guess: a mirror in this system gives a distance, a mirror in another system gives a system
+     * name, and no mirror at all gives "no data".
+     *
+     * <p><b>At most once a second.</b> The HUD ticks at 10 Hz, so the scan and the geometry are
+     * cached for {@link #PARTNER_WHERE_REFRESH_MILLIS}: a row that changes every second is as live as
+     * a stationary fleet can be, and the mirror lookup stays off nine frames out of ten.
+     *
+     * <p><b>Whose row it is.</b> The session's remote partner - the same player {@code F9} prefers
+     * - not "the first guest in the list". A host with several guests gets one row, because two
+     * lines that each say "somebody is here" answer nothing; a per-guest row is a later decision,
+     * not something to guess at from the mirror order.
+     *
+     * @return the row's data, or null when there is no session (draw nothing)
+     */
+    public coop.ui.CoopPartnerWhere partnerWhere() {
+        if (service.role() == CoopConnectionRole.NONE || !isGameplaySessionActive()) {
+            partnerWhereCache = null;
+            partnerWhereComputedAtMillis = 0L;
+            return null;
+        }
+        long now = clockMillis.getAsLong();
+        coop.ui.CoopPartnerWhere cached = partnerWhereCache;
+        if (cached != null && now >= partnerWhereComputedAtMillis
+                && now - partnerWhereComputedAtMillis < PARTNER_WHERE_REFRESH_MILLIS) {
+            return cached;
+        }
+        partnerWhereComputedAtMillis = now;
+        partnerWhereCache = computePartnerWhere();
+        return partnerWhereCache;
+    }
+
+    private coop.ui.CoopPartnerWhere computePartnerWhere() {
+        String name = safeRemoteDisplayName();
+        try {
+            String partnerId = sessionState.remotePlayerId();
+            CampaignFleetAPI mirror = findPartnerMirrorFleet(partnerId);
+            if (mirror == null) {
+                mirror = partnerMirrorElsewhere(partnerId);
+            }
+            if (mirror == null) {
+                return coop.ui.CoopPartnerWhere.noMirror(name);
+            }
+            com.fs.starfarer.api.campaign.LocationAPI theirLocation = mirror.getContainingLocation();
+            coop.ui.CoopMapMark.Owner own = ownMapFrame();
+            if (theirLocation == null || own == null) {
+                return coop.ui.CoopPartnerWhere.noMirror(name);
+            }
+            boolean same = !own.locationId().isEmpty()
+                    && own.locationId().equals(theirLocation.getId());
+            float distance = 0f;
+            if (same) {
+                org.lwjgl.util.vector.Vector2f position = mirror.getLocation();
+                if (position != null) {
+                    float dx = position.x - own.x();
+                    float dy = position.y - own.y();
+                    distance = (float) Math.sqrt((double) dx * dx + (double) dy * dy);
+                }
+            }
+            return coop.ui.CoopPartnerWhere.at(name,
+                    theirLocation.getName() == null ? "" : theirLocation.getName(),
+                    same, theirLocation.isHyperspace(), distance);
+        } catch (RuntimeException | LinkageError ex) {
+            return coop.ui.CoopPartnerWhere.noMirror(name);
+        }
+    }
+
+    /** This side's own display name for a mark, guarded: a name lookup must not cost the press. */
+    private String safeLocalDisplayName() {
+        try {
+            String name = sessionState.localName();
+            return name == null ? "" : name;
+        } catch (RuntimeException | LinkageError ex) {
+            return "";
+        }
+    }
+
     /** Bidirectional in-game co-op text chat message (host relays to other guests). */
     private void handleChatMsg(CoopMessages.Message message) {
         if (droppedBeforeTheSession(message.type())) {
@@ -13183,6 +13563,13 @@ public class CoopNetPump implements EveryFrameScript {
         markDialogs.close();
         markService.reset();
         coop.ui.CoopHudNotice.clear();
+        // R8.1/R8.2: the partner of the previous session is not this session's partner. A mark left
+        // on screen would point at a place the new one has never been, and the "where" row would
+        // keep the old name until the next mirror arrived.
+        partnerMark = null;
+        partnerMarkReceivedAtMillis = 0L;
+        partnerWhereCache = null;
+        partnerWhereComputedAtMillis = 0L;
     }
 
     /** The marker key went down. Wrapped: a marker must never cost the frame it was pressed on. */

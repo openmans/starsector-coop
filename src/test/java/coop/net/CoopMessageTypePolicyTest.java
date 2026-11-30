@@ -90,7 +90,8 @@ class CoopMessageTypePolicyTest {
             CoopMessages.Type.PLAYER_SAVE_SYNC,
             CoopMessages.Type.SESSION_LOAD,
             CoopMessages.Type.WORLD_FINGERPRINT,
-            CoopMessages.Type.ALLY_ECONOMY);
+            CoopMessages.Type.ALLY_ECONOMY,
+            CoopMessages.Type.MAP_MARK);
 
     // ---- table: CoopNetService.coalesceKey(Message) ------------------------------------------
     // Whitelist of whole-state snapshots that may supersede a queued copy of themselves; every
@@ -159,6 +160,9 @@ class CoopMessageTypePolicyTest {
             // A log marker: pressed once, sent once, and worthless if it reaches only one of
             // the two logs it exists to be greppable in.
             CoopMessages.Type.MARK,
+            // R8.1: a marked spot is pressed once and sent once, and there is no snapshot that
+            // would recreate it - a lost mark is a player pointing at nothing.
+            CoopMessages.Type.MAP_MARK,
             // Phase 33: the only report of what a battle on the other engine did to this player's
             // ships. Nothing re-sends it, and losing it leaves the owner flying wrecks.
             CoopMessages.Type.ALLY_BATTLE_RESULT,
@@ -230,6 +234,9 @@ class CoopMessageTypePolicyTest {
             // A marker describes a moment that already happened, which the drop edge does not
             // undo; it is also reliable, and every reliable type survives the edge.
             CoopMessages.Type.MARK,
+            // R8.1: the same argument, and stronger - the spot has not moved, so a mark written a
+            // frame before the socket died still means the partner can go there.
+            CoopMessages.Type.MAP_MARK,
             // Phase 33: both halves describe a battle on the other engine that the drop edge does
             // not un-fight.
             CoopMessages.Type.ALLY_BATTLE_JOIN, CoopMessages.Type.ALLY_BATTLE_RESULT,

@@ -43,7 +43,7 @@ class CoopSessionHelpTest {
         assertTrue(items.size() <= CoopSessionHelp.MAX_ITEMS,
                 "a scrolling page is not a quick reference: " + items.size());
         assertEquals(CoopSessionHelp.MIN_ITEMS, 8);
-        assertEquals(CoopSessionHelp.MAX_ITEMS, 10);
+        assertEquals(CoopSessionHelp.MAX_ITEMS, 12);
     }
 
     @Test
@@ -63,6 +63,7 @@ class CoopSessionHelpTest {
         assertTrue(all.contains("F8"), "chat key: " + all);
         assertTrue(all.contains("F9"), "the partner-fleet cards key (R6.4): " + all);
         assertTrue(all.contains("F11"), "the log marker key: " + all);
+        assertTrue(all.contains("F10"), "the R8.1 mark-for-partner key: " + all);
         assertTrue(all.contains("COOP-MARK"), "what F11 actually writes: " + all);
         assertTrue(all.contains("observer"), "the AI-ally observer join: " + all);
         assertTrue(all.contains("Kick"), "where the kick control is: " + all);
@@ -86,6 +87,9 @@ class CoopSessionHelpTest {
                 "keys are not translated: " + all);
         assertTrue(all.contains("F9") && all.contains("флот напарника"),
                 "the R6.4 key is in the Russian list too: " + all);
+        assertTrue(all.contains("F10") && all.contains("метка напарнику"),
+                "the R8.1 key and what it does: " + all);
+        assertTrue(all.contains("где напарник"), "the R8.2 HUD row: " + all);
         assertTrue(all.contains("COOP-MARK"), all);
         assertTrue(all.contains("наблюдателем"), "the observer join: " + all);
         assertTrue(all.contains("Выгнать"), "the kick control: " + all);
