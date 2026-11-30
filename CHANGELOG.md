@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.3.0 — the drop-in milestone
+
+Five releases of live-testing (0.2.43–0.2.52) turned a co-op that only worked when nobody looked at it
+into one that survives two players actually playing. This entry is the milestone summary; per-release
+detail sits below.
+
+**Joint battle, end to end.** The host now spawns the joining partner's mirror ships itself (vanilla
+does not deploy a joined ally), seats a pilot per client with a real `COMBAT_INIT`, refuses an arena
+that has no seat instead of handing over an unflyable dummy flagship, and never lets vanilla AI steal
+the hull back on a late packet. Mirrored ships carry the owner's fit slot by slot, flux vents and
+capacitors, ordinary hullmods and the firing-group layout, so keys 1–5 mean the same weapons on both
+sides. Every join outcome answers the replier (`JOINED` / `NO_BATTLE` / `NO_MIRROR` / `JOIN_FAILED` /
+`DECLINED`) instead of failing silently. Command points come from your own character. Shift follows the
+cursor; the shield stays on the right mouse button. A stale battle is detached before it can crash
+vanilla's `startBattle`.
+
+**Watching each other.** "Send your fleet as an AI ally" is a real observer seat (no ship, no input,
+camera on the fight). A partner's station or object dialog opens as the game's own window in read-only
+mode; fleet dialogs stay a text mirror because vanilla's fleet dialog creates a battle in `init()`, and
+`F9` opens the partner's real ship cards through the passive `showFleetInfo` overload. Every spectator
+window has a Close, closes itself when the partner's dialog ends or the link drops, and cannot trap
+anybody in a dialog with no options.
+
+**Knowing what is going on.** The shared pause says who holds it and why (`Пауза · клиент Артур · бой с
+«X»`), heartbeats once a second so a lost "closed" cannot freeze the host, releases itself after ten
+seconds of silence, and has a manual release button. A small panel shows the partner's supplies and
+their daily drain, fuel with its per-light-year cost and cargo fill. The HUD says where the partner is
+and flags that both players have saved. `F10`, or the `ПИНГ` button with a click on the map, marks a
+point for the partner - relayed by the host to every guest, capped at 30 a second. Chat is now a real
+window that floats over the campaign instead of a modal dialog, keeps history and unread counts, and
+its coordinate tails are clickable. Coop Session gained a "copy report" button that gathers versions,
+mods, `COOP-*` codes and the log tail with secrets scrubbed.
+
+**Gone on purpose.** The tactical map was removed outright (0.2.46), with a decode fallback so an older
+peer loses only the choice, not the fleet. `FEATURE.md` now lists, per feature, what works, what is
+partial and what cannot work.
+
+**Still not done**, and it is in the roadmap: PvP, the headless server, contacts/Nexerelin, a colony
+governor/feed/shared budget, desync repair, and 3D Sector (parked as R7, needs an explicit go).
+
 ## 0.2.52 (R8.1 + R8.2: point at something, and see where your partner is)
 
 - **F10 shows your partner a spot.** The point is the interaction dialog's target if one is open,

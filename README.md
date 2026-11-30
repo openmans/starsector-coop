@@ -15,12 +15,15 @@ Your ships, cargo, credits, officers, and skills stay yours.
 Русский перевод: [docs/player/ru/](docs/player/ru/)
 
 > [!IMPORTANT]
-> **0.2.50 ships a standalone one-click Windows launcher (`Starsector Coop Launcher.exe`),
-> native joint battles (live piloting, or an AI ally with an observer seat), a read-only
-> observation window that mirrors your partner's dialogs, a partner supplies/fuel/cargo panel,
-> and live Partner Comm Link / Trade** for **Starsector 0.98.5a-RC9**. Every player must run the
-> same release on 0.98.5a-RC9 and back up their saves before upgrading. The Wingman Project is
-> neither needed nor supported; joint battles are built into the mod.
+> **Co-op 0.3.0 is a chat and pointing release, for Starsector `0.98.5a-RC9`.** The chat is now a
+> window over the running campaign instead of a modal dialog (`F8`), chat lines that know a place
+> end in clickable coordinates, and a **PING** button in the bottom-right corner turns the mouse
+> into a pointer for your partner. It also ships a one-click Windows launcher
+> (`Starsector Coop Launcher.exe`), native joint battles (live piloting, or an AI ally with an
+> observer seat), a read-only observation window that mirrors your partner's dialogs, the
+> partner's supplies/fuel/cargo panel, "both saved" and a one-press support report. Every player
+> must run the same build on 0.98.5a-RC9 and back up their saves before upgrading. The Wingman
+> Project is neither needed nor supported; joint battles are built into the mod.
 
 ## What you share
 
@@ -32,17 +35,45 @@ Your ships, cargo, credits, officers, and skills stay yours.
 | Watching a dialog | Your partner's open dialog is mirrored on your screen in read-only form: native for stations, markets and sector objects, a text mirror where the engine forbids it (fleet, player-owned screens and dialogs with no world target). It closes on its own when they close, disconnect, or stop updating. |
 | Markets and storage | Buy from shared open, black, and military markets. Use the same storage locker (with automatic chunking for large ship lockers). Take turns docking at a market. |
 | Colonies, bounties, and reputation | Govern the same colonies under one faction (with synced administrators and configurable `coop.incomeSplit`). Host person/system bounties, commission payouts and whitelisted storyline flags replicate to guests. |
-| Player transfers & comms | Click a partner's fleet for live **Comm Link**, trade credits/cargo/ships atomically via the direct Trade UI (`Intel → Coop Session → Trade with Partner` or Comm Link), chat in-game (`F8` / `coop.chatKey`), or use shared storage and jettisoned pods. |
-| Reading each other | The `COOP` line carries ping, loss and transport; under it a small partner panel shows their supplies and daily drain, fuel against the tank (with the per-light-year cost) and how full their holds are. When the world is paused the banner names the holder and the reason: `Paused · guest Artur · fighting "Pirate Cruiser"`. |
+| Player transfers & comms | Click a partner's fleet for live **Comm Link**, trade credits/cargo/ships atomically via the direct Trade UI (`Intel → Coop Session → Trade with Partner` or Comm Link), talk in the chat window (`F8` / `coop.chatKey`; the world keeps running while you type), or use shared storage and jettisoned pods. |
+| Reading each other | The `COOP` line carries ping, loss and transport. Under it one row says where your partner is (`Artur · Al Gebbar · 1 240 su`, or `another system`, or `no data`), another shows their supplies and daily drain, fuel against the tank (with the per-light-year cost) and how full their holds are, and a third reads `Both saved - safe to quit` once you have both written a save. `F9` opens the game's own ship cards for their fleet. When the world is paused the banner names the holder and the reason: `Paused · guest Artur · fighting "Pirate Cruiser"`. |
 | Networking & security | Supports LAN, UPnP/NAT-PMP, optional standalone CGNAT TCP relay (`coop.relayAddress` / `coop-launcher.jar --relay <port>`), and opt-in AES-256-GCM frame encryption (`coop.encryption=aes-gcm` with `coop.password`). |
 
 The [limitations guide](docs/player/LIMITATIONS.md) explains the details, including storage fees,
 local trade effects, missions, and differences between the two screens.
 
+## Chat, coordinates and pointing
+
+The chat is a window, not a dialog. `F8` (`coop.chatKey`) collapses or expands it; while it is open
+the campaign keeps ticking and the mouse still drives the fleet, so a message never costs you a
+turn. Type with any layout (Cyrillic included — the engine hands the window the same characters its
+own text fields get), press Enter to send, and Up/Down to walk the lines you have already sent.
+Esc collapses the window and keeps the draft for next time; the collapsed title bar carries the
+unread count (`CHAT (3)` / `ЧАТ (3)`), so a message that arrived while you were flying is not lost.
+
+Anything said about a place can be clicked. A chat line that knows a spot ends in a coordinate tail:
+
+```text
+[Artur] the derelict is here [Al Gebbar 1250, -340]
+```
+
+Click a tail that names an entity and the game lays in a course to it. Click one that is only
+numbers and the coordinates go to the clipboard, with a line in the feed saying so. The camera is
+deliberately not moved: the campaign API has no "look here" call, and a mod that guessed at one
+would be fighting the player's own scroll.
+
+The **PING** button in the bottom-right corner of the map points at empty space, which `F10` cannot:
+press it, then left-click anywhere on the map and the spot lands as a mark on your partner's screen
+(the system comes from your viewport, the label from the entity under the cursor). Right-click or
+Esc leaves the mode, and the mode is capped at 30 pings a second. `F10` still works too — it marks
+the open dialog's target, your course, or your own fleet, whichever the engine can name. A mark sent
+by a guest reaches every other guest: the host relays it and keeps the original author's name on the
+line.
+
 ## Battles together
 
-Joint battles are **native**: since 0.2.6 the mod flies both players in the same real-time battle,
-so no extra mod is needed on either PC.
+Joint battles are **native**: both players fight the same real-time battle, so no extra mod is
+needed on either PC.
 
 - When one side fights, the other gets a **live join prompt** if their fleet is within
   `coop.allyJoinRange` (default `3000 su`). They can send their fleet in as an **AI ally** and
@@ -57,8 +88,8 @@ so no extra mod is needed on either PC.
 - Damage is real: a ship lost in a shared battle is lost in the campaign for its owner, and the
   result is reconciled into the shared campaign by the same path as a solo battle.
 - Manual piloting needs no other mod: a partner who joins the live battle flies one of their own
-  ships while the fight owner keeps command. The old Wingman Project integration was removed in
-  0.2.33 - no third-party mod is required, offered or supported.
+  ships while the fight owner keeps command. The old Wingman Project integration was removed long
+  ago - no third-party mod is required, offered or supported.
 
 ## Requirements
 
@@ -77,11 +108,11 @@ The games check versions and builds when connecting and reject mismatched instal
 
 **One-click on Windows (recommended):** download **`Starsector Coop Launcher.exe`** from the
 [latest release](https://github.com/openmans/starsector-coop/releases/latest), run it, pick
-`starsector.exe`, and click **Install & Launch**. It downloads `coop-0.2.50.zip`, unpacks to `<Starsector>\mods\coop`,
+`starsector.exe`, and click **Install & Launch**. It downloads `coop-0.3.0.zip`, unpacks to `<Starsector>\mods\coop`,
 backs up and patches `vmparams` (repairing broken tuning-pack classpaths too), and enables `"coop"`
 in `mods\enabled_mods.json`.
 
-**Manual install:** download `coop-0.2.50.zip` (not GitHub's source ZIP) and extract it into
+**Manual install:** download `coop-0.3.0.zip` (not GitHub's source ZIP) and extract it into
 `<Starsector>\mods\coop` so the files sit directly inside that folder:
 
 ```text
@@ -154,6 +185,12 @@ On both PCs, open **Logs → Save a bug report** in the co-op launcher. Then
 [open an issue](https://github.com/openmans/starsector-coop/issues/new/choose) with both report ZIPs,
 what each player was doing, and any `[COOP-DOCTOR]` line from the session-ending dialog or
 `report.txt` inside the ZIP.
+
+In game, **Intel → Coop Session → Copy Report** puts one block on the clipboard: build, game
+version, mod list, the `COOP-*` codes seen this session and the last 80 log lines, with anything
+that looks like a password redacted. When the clipboard is unavailable the page shows the same text
+and offers a button that writes it into `starsector.log` between `COOP-REPORT-BEGIN` and
+`COOP-REPORT-END`, so the report travels with the log you were going to send anyway.
 
 Reports include connection addresses and, by default, your newest save. Review them before posting
 publicly. The [reporting guide](docs/player/REPORTING.md) lists the contents and explains how to

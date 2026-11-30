@@ -22,13 +22,40 @@ solo play and the preview features that still need in-game checking.
   synchronized (only the flag keys the vanilla chains key off), and scripted quest dialogs run on the
   host.
 - **Direct player trade & in-game chat are included.** Open **Intel → Coop Session** for direct
-  two-phase atomic Trade (credits, cargo, ships) and in-game Comms Chat (`F8` / `coop.chatKey`),
-  alongside shared storage and jettisoned pods.
+  two-phase atomic Trade (credits, cargo, ships) and the chat window (`F8` / `coop.chatKey`), alongside
+  shared storage and jettisoned pods.
+
+- **The chat is a window, not a dialog.** `F8` collapses or expands it; the campaign keeps ticking and
+  the mouse keeps flying while it is open, so a message never pauses the world or takes the screen.
+  Esc collapses it and keeps the draft, Up/Down walk the sent history, and the collapsed title bar
+  carries the unread count. It yields the keyboard to a vanilla dialog and to reconnects, desync
+  dialogs and the lobby.
+- **Chat lines carry clickable coordinates.** A line that knows a spot ends in `[Al Gebbar 1250, -340]`.
+  Clicking a tail that names an entity lays in a course to it; clicking one that is only numbers puts
+  the coordinates on the clipboard and says so in the feed. The campaign camera is deliberately not
+  moved: the API has no "look here" call, so a mod that guessed would fight the player's own scroll.
+- **A ping can be aimed with the mouse.** The `PING` button in the bottom-right corner arms a click
+  mode: left-click anywhere on the map and the point (converted through the campaign viewport, with
+  the system and the entity under the cursor) reaches the partner as a mark. Right-click or Esc
+  leaves the mode, and it is capped at 30 pings a second. `F10` remains for "whatever you are
+  pointing at" - the open dialog's target, your course, or your own fleet.
+- **A guest's ping reaches every other guest.** With three or four players a guest's mark is sent
+  to the host only, so the host relays it to every other guest and keeps the original author's name
+  on the line.
 - **The partner panel reads their economy, not yours.** Under the `COOP` line a small box shows the
   partner's supplies and daily drain, fuel against the tank with the per-light-year cost, and how
   full their holds are. The numbers come from their own engine (a sample every two seconds), and a
   sample older than five seconds reads `no data` instead of a stale figure. Starsector has no
   fuel-per-day figure, so the panel shows fuel per light year, which is the game's own measure.
+- **One row says where the partner is, another says whether you both saved.** `Artur · Al Gebbar · 1 240 su`
+  for the same system, `another system` where a distance would be a lie, `no data` when no mirror has
+  arrived; all three read from the locally mirrored fleet, so nothing is sent for that row. After that,
+  a save row reads `Save: you saved` / `Save: partner saved` and turns into `Both saved - safe to
+  quit` once both sides have written a save in the current round. `F9` (or **Partner's Fleet** on the
+  session page) opens the game's own ship cards for the partner's fleet - hull, weapons, mods, CR -
+  without starting a battle; a partner in another system gets an explanatory line rather than an
+  error.
+
 - **The host's save is the campaign** (and embeds per-guest `coop.guestFleetSnapshots` for
   host-driven guest restoration via `GUEST_SNAPSHOT_RESTORE`). The guest's save still needs the mod
   and a host to be worth loading.
@@ -111,7 +138,7 @@ partner's dialog ends, on disconnect, or when nothing about it has arrived for t
 
 **What a mirrored ship carries.** The roster gives your partner your ships' hull, fitted weapons slot
 by slot, flux vents and capacitors, permanent mods (D-mods, S-mods, built-ins), ordinary hullmods and
-officers, and since 0.2.51 the firing groups too (which slot sits in group 1-5, and whether that group
+officers, and in 0.3.0 the firing groups too (which slot sits in group 1-5, and whether that group
 autofires). It does not carry fighters/wings, modules or weapon magazines, so a mirrored carrier can
 look complete and still differ under the hood; the fit is applied per slot, so a weapon the other
 install does not know costs that one slot and nothing else, and a group left with no recognised slot is
@@ -396,7 +423,7 @@ Most routers expire it within the hour. At the next launch the mod hits the conf
 who owns that external port, and deletes the entry only when the router names this machine; a port
 held by another device is reported and left alone, and you pick a different `coop.hostPort`. A router
 that refuses timed leases keeps the port open until you next start the game. The mod never maps any
-port for the Wingman Project: that integration was removed in 0.2.33, and only `coop.hostPort`
+port for the Wingman Project: that integration was removed, and only `coop.hostPort`
 (TCP+UDP) is forwarded.
 
 ## The launcher

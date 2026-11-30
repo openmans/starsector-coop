@@ -1392,6 +1392,11 @@ public class CoopNetPump implements EveryFrameScript {
         // receiver's own whitelist drops it - so it has to stay queued rather than be written.
         service.setOutboundWriteGate(
                 type -> peerProvenForOutbound() || allowedDuringReconnectGrace(type));
+        // R9: the chat is a HUD window now, not a dialog. The window reads this pump's service and
+        // sends through this pump's sender, so what is typed in the window and what the old F8
+        // dialog would have sent are the same message down the same path.
+        coop.chat.CoopChatService.install(chatService);
+        coop.ui.CoopChatWindow.install(chatService, this::sendLocalChatMessage);
     }
 
     /**
@@ -12837,6 +12842,9 @@ public class CoopNetPump implements EveryFrameScript {
             String own = coop.ui.CoopMapMarkText.ownFeedLine(point.label(), point.locationName());
             CoopFeed.post(own, MAP_MARK_FEED_COLOR, coop.ui.CoopFeed.Severity.IMPORTANT);
             coop.ui.CoopHudNotice.show(own, now);
+            // R9: the same mark as a chat line, so its coordinates are one click away in the window.
+            postMarkChatLine(safeLocalDisplayName(), point.label(), point.locationName(),
+                    point.x(), point.y());
             CoopLog.info(CoopNetPump.class, "Coop map mark sent: label=" + point.label()
                     + " location=" + point.locationId() + " x=" + point.x() + " y=" + point.y());
             noteMapMarkFirstUse();
@@ -12917,6 +12925,7 @@ public class CoopNetPump implements EveryFrameScript {
             String own = coop.ui.CoopMapMarkText.ownFeedLine(safeLabel, locationNameText);
             CoopFeed.post(own, MAP_MARK_FEED_COLOR, coop.ui.CoopFeed.Severity.IMPORTANT);
             coop.ui.CoopHudNotice.show(own, now);
+            postMarkChatLine(safeLocalDisplayName(), safeLabel, locationNameText, x, y);
             CoopLog.info(CoopNetPump.class, "Coop map mark sent from the cursor: label=" + safeLabel
                     + " location=" + locationId + " x=" + x + " y=" + y);
             noteMapMarkFirstUse();
@@ -13070,6 +13079,34 @@ public class CoopNetPump implements EveryFrameScript {
     }
 
     /**
+     * R9: one mark, posted into the chat window as a line that carries its coordinates.
+     *
+     * <p>This is what makes a ping clickable: the receiver sees
+     * {@code [Артур] отметил: Derinkuyu [Al Gebbar 1250, -340]} and a click on the tail copies the
+     * numbers (or lays in a course, when the mark names an entity). Stored through
+     * {@link coop.chat.CoopChatService#record}, so a burst of pings never eats either side's chat
+     * budget.
+     */
+    private void postMarkChatLine(String senderName, String label, String placeName,
+                                  float x, float y) {
+        try {
+            String name = label == null || label.isBlank()
+                    ? CoopUiLang.tr(coop.ui.CoopMapMark.UNNAMED_LABEL_EN,
+                    coop.ui.CoopMapMark.UNNAMED_LABEL_RU)
+                    : label.trim();
+            String text = CoopUiLang.tr("marked: " + name, "отметил: " + name);
+            coop.chat.CoopChatService.ChatMessage line = new coop.chat.CoopChatService.ChatMessage(
+                    "mark", senderName, text, clockMillis.getAsLong(),
+                    coop.chat.CoopChatSpot.at(placeName, x, y));
+            if (chatService.record(line) != null) {
+                coop.ui.CoopChatWindow.noteMessage();
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop could not post a map mark into the chat window", ex);
+        }
+    }
+
+    /**
      * The partner's mark landed. Session-gated like the log marker - a pre-session frame must not
      * put a line on a HUD belonging to no session - and a malformed body is a dropped frame, not an
      * exception: the reader is {@link CoopMessages#parseMapMark}.
@@ -13101,6 +13138,9 @@ public class CoopNetPump implements EveryFrameScript {
             }
             String line = coop.ui.CoopMapMarkText.feedLine(view);
             CoopFeed.post(line, MAP_MARK_FEED_COLOR, coop.ui.CoopFeed.Severity.IMPORTANT);
+            // R9: into the chat window too, with the coordinates the receiver can click.
+            postMarkChatLine(view.senderName(), mark.label(), view.systemName(),
+                    mark.x(), mark.y());
             // The same text on the HUD for a few seconds: the feed lives in the intel screen, and
             // the whole point of a mark is that it arrives while the receiver is flying.
             coop.ui.CoopHudNotice.show(line, now);
@@ -13285,8 +13325,11 @@ public class CoopNetPump implements EveryFrameScript {
                 return;
             }
             coop.chat.CoopChatService.ChatMessage accepted = chatService.accept(
-                    decoded.senderId(), decoded.senderName(), decoded.text(), clockMillis.getAsLong());
+                    decoded.senderId(), decoded.senderName(), decoded.text(),
+                    clockMillis.getAsLong(), decoded.spot());
             if (accepted != null) {
+                // R9: the HUD window counts it while collapsed; the feed keeps the transcript too.
+                coop.ui.CoopChatWindow.noteMessage();
                 coop.ui.CoopFeed.post("[Chat] " + accepted.senderName() + ": " + accepted.text(),
                         null, coop.ui.CoopFeed.Severity.IMPORTANT);
                 if (service.role() == CoopConnectionRole.HOST) {
@@ -14192,27 +14235,20 @@ public class CoopNetPump implements EveryFrameScript {
         }
     }
 
-    /** Opens the in-game co-op chat dialog from Intel or Partner Comm Link. */
+    /**
+     * Opens (or collapses) the in-game co-op chat <b>window</b> — from F8, Intel, or the Partner Comm
+     * Link. R9: no interaction dialog is involved any more, so there is no dialog slot to arbitrate
+     * and nothing to wait for; the world keeps running behind the window.
+     */
     private void requestChatDialog() {
-        if (!isGameplaySessionActive()) {
+        if (service == null || !isGameplaySessionActive()) {
             return;
         }
-        if (!chatMayRequest()) {
-            return;
+        try {
+            coop.ui.CoopChatWindow.toggle();
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop chat window could not be toggled", ex);
         }
-        chatDialogs.request(new coop.ui.CoopChatDialog(chatService, this::sendLocalChatMessage));
-    }
-
-    /** Chat outranks only trade and dialog-spectator; a reconnect/desync/lobby screen keeps the slot. */
-    private boolean chatMayRequest() {
-        return coop.ui.CoopDialogArbiter.mayRequest(coop.ui.CoopDialogArbiter.CHAT,
-                reconnectDialogs.isRequested() ? coop.ui.CoopDialogArbiter.RECONNECT : null,
-                desyncDialogs.isRequested() ? coop.ui.CoopDialogArbiter.DESYNC : null,
-                lobbyDialogs.isRequested() ? coop.ui.CoopDialogArbiter.LOBBY : null,
-                connectingDialogs.isRequested() ? coop.ui.CoopDialogArbiter.CONNECTING : null,
-                markDialogs.isRequested() ? coop.ui.CoopDialogArbiter.MARK : null,
-                allyRecoveryDialogs.isRequested() ? coop.ui.CoopDialogArbiter.ALLY_RECOVERY : null,
-                allyJoinDialogs.isRequested() ? coop.ui.CoopDialogArbiter.ALLY_JOIN : null);
     }
 
     private void sendLocalChatMessage(String text) {
@@ -14220,16 +14256,39 @@ public class CoopNetPump implements EveryFrameScript {
             return;
         }
         long now = clockMillis.getAsLong();
+        coop.chat.CoopChatSpot spot = chatSpotForOutgoing();
         coop.chat.CoopChatService.ChatMessage accepted = chatService.accept(
-                sessionState.localPlayerId(), sessionState.localName(), text, now);
+                sessionState.localPlayerId(), sessionState.localName(), text, now, spot);
         if (accepted == null) {
             return;
         }
+        coop.ui.CoopChatWindow.noteMessage();
         coop.ui.CoopFeed.post("[Chat] " + accepted.senderName() + ": " + accepted.text(),
                 null, coop.ui.CoopFeed.Severity.IMPORTANT);
         service.send(CoopMessages.chatMsg(
                 sessionState.sessionId(), service.nextSeq(), now,
                 coop.chat.CoopChatService.encode(accepted)));
+    }
+
+    /**
+     * R9: the spot an outgoing message carries, or null.
+     *
+     * <p>The window makes the coordinates clickable only when the line is <em>about</em> a place, and
+     * the one place a player is talking about mid-session is the partner's live mark - "regroup
+     * there", sent while the mark is up. No mark, no tail: a chat where every line carries coordinates
+     * would be a wall of them, and no information.
+     */
+    private coop.chat.CoopChatSpot chatSpotForOutgoing() {
+        try {
+            long now = clockMillis.getAsLong();
+            CoopMessages.MapMark mark = partnerMark;
+            if (mark == null || !coop.ui.CoopMapMark.isFresh(partnerMarkReceivedAtMillis, now)) {
+                return null;
+            }
+            return coop.chat.CoopChatSpot.at(markSystemName(mark.locationId()), mark.x(), mark.y());
+        } catch (RuntimeException | LinkageError ex) {
+            return null;
+        }
     }
 
     /** Opens the direct player-to-player trade dialog from Intel or Partner Comm Link. */

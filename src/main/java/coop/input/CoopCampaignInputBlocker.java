@@ -92,6 +92,14 @@ public class CoopCampaignInputBlocker implements CampaignInputListener {
     }
 
     private boolean shouldConsume(InputEventAPI event) {
+        if (chatWindowOwnsKeyboard() && isKeyboardEvent(event)) {
+            // R9: the chat window has the keyboard. It consumes every key itself (that is how the
+            // input row gets typed letters instead of the helm reacting to them), and both listeners
+            // sit at Integer.MAX_VALUE, so declining here is a fact rather than a race. Mouse input
+            // is deliberately not in this exception: the window is non-modal, and the interaction
+            // gate still owns the world's clicks while the partner holds a dialog.
+            return false;
+        }
         if (pingModeOwns(event)) {
             // R8.4: ping mode's clicks are the HUD listener's, not world input - and both listeners
             // sit at Integer.MAX_VALUE, so declining the event here is a fact rather than a race,
@@ -122,6 +130,26 @@ public class CoopCampaignInputBlocker implements CampaignInputListener {
                 return event.getEventValue() == org.lwjgl.input.Keyboard.KEY_ESCAPE;
             }
             return false;
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    /**
+     * True while the chat window holds the keyboard (R9). Its own try: the blocker runs on every
+     * frame of input and must never be the thing that throws.
+     */
+    private boolean chatWindowOwnsKeyboard() {
+        try {
+            return coop.ui.CoopChatWindow.ownsKeyboard();
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    private boolean isKeyboardEvent(InputEventAPI event) {
+        try {
+            return event.isKeyboardEvent();
         } catch (RuntimeException | LinkageError ex) {
             return false;
         }

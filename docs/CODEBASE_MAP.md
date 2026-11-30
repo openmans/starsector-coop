@@ -1,6 +1,6 @@
 # Codebase Map
 
-Orientation map for the Starsector co-op mod. Last checked against the tree on 2026-11-30 (0.2.50 / 0.98.5a-RC9).
+Orientation map for the Starsector co-op mod. Last checked against the tree on 2026-11-30 (0.3.0 / 0.98.5a-RC9).
 
 P26 remains PARTIAL only for manual native visual checks (M4/M5 paired storms/ghosts). M1/M2, shared wrecks, M3 and multi-guest ambient forks are implemented and unit-tested. Decisions and deferred gates live in [the plan](COOP_MP_IMPLEMENTATION_PLAN_V1.md#phase-26-hyperspace-ambient-world-replication-post-v1--slipstreams--abyssal-encounters); dated M3, M4 and M4/M5 acceptance reports retain the run history.
 
@@ -146,13 +146,13 @@ republish, and `ensureAllyAbility` (Phase 33: grants the `coop_ally` toggle and 
 on every load, the way vanilla's `AddAbility` rule command does, so a pre-0.1.4 save gets the
 toggle too).
 
-### `coop.net` (36 classes) - transport and pump
+### `coop.net` (37 classes) - transport and pump
 
 - `CoopNetService` - one TCP control channel per peer (JSON lines, reliable) plus one shared UDP
   channel, all non-blocking. Owns the listening socket, session token, sender id, peer table,
   counters, the UDP inbound filter (pinned source address -> envelope prefix parse -> session token)
   and the Phase 20.4 abuse limits.
-- `CoopNetPump` - the `EveryFrameScript` that drives everything: 15,171 lines at 0.2.50, the frame order above.
+- `CoopNetPump` - the `EveryFrameScript` that drives everything: 16,253 lines at 0.3.0, the frame order above.
 - `CoopNetPumpInstaller` - installs it as a transient script.
 - `CoopMessages` - the `Type` enum (including `FF_INTENT` and `BOUNTY_SET`), the envelope codec,
   datagram header parse, `isReliableOneShot`, `wireToken`, `MAX_DATAGRAM_CHUNKS`.
@@ -304,7 +304,7 @@ Owns: every wire type, since the enum lives here.
   sending, and refund discarded gifts there. `CoopNetPump` acknowledges a grant only after the
   wallet applies it; a refused write remains eligible for reliable replay after reconnect.
 
-### `coop.ui` (49 classes) - dialogs, HUD, intel pages
+### `coop.ui` (58 classes) - dialogs, HUD, chat window, intel pages
 
 - `CoopDialogArbiter` / `CoopDialogController` / `CoopDismissableDialog` - `showInteractionDialog`
   is exclusive, so one arbiter decides which coop dialog may ask for the slot and the controller
@@ -316,6 +316,32 @@ Owns: every wire type, since the enum lives here.
 - `CoopAllyEconomy` - the partner panel's numbers (supplies + daily drain, fuel/tank + per light
   year, cargo fill) formatted into HUD lines, with the five-second staleness rule. Engine-free, so
   `CoopLinkHud` only places the lines.
+- `CoopPartnerWhere` - the "where is my partner" row (`Artur · Al Gebbar · 1 240 su`, or `another
+  system`, or `no data`), read from the partner's mirror fleet; engine-free formatter plus the record
+  the pump fills.
+- `CoopChatWindow` - R9: the chat **window** drawn in the HUD pass, 380x150 (collapsed: a title bar
+  with the unread count). Static state on purpose: the input listener, the HUD and the pump are three
+  objects installed independently, and there is one window per player. Owns the input row (a
+  `StringBuilder`, because there is no `TextFieldAPI` outside a dialog), the Up/Down sent history
+  (`MAX_SENT_HISTORY = 20`), the last `VISIBLE_LINES = 8` lines, and the tail hit-test. Enter sends,
+  Esc collapses and keeps the draft, `ownsKeyboard()` is false while a vanilla dialog is up.
+- `CoopChatLine` / `coop.chat.CoopChatSpot` - one drawn line (`[Pilot] text` plus an optional tail)
+  and the tail itself: `[Al Gebbar 1250, -340]`, parsed strictly from the right so a place name may
+  contain spaces. A spot with an entity id lays in a course on click; one with only numbers copies
+  `1250, -340` to the clipboard.
+- `CoopPingMode` / `CoopPingButton` - R8.4 mouse ping: the `PING`/`ПИНГ` button in the bottom-right
+  corner toggles a click mode whose left click is converted with `sector.getViewport()` and sent
+  through the same `MAP_MARK` message as F10, labelled from `getMousedOverEntity()`. Right click or
+  Esc leaves; a token bucket allows 30 pings a second (`MIN_INTERVAL_MILLIS = 34`), surplus silently
+  dropped. The state is static because the input blocker has to decline those clicks too.
+- `CoopMapMark` / `CoopMapMarkText` - the received mark and its wording (feed line, HUD notice,
+  remaining TTL); the mark's chat tail comes from `CoopChatSpot`.
+- `CoopReport` / `CoopClipboard` - R8.4 "Скопировать отчёт": build, game version, mods, `COOP-*`
+  codes and the last 80 log lines, password-looking values redacted, bracketed by
+  `COOP-REPORT-BEGIN` / `COOP-REPORT-END` when written to the log. The clipboard is the first
+  destination; the page is the fallback.
+- `CoopPartnerFleetCards` / `CoopPartnerFleetInfoDialogPlugin` - F9 and the "Partner's Fleet" button:
+  the game's own ship cards for the partner's roster, built without entering a battle.
 - `CoopAllyJoinDialogPlugin` - the reinforcement prompt: fly your own ship, or send the fleet as an
   AI ally and watch from the observer seat.
 - `CoopDialogSpectatorPlugin` / `CoopDialogSpectatorState` / `CoopDialogSpectatorNativePlugin` /
@@ -327,9 +353,11 @@ Owns: every wire type, since the enum lives here.
   `CoopReconnectGuestDialog` / `CoopReconnectDialogPlugin`, `CoopDesyncDialog` / `CoopDesyncReason` /
   `CoopDoctorMarker`, `CoopMarkDialog`.
 - `CoopSessionIntel` / `CoopSessionIntelFeed` / `CoopSessionIntelModel`, `CoopSessionStatsIntel` /
-  `CoopSessionStatsView`, `CoopOptionsPage` / `CoopOptionsView`, `CoopSessionHelp` (the nine one-line
-  help items) - the intel pages, all transient (removed before every save, recreated after). Plus
-  `CoopFeed` (campaign message feed), `CoopCampaignNotice`, `CoopLiveDialogLine`, `CoopColors`.
+  `CoopSessionStatsView`, `CoopOptionsPage` / `CoopOptionsView`, `CoopSessionHelp` (the thirteen
+  one-line help items) - the intel pages, all transient (removed before every save, recreated after).
+  The session page also carries **Open Co-op Chat**, **Partner's Fleet**, **Copy Report** and the
+  per-player Kick buttons. Plus `CoopFeed` (campaign message feed), `CoopCampaignNotice`,
+  `CoopLiveDialogLine`, `CoopColors`, `CoopUiLang` (EN/RU strings, toggled live).
 
 ### The smaller packages
 
@@ -397,7 +425,9 @@ Owns: every wire type, since the enum lives here.
   with a pending/applied split so nothing applies retroactively. Owns `OPTIONS_SNAPSHOT`,
   `OPTIONS_APPLIED`.
 - **`coop.input`** (4) - `CoopCampaignInputBlocker` (guest time keys, `setSuspended` while a blocking
-  screen owns input), `CoopHostPauseInputListener`, `CoopMarkInputListener`.
+  screen owns input, and the R8.4/R9 rules that decline ping-mode clicks and hand the keyboard to the
+  chat window), `CoopHostPauseInputListener`, `CoopMarkInputListener`, `CoopChatInputListener` (the
+  `coop.chatKey` down edge plus every keystroke while the window owns the keyboard).
 - **`coop.stats`** (3) - `CoopSessionStats` (host-tallied, persisted under `coop.sessionStats`),
   `CoopSessionStatsCodec`, `CoopSessionStatsStore`. Owns `SESSION_STATS`, `SHIP_LOST`.
 - **`coop.mark`** (3) - `CoopMarkService`, `CoopMarkKey`, `CoopMarkFormat`: the `coop.markKey`
@@ -423,9 +453,12 @@ Owns: every wire type, since the enum lives here.
   `CoopStormSnapshot` and `CoopStormControl`. Forks and mod adapters share one parent-loader copy.
   The bridge references native/JDK types, not campaign/network/config classes. Runtime handlers and
   windows stay transient; native objects save primitive M4 metadata under their existing class names.
-- **`coop.trade`** (1), **`coop.chat`** (1) - direct player-to-player atomic
-  trade state machine (`CoopTradeSession` + `CoopTradeDialogPlugin`, `TRADE_SYNC`), in-game text
-  chat (`CoopChatService` + `CoopChatDialog`, `CHAT_MSG`, `coop.chatKey`).
+- **`coop.trade`** (4), **`coop.chat`** (3) - direct player-to-player atomic
+  trade state machine (`CoopTradeSession` + `CoopTradeDialogPlugin`, `TRADE_SYNC`), and the chat
+  service (`CoopChatService`: 100-message ring buffer, 240-character limit, 5 messages per 3 s per
+  sender, `CHAT_MSG`; the optional spot travels as four trailing fields an older peer ignores) with
+  `CoopChatLine` and `CoopChatSpot`. The window that draws the service lives in `coop.ui`; the modal
+  `CoopChatDialog` that used to is deleted.
 - **`coop.rng`** (1) and **`coop.presence`** (2) - system classloader only. `CoopRandom` is the
   deterministic session-seeded RNG the forks draw from; `CoopPresenceRegistry` is the multi-guest
   registry through which `coop.jar` tells the forked engine classes where all guests are;
@@ -433,7 +466,7 @@ Owns: every wire type, since the enum lives here.
 
 ## Wire Protocol
 
-Types are declared in `coop/net/CoopMessages.java` as `CoopMessages.Type`: **115 constants**. The
+Types are declared in `coop/net/CoopMessages.java` as `CoopMessages.Type`: **116 constants**. The
 envelope is flat JSON with six fields. With `coop.encryption=aes-gcm` and a `coop.password`, every
 TCP frame and UDP datagram is wrapped in `ENC1:<iv>:<ciphertext>` by `CoopTransportCodec` — the one
 seam all wire reads and writes pass through — and an unsealed frame is refused rather than decoded. Structured payloads travel as primitive text using
@@ -456,7 +489,7 @@ depth-2 redundancy on a lossy floor (`CoopDatagramRedundancy`).
   rate rise and the fallback pinning the floor.
 - **Reliable one-shots:** `MARKET_TXN`, `CREDITS_GRANT`, `WORLD_DELTA`, `RAID_RESULT`, `SHIP_LOST`,
   `COLONY_FOUNDED`, `COLONY_ABANDONED`, `COLONY_MGMT`, `REP_DELTA`, `GUEST_REP_DELTA`,
-  `FACTION_REL_DELTA`, `MARK`, `ALLY_BATTLE_RESULT`. Campaign events with no producer that would resend them, so the
+  `FACTION_REL_DELTA`, `MARK`, `SAVE_STATUS`, `ALLY_BATTLE_RESULT`. Campaign events with no producer that would resend them, so the
   transport acks (`RELIABLE_ACK`) and replays them across a socket replacement. Credit grants are
   acknowledged after wallet application. Resume accepts must match the live connection generation.
 - **Pre-session gating:** campaign traffic that arrives before a session is live is dropped with one
@@ -708,7 +741,7 @@ Most important first.
 | Market or storage sync | `coop/campaign/CoopMarketSync.java`; `coop/campaign/CoopMarketSyncGate.java`; `coop/campaign/CoopStorageUnlockSync.java`; `coop/campaign/CoopMarketIds.java` + `CoopMemberIds.java`; `coop/campaign/CoopShipDetail.java` + `CoopPersonDetail.java` |
 | Colony sync | `coop/colony/CoopColonySync.java`; `coop/colony/CoopColonyManagement.java`; `coop/colony/CoopColonyIncome.java`; `coop/rewards/CoopRewardSplitter.java`; `coop/colony/CoopExpeditionWarningSync.java`; `CoopCampaignReplicator.tickColony*` |
 | Launcher setting | `coop/config/CoopOptionsRegistry.java` (add the key to the schema first); `src/launcher/java/coop/launcher/CoopLauncherConfig.java`; `src/launcher/java/coop/launcher/CoopLauncherApp.java`; `coop/CoopModPlugin.java` (`publishLauncherProperties`, `oneShotConsentKeys`); `docs/player/INSTALL.md` |
-| A new hotkey or HUD line | `coop/input/CoopMarkInputListener.java` (the pattern); `CoopTimeLock.syncMarkInputListener`; `coop/ui/CoopLinkHud.java`; `coop/ui/CoopHudState.java` + `CoopHudNotice.java`; `coop/ui/CoopBitmapFont.java` for anything drawn rather than written |
+| A new hotkey or HUD line | `coop/input/CoopMarkInputListener.java` (the pattern); `CoopTimeLock.syncMarkInputListener`; `coop/ui/CoopLinkHud.java`; `coop/ui/CoopHudState.java` + `CoopHudNotice.java`; `coop/ui/CoopBitmapFont.java` for anything drawn rather than written; `coop/ui/CoopChatWindow.java` for the one HUD element that owns the keyboard; `coop/ui/CoopPingMode.java` + `CoopPingButton.java` for a click mode (static state, because the input blocker also has to decline the clicks); `CoopSessionHelp` (the key list is asserted to be complete) |
 | Handshake or connection refusal | `coop/handshake/CoopHandshakeManifest.java`; `coop/handshake/CoopHandshakeDiff.java`; `coop/net/CoopNetService.java` (lobby round, abuse limits, token filter); `coop/net/CoopConnectionDoctor.java` + `CoopPortMapper.java`; `coop/ui/CoopDesyncReason.java` + `CoopDesyncDialog.java` |
 | Save or rejoin | `coop/save/CoopSaveCheckpoint.java`; `coop/save/CoopSaveIndex.java`; `coop/save/CoopCampaignGuard.java`; `coop/seed/CoopSeedSync.java`; `coop/net/CoopReconnectCoordinator.java`; `coop/CoopModPlugin.java` (`configureXStream`, `beforeGameSave`, `afterGameSave`); `README_DEV.md` "Save-Visible State" |
 | Adding a bridge verb | `coop/debug/CoopAgentCommands.java`; `coop/debug/CoopAgentBridge.java`; `tools/starsector-mcp/lib/tools.js` + `lib/bridge-client.js`; `src/test/java/coop/debug/CoopAgentBridgeTest.java` (dormancy is pinned there); `README_DEV.md` "Agent Bridge And Starsector MCP" |

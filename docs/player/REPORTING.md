@@ -29,6 +29,27 @@ The doctor block can name the host's public address, so the zip can carry it. Ga
 copied without general redaction; the password scrubbing described above applies to the settings and
 launch line. Send the report privately if you do not want those files in a public thread.
 
+## The one-press report in game
+
+**Intel → Coop Session → Copy Report** builds the same story in one block, written for a chat message
+rather than a ZIP: the mod's build identity and git commit, the game version, every enabled mod with
+its version, the `COOP-*` codes that came up this session and the last 80 log lines. Anything in a
+line that looks like a password, a token or a key is replaced with `<redacted>` before it leaves the
+page, because a report is something players paste into public threads.
+
+The button tries the clipboard and tells you how many lines it copied. If the clipboard is refused
+(the engine's sandbox can block `java.awt` on first use), the same text is drawn on the page and a
+second button writes it into `starsector.log` between two markers:
+
+```text
+COOP-REPORT-BEGIN
+...the report...
+COOP-REPORT-END
+```
+
+That copy travels with the log file you were going to attach anyway, and `grep` for
+`COOP-REPORT-BEGIN` finds it in one jump.
+
 ## What to paste alongside it
 
 If a refusal or session-ended dialog appeared, paste the `[COOP-DOCTOR]` line from both sides.
@@ -86,7 +107,7 @@ Cyrillic or CJK note reads as escapes and both logs carry the identical characte
 There is no box in combat, inside a market or in any other dialog. The marker still lands, so say
 the number out loud or write it down and put the words in your post. Both players see
 `marked host#3` or `partner marked host#3` on the link readout for five seconds. Another key can be
-set in the launcher's Settings window under **Log marker key** (an LWJGL key name, `F10` for
+set in the launcher's Settings window under **Log marker key** (an LWJGL key name, `HOME` for
 example); the bug report zip carries the markers with the rest of the log.
 
 ## When the launcher cannot run

@@ -257,6 +257,9 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
         // session, so both the mode and its button rect start clear.
         CoopPingMode.setActive(false);
         CoopPingButton.clear();
+        // R9: the chat window's click rectangles belong to the previous frame; a stale one would
+        // swallow the first map click of the new session.
+        CoopChatWindow.clearActive();
         if (sector == null || pump == null) {
             return;
         }
@@ -396,6 +399,20 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
             CoopPingButton.draw(font, screenWidth, lineHeight);
         }
 
+        // R9: the chat window, bottom-left over the map. Drawn before the rows are placed, because
+        // the rows are lifted clear of it (see chatLift below) rather than drawn under an opaque
+        // panel. A dialog or menu owns the screen and its own keys, so the window goes away with
+        // them - it is non-modal, not screen-grabbing.
+        if (ui.isShowingDialog() || ui.isShowingMenu()) {
+            CoopChatWindow.clearActive();
+        } else {
+            CoopChatWindow.draw(font, screenWidth, screenHeight, lineHeight);
+        }
+        float chatLift = CoopChatWindow.isVisible()
+                ? CoopChatWindow.hudRowLift(corner, CoopChatWindow.activeRect(), screenWidth,
+                widestRowWidth(), lineHeight)
+                : 0f;
+
         if (hiddenByOption
                 || (cachedLine.isEmpty() && cachedStatusLine.isEmpty()
                         && cachedNetFaultLine.isEmpty() && cachedNoticeLine.isEmpty()
@@ -405,8 +422,9 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
             return;
         }
         // The first row's top edge, independent of any particular line's width: every stacked row
-        // below is placed relative to it, and so is the ally panel under the last one.
-        float firstRowY = anchor(corner, screenWidth, screenHeight, 0f, lineHeight).y();
+        // below is placed relative to it, and so is the ally panel under the last one. The chat
+        // window's lift (R9) is folded in here so one number moves the whole column together.
+        float firstRowY = anchor(corner, screenWidth, screenHeight, 0f, lineHeight).y() + chatLift;
         if (!cachedLine.isEmpty()) {
             float badgeWidth = font.width(cachedBadge);
             float totalWidth = font.width(cachedLine);
@@ -428,7 +446,7 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
             float bannerWidth = font.width(cachedPauseBanner);
             HudAnchor bannerAnchor = anchor(corner, screenWidth, screenHeight, bannerWidth, lineHeight);
             font.draw(cachedPauseBanner, bannerAnchor.x(),
-                    rowY(corner, bannerAnchor.y(), lineHeight, row), PAUSED_COLOR);
+                    rowY(corner, bannerAnchor.y() + chatLift, lineHeight, row), PAUSED_COLOR);
             row++;
         }
         if (!cachedStatusLine.isEmpty()) {
@@ -437,7 +455,7 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
             float statusWidth = font.width(cachedStatusLine);
             HudAnchor statusAnchor = anchor(corner, screenWidth, screenHeight, statusWidth, lineHeight);
             font.draw(cachedStatusLine, statusAnchor.x(),
-                    rowY(corner, statusAnchor.y(), lineHeight, row), statusColor());
+                    rowY(corner, statusAnchor.y() + chatLift, lineHeight, row), statusColor());
             row++;
         }
 
@@ -449,7 +467,7 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
             float saveWidth = font.width(cachedSaveLine);
             HudAnchor saveAnchor = anchor(corner, screenWidth, screenHeight, saveWidth, lineHeight);
             font.draw(cachedSaveLine, saveAnchor.x(),
-                    rowY(corner, saveAnchor.y(), lineHeight, row), SAVE_ROW_COLOR);
+                    rowY(corner, saveAnchor.y() + chatLift, lineHeight, row), SAVE_ROW_COLOR);
             row++;
         }
 
@@ -460,7 +478,7 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
             float whereWidth = font.width(cachedPartnerWhereLine);
             HudAnchor whereAnchor = anchor(corner, screenWidth, screenHeight, whereWidth, lineHeight);
             font.draw(cachedPartnerWhereLine, whereAnchor.x(),
-                    rowY(corner, whereAnchor.y(), lineHeight, row), PARTNER_WHERE_COLOR);
+                    rowY(corner, whereAnchor.y() + chatLift, lineHeight, row), PARTNER_WHERE_COLOR);
             row++;
         }
 
@@ -470,7 +488,7 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
             float markWidth = font.width(cachedMapMarkLine);
             HudAnchor markAnchor = anchor(corner, screenWidth, screenHeight, markWidth, lineHeight);
             font.draw(cachedMapMarkLine, markAnchor.x(),
-                    rowY(corner, markAnchor.y(), lineHeight, row), MAP_MARK_COLOR);
+                    rowY(corner, markAnchor.y() + chatLift, lineHeight, row), MAP_MARK_COLOR);
             row++;
         }
 
@@ -480,7 +498,7 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
             float faultWidth = font.width(cachedNetFaultLine);
             HudAnchor faultAnchor = anchor(corner, screenWidth, screenHeight, faultWidth, lineHeight);
             font.draw(cachedNetFaultLine, faultAnchor.x(),
-                    rowY(corner, faultAnchor.y(), lineHeight, row), NET_FAULT_COLOR);
+                    rowY(corner, faultAnchor.y() + chatLift, lineHeight, row), NET_FAULT_COLOR);
             row++;
         }
 
@@ -488,7 +506,7 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
             float noticeWidth = font.width(cachedNoticeLine);
             HudAnchor noticeAnchor = anchor(corner, screenWidth, screenHeight, noticeWidth, lineHeight);
             font.draw(cachedNoticeLine, noticeAnchor.x(),
-                    rowY(corner, noticeAnchor.y(), lineHeight, row), NOTICE_COLOR);
+                    rowY(corner, noticeAnchor.y() + chatLift, lineHeight, row), NOTICE_COLOR);
             row++;
         }
 
@@ -498,7 +516,7 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
             float pingWidth = font.width(cachedPingLine);
             HudAnchor pingAnchor = anchor(corner, screenWidth, screenHeight, pingWidth, lineHeight);
             font.draw(cachedPingLine, pingAnchor.x(),
-                    rowY(corner, pingAnchor.y(), lineHeight, row), highlightColor());
+                    rowY(corner, pingAnchor.y() + chatLift, lineHeight, row), highlightColor());
             row++;
         }
 
@@ -820,6 +838,11 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
             return;
         }
         try {
+            // R9 first: the chat window is drawn over everything the HUD owns, so a click that
+            // lands on it - or on a coordinate tail - must never become a fleet order or a ping.
+            if (handleChatWindowInput(events)) {
+                return;
+            }
             // R8.1 first, and before the dialog/menu guard below: the target of an open
             // interaction dialog is one of the two things a mark can be put on, so a dialog must
             // not make F10 dead. The key is consumed either way - vanilla has no use for F10 and a
@@ -869,6 +892,95 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
 
     @Override
     public void processCampaignInputPreFleetControl(List<InputEventAPI> events) {
+    }
+
+    /**
+     * R9: clicks on the chat window. The window is a panel drawn over the map, so a left click inside
+     * it is consumed - otherwise clicking a chat line would fly the fleet to the spot under the
+     * panel. On a coordinate tail the click does the tail's job: a course for the entity, or the
+     * coordinates on the clipboard with a line in the feed saying so.
+     *
+     * <p>The hit test uses the same UI-scaled mouse position the hover highlighting does, which is
+     * what makes "what was clicked" agree with "what was drawn".
+     *
+     * @return true when the frame's click belonged to the window
+     */
+    private boolean handleChatWindowInput(List<InputEventAPI> events) {
+        if (!CoopChatWindow.isVisible()) {
+            return false;
+        }
+        for (InputEventAPI ev : events) {
+            if (ev == null || ev.isConsumed()) {
+                continue;
+            }
+            try {
+                if (!ev.isMouseDownEvent()) {
+                    continue;
+                }
+                float scale = Math.max(0.5f, Global.getSettings().getScreenScaleMult());
+                float mx = ev.getX() / scale;
+                float my = ev.getY() / scale;
+                if (!CoopChatWindow.isPointInside(mx, my)) {
+                    continue;
+                }
+                ev.consume();
+                if (!CoopChatWindow.isOpen()) {
+                    // The collapsed title bar is the window's own button: clicking it expands.
+                    CoopChatWindow.open();
+                    return true;
+                }
+                coop.chat.CoopChatSpot spot = CoopChatWindow.tailAt(mx, my);
+                if (spot != null) {
+                    CoopChatWindow.activateSpot(spot, engineSpotTarget());
+                }
+                return true;
+            } catch (RuntimeException | LinkageError ignored) {
+                // A click that cannot be placed is not worth a frame, let alone a crash.
+            }
+        }
+        return false;
+    }
+
+    /** The engine half of a coordinate-tail click: campaign UI, clipboard, feed. */
+    private static CoopChatWindow.SpotTarget engineSpotTarget() {
+        return new CoopChatWindow.SpotTarget() {
+            @Override
+            public boolean layInCourse(String entityId) {
+                SectorAPI sector = Global.getSector();
+                return CoopChatWindow.layCourse(sector == null ? null : sector.getCampaignUI(),
+                        sector, entityId);
+            }
+
+            @Override
+            public boolean copy(String text) {
+                return CoopClipboard.copy(text).copied();
+            }
+
+            @Override
+            public void feed(String line) {
+                CoopFeed.post(line, null, CoopFeed.Severity.IMPORTANT);
+            }
+        };
+    }
+
+    /**
+     * The widest string the HUD's own rows can hold this frame, or {@code 0} when there are none.
+     * Used to decide whether the chat window is under the rows at all: a right-anchored HUD on a
+     * wide screen is nowhere near the bottom-left panel and must not be moved for it.
+     */
+    private float widestRowWidth() {
+        if (font == null) {
+            return 0f;
+        }
+        float widest = 0f;
+        for (String line : new String[]{cachedLine, cachedPauseBanner, cachedStatusLine,
+                cachedSaveLine, cachedPartnerWhereLine, cachedMapMarkLine, cachedNetFaultLine,
+                cachedNoticeLine, cachedPingLine}) {
+            if (line != null && !line.isEmpty()) {
+                widest = Math.max(widest, font.width(line));
+            }
+        }
+        return widest;
     }
 
     /**

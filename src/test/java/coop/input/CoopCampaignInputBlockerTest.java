@@ -247,6 +247,31 @@ class CoopCampaignInputBlockerTest {
         assertTrue(otherKey.consumed, "every other key stays blocked during the interaction");
     }
 
+    /**
+     * R9: the chat window is the one thing that legitimately needs the keyboard while the partner
+     * holds an interaction. The blocker must therefore leave keys alone - the chat listener consumes
+     * them - and must <b>not</b> extend that courtesy to the mouse, because the interaction claim is
+     * still about the world.
+     */
+    @Test
+    void theChatWindowKeepsTheKeyboardButNotTheMouse() {
+        CoopCampaignInputBlocker blocker = new CoopCampaignInputBlocker();
+        blocker.setInteractionBlocked(true);
+        RecordingInputEvent keyboard = RecordingInputEvent.keyboard();
+        RecordingInputEvent click = RecordingInputEvent.mouseClick();
+
+        coop.ui.CoopChatWindow.setOpen(true);
+        try {
+            blocker.processCampaignInputPreCore(List.of(keyboard.proxy(), click.proxy()));
+        } finally {
+            coop.ui.CoopChatWindow.resetForTests();
+        }
+
+        assertFalse(keyboard.consumed, "the chat window owns the keyboard while it is open");
+        assertTrue(click.consumed,
+                "a non-modal chat window must not hand the guest the world's clicks");
+    }
+
     private static final class RecordingInputEvent {
         private final String controlName;
         private final boolean activated;

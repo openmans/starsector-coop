@@ -16,6 +16,12 @@ import java.util.Map;
  * {@value #MAX_TEXT_LENGTH}-character message limit, sanitizes control characters, and applies a
  * per-sender token/window rate limit ({@value #MAX_PER_WINDOW} messages per
  * {@value #RATE_WINDOW_MILLIS} ms) so chat can never flood the reliable TCP stream.
+ *
+ * <p><b>R9: a message may carry a spot.</b> A line that answers a ping - or one that <em>is</em> a
+ * ping, posted into the window as a line - travels with the {@link CoopChatSpot} it is about, so the
+ * receiving window can draw a clickable coordinate tail. The spot is optional and travels as four
+ * trailing body fields that an older peer simply ignores (it reads field 3 as the text and never
+ * looks further), so the wire stays backward compatible.
  */
 public final class CoopChatService {
 
@@ -24,13 +30,24 @@ public final class CoopChatService {
     public static final int MAX_PER_WINDOW = 5;
     public static final long RATE_WINDOW_MILLIS = 3_000L;
 
-    public record ChatMessage(String senderId, String senderName, String text, long sentAtMillis) {
+    public record ChatMessage(String senderId, String senderName, String text, long sentAtMillis,
+                              CoopChatSpot spot) {
         public ChatMessage {
             senderId = senderId == null ? "" : senderId.trim();
             senderName = senderName == null || senderName.isBlank() ? "Pilot" : senderName.trim();
             text = sanitize(text);
         }
+
+        /** A message with no spot, which is most of them. */
+        public ChatMessage(String senderId, String senderName, String text, long sentAtMillis) {
+            this(senderId, senderName, text, sentAtMillis, null);
+        }
+
+        public boolean hasSpot() {
+            return spot != null;
+        }
     }
+
 
     private static volatile CoopChatService active;
 
@@ -55,6 +72,12 @@ public final class CoopChatService {
      */
     public synchronized ChatMessage accept(String senderId, String senderName,
                                            String rawText, long nowMillis) {
+        return accept(senderId, senderName, rawText, nowMillis, null);
+    }
+
+    /** {@link #accept(String, String, String, long)} with the spot the line is about, or null. */
+    public synchronized ChatMessage accept(String senderId, String senderName,
+                                           String rawText, long nowMillis, CoopChatSpot spot) {
         String clean = sanitize(rawText);
         if (clean.isEmpty()) {
             return null;
@@ -69,7 +92,25 @@ public final class CoopChatService {
         }
         timestamps.addLast(nowMillis);
 
-        ChatMessage msg = new ChatMessage(key, senderName, clean, nowMillis);
+        return store(new ChatMessage(key, senderName, clean, nowMillis, spot));
+    }
+
+    /**
+     * Stores a message without touching the sender's rate window.
+     *
+     * <p>For lines this side generates rather than receives: a {@code MAP_MARK} posted into the chat
+     * window as a line with its coordinates. Those must never consume the partner's chat budget - a
+     * player pinging six times in a second would otherwise be unable to type for the rest of the
+     * window.
+     */
+    public synchronized ChatMessage record(ChatMessage message) {
+        if (message == null || message.text().isEmpty()) {
+            return null;
+        }
+        return store(message);
+    }
+
+    private ChatMessage store(ChatMessage msg) {
         history.addLast(msg);
         while (history.size() > MAX_HISTORY) {
             history.pollFirst();
@@ -107,11 +148,23 @@ public final class CoopChatService {
         return sb.toString().trim();
     }
 
+    /**
+     * The wire body. Four fields are the message itself; a spot appends four more, which an older
+     * peer ignores because it never reads past the text. {@code CoopDelimited.field} escapes the
+     * separator inside every field, so a pipe in a message cannot shift the layout.
+     */
     public static String encode(ChatMessage msg) {
-        return CoopDelimited.field(msg.senderId()) + "|"
+        String base = CoopDelimited.field(msg.senderId()) + "|"
                 + CoopDelimited.field(msg.senderName()) + "|"
                 + msg.sentAtMillis() + "|"
                 + CoopDelimited.field(msg.text());
+        CoopChatSpot spot = msg.spot();
+        if (spot == null) {
+            return base;
+        }
+        return base + "|" + CoopDelimited.field(spot.place())
+                + "|" + spot.x() + "|" + spot.y()
+                + "|" + CoopDelimited.field(spot.entityId());
     }
 
     public static ChatMessage decode(String body) {
@@ -128,7 +181,21 @@ public final class CoopChatService {
         } catch (NumberFormatException ignored) {
             // keep 0
         }
-        ChatMessage msg = new ChatMessage(f.get(0), f.get(1), f.get(3), ts);
+        ChatMessage msg = new ChatMessage(f.get(0), f.get(1), f.get(3), ts, decodeSpot(f));
         return msg.text().isEmpty() ? null : msg;
+    }
+
+    /** The trailing spot fields, or null when the body carries none (or carries a broken one). */
+    private static CoopChatSpot decodeSpot(List<String> fields) {
+        if (fields.size() < 8) {
+            return null;
+        }
+        try {
+            return new CoopChatSpot(fields.get(4), Float.parseFloat(fields.get(5).trim()),
+                    Float.parseFloat(fields.get(6).trim()), fields.get(7));
+        } catch (NumberFormatException ex) {
+            // A spot with an unreadable number is a message without a spot, not a lost message.
+            return null;
+        }
     }
 }

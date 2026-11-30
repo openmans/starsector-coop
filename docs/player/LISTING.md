@@ -1,14 +1,15 @@
-# Starsector Coop V1 (0.2.50)
+# Starsector Coop V1 (0.3.0)
 
 Two to four people, two to four copies of Starsector 0.98.5a-RC9, one campaign. The sector is generated once
 from a shared seed and everyone flies around in it at the same time, on one calendar. The host's game
 is the authority: it runs the NPC fleets, the markets, the economy and the colonies, and every
 guest's game mirrors them. Joint battles are native: partners can fly their own ships in the same
 real-time fight, or send their fleet in as an AI ally and watch the battle from an observer seat.
-Your partner's open dialog mirrors onto your screen read-only, and a small panel under the link line
-shows their supplies, fuel and cargo fill. Author: AyoKeito.
+Your partner's open dialog mirrors onto your screen read-only, a small panel under the link line
+shows their supplies, fuel and cargo fill, and the chat is a window over the running campaign whose
+lines carry clickable coordinates. Author: AyoKeito.
 
-Everyone needs the same `coop-0.2.50.zip` from the [latest release](https://github.com/openmans/starsector-coop/releases/latest).
+Everyone needs the same `coop-0.3.0.zip` from the [latest release](https://github.com/openmans/starsector-coop/releases/latest).
 Keep copies of every save before updating.
 
 Русский перевод: [docs/player/ru/](ru/)
@@ -84,8 +85,22 @@ refit, weapon groups, hull damage and modules intact. Each game bills its own mo
 contents. Credits can also move from a Send credits row on the Coop Options page, or through Comm
 Link, with the amount put back if it cannot be delivered.
 
-**Chat.** **F8** (`coop.chatKey`) opens the in-game chat: four canned messages plus a free-text
-field. It stays above the campaign and yields to reconnects, desync dialogs and the lobby.
+**Chat.** **F8** (`coop.chatKey`) collapses or expands a chat window over the campaign map. The world
+keeps running and the mouse keeps driving the fleet while it is open - it is not a dialog and it
+does not take the screen. Type in any layout (Cyrillic included), Enter sends, Esc collapses the
+window and keeps the draft, and Up/Down walk the lines you have already sent; the collapsed title bar
+carries the unread count (`CHAT (3)`). A line that knows a place ends in a coordinate tail,
+`[Al Gebbar 1250, -340]`: click it and the game lays in a course when the tail names an entity, or
+copies the coordinates to the clipboard when it is only numbers, with a line in the feed saying so.
+The camera is not moved - the campaign API has no "look here" call.
+
+**Pointing at a spot.** **F10** marks the open dialog's target, your course, or your own fleet. For
+empty space, press **PING** in the bottom-right corner of the map and left-click anywhere: the click
+is converted through the campaign viewport and the mark lands on your partner's screen with the
+system name and the entity under the cursor, as a feed line, a HUD notice for a few seconds and a
+line in the chat window with the same clickable tail. Right-click or Esc leaves the mode; it is
+capped at 30 pings a second. With three or four players, a guest's mark is relayed by the host to
+every other guest with the original author's name on the line.
 
 **Colonies.** One player faction with multiple governors. Every player can found colonies, build
 industries and run the construction queue on the same colonies, one at a time in the colony screen.
@@ -108,7 +123,7 @@ command. A partner whose fleet is within `coop.allyJoinRange` (default `3000 su`
   from the **observer seat** (camera only, no ship, no input).
 
 The mirrored ships arrive with their owner's fit: weapons slot by slot, flux vents and capacitors,
-permanent mods, ordinary hullmods, and since 0.2.51 the firing groups themselves - which slot sits in
+permanent mods, ordinary hullmods, and in 0.3.0 the firing groups themselves - which slot sits in
 which group 1-5 and whether that group autofires - so the number keys mean the same weapons on both
 sides. A group left with no slot this install recognises is dropped, and the groups below it shift up
 one, because the engine has no empty group in combat. Fighters/wings, modules and weapon magazines do
@@ -140,12 +155,18 @@ the vault with `[Save ✓]`.
 
 **Reading the state.** A status line in a corner of the campaign screen shows role, session state,
 who is pausing and why (`Paused · guest Artur · fighting "Pirate Cruiser"`), round trip, packet loss
-and which transport your fleet positions travel over. Under it a partner panel shows their supplies
-and daily drain, fuel against the tank with the per-light-year cost, and cargo fill as a percentage;
-a sample older than five seconds reads `no data`. A
+and which transport your fleet positions travel over. Under it one row answers "where is my
+partner" (`Artur · Al Gebbar · 1 240 su`, `Artur · Corvus · another system`, or `no data`), the
+partner panel shows their supplies and daily drain, fuel against the tank with the per-light-year
+cost, and cargo fill as a percentage (a sample older than five seconds reads `no data`), and a save
+row reads `Save: partner saved` until your own save completes, then `Both saved - safe to quit`.
+**F9** opens the game's own ship cards for the partner's fleet - hull, weapons, mods and CR - without
+starting a battle. A
 "Coop Session" page in the intel screen adds link history, what your partner measures from their
-side, a log of everything that has gone wrong this session, and the **Release partner's pause** button
-while somebody else is holding the world. A "Coop Stats" page tallies the
+side, a log of everything that has gone wrong this session, the **Release partner's pause** button
+while somebody else is holding the world, **Open Co-op Chat** and **Partner's Fleet**, and a
+**Copy Report** button that puts the build, the game version, the mod list, the `COOP-*` codes seen
+this session and the last log lines on the clipboard in one block. A "Coop Stats" page tallies the
 campaign, and "Coop Options" holds the session rules and your own preferences.
 
 **Watching each other.** Your partner's open dialog mirrors onto your screen read-only: the real
@@ -186,8 +207,8 @@ The full list is in `docs/player/LIMITATIONS.md`. The ones worth knowing before 
 - **Encryption is opt-in.** Plaintext TCP/UDP is the default. Set `coop.encryption=aes-gcm` with the
   same `coop.password` on every PC for AES-256-GCM frame encryption; the password alone is only a
   join gate, not encryption. A VPN is still the simplest way to protect a session end to end.
-- **The Wingman Project is gone.** Its integration, option and installer offer were removed in
-  0.2.33; joint battles are native and need no third-party mod.
+- **The Wingman Project is gone.** Its integration, option and installer offer were removed; joint
+  battles are native and need no third-party mod.
 
 ## Accepted divergences
 
@@ -209,7 +230,11 @@ Places where the games legitimately read differently. None of these is a bug rep
 
 Every player presses **Logs**, then **Save a bug report**, in the launcher, and attaches every zip.
 That packs the logs before the next launch overwrites them, together with settings, the newest save
-and a summary. Passwords are scrubbed from the packed settings and launch line; logs and saves are
+and a summary. In game, **Intel → Coop Session → Copy Report** is the same story in one paste: the
+build, the game version, the mod list, the `COOP-*` codes seen this session and the last 80 log
+lines, with password-looking values redacted. If the clipboard refuses, the page shows the text and
+a button writes it to `starsector.log` between `COOP-REPORT-BEGIN` and `COOP-REPORT-END`.
+Passwords are scrubbed from the packed settings and launch line; logs and saves are
 copied without general redaction. One side's zip tells half the story, because a refusal is one
 machine rejecting the other.
 

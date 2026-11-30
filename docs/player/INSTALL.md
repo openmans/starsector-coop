@@ -42,7 +42,7 @@ Everything below is the same thing at length, plus what to do when a step does n
 | Thing | Requirement |
 |---|---|
 | Starsector version | `0.98.5a-RC9` on both. Other versions are refused for co-op. |
-| The co-op mod | The same packaged download, unzipped on both. Different build identities are refused even when the version number matches. |
+| The co-op mod | Version `0.3.0`, the same packaged download unzipped on both. Different build identities are refused even when the version number matches. |
 | Mod folder name | Exactly `coop`, so the path reads `<Starsector>\mods\coop` on both. |
 | Every other mod | Same list, same versions, on both. |
 | Ironman | Off on both. A session where either side is in Ironman mode is refused. |
@@ -56,7 +56,7 @@ For one-click setup on Windows, run **`Starsector Coop Launcher.exe`** from the
 [latest release](https://github.com/openmans/starsector-coop/releases/latest) — it downloads and
 unpacks the archive automatically.
 
-To install manually, download `coop-0.2.50.zip` from the
+To install manually, download `coop-0.3.0.zip` from the
 [latest release](https://github.com/openmans/starsector-coop/releases/latest).
 Both players need this packaged ZIP, which contains the launcher, game jars and data.
 
@@ -473,7 +473,7 @@ for them to close it, rather than pulling the pause out from under them.
 
 Every row shipped on the page is wired; `INERT_KEYS` is empty, so the old not-wired note no longer
 appears anywhere.
-`coop.guestColonizationConsent` was removed in 0.2.25 along with the rest of the unwired keys.
+`coop.guestColonizationConsent` was removed along with the rest of the unwired keys.
 
 Two session rules still work differently from the rest of the group. **Maximum guests** and
 **Reconnect grace** both print
@@ -589,7 +589,7 @@ campaign already in progress; use the options page for that.
 | `coop.feedVerbosity` | `all` | How much of the co-op event feed is shown: `all`, `important`, `minimal`. |
 | `coop.partnerColor` | unset | Colour of your partner's presence marker. Empty uses the built-in cyan preset. |
 | `coop.markKey` | `F11` | Which key writes a `COOP-MARK` line into both logs. An LWJGL key name (`F11`, `F9`, `HOME`); an unknown name is warned about in the log and falls back to `F11`. Read once when the game loads. |
-| `coop.chatKey` | `F8` | Which key opens the in-game chat. An LWJGL key name; an unknown name is warned about and falls back to `F8`. Read once when the game loads. Chat holds four canned messages plus a free-text field. |
+| `coop.chatKey` | `F8` | Which key opens the in-game chat. An LWJGL key name; an unknown name is warned about and falls back to `F8`. Read once when the game loads. `F8` collapses or expands the chat window: the campaign keeps running while it is open, Enter sends, Esc collapses it and keeps the draft, and Up/Down walk the lines you have already sent. |
 
 **One-shot and diagnostic keys.** These never appear in the shipped defaults file, and a value for
 one of them in `data\config\coop_options.json` is skipped with a warning. Your own settings file is
