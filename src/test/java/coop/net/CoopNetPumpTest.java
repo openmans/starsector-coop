@@ -6125,12 +6125,22 @@ class CoopNetPumpTest {
 
         coop.save.CoopSaveCheckpoint.notifyLocalGameSaved("host save");
 
-        assertEquals(1, service.sent.size());
+        // R8.3 added the second frame: the checkpoint orders the guest's autosave, and SAVE_STATUS
+        // tells it that this side's save is already on disk.
+        assertEquals(2, service.sent.size(), service.sent.toString());
         CoopMessages.Message checkpoint = service.sent.get(0);
         assertEquals(CoopMessages.Type.SAVE_CHECKPOINT, checkpoint.type());
         assertEquals("session-a", checkpoint.sessionId());
         assertEquals(1L, CoopMessages.requiredPayloadLong(checkpoint, "checkpointId"));
         assertEquals("host save", CoopMessages.requiredPayloadString(checkpoint, "reason"));
+
+        CoopMessages.Message status = service.sent.get(1);
+        assertEquals(CoopMessages.Type.SAVE_STATUS, status.type());
+        assertEquals("session-a", status.sessionId());
+        CoopMessages.SaveStatus parsed = CoopMessages.parseSaveStatus(status);
+        assertNotNull(parsed);
+        assertEquals(1L, parsed.seq(), "the first save of the session is sequence 1");
+        assertEquals("host save", parsed.reason());
     }
 
     @Test
@@ -10877,6 +10887,121 @@ class CoopNetPumpTest {
         long relayedStamp = inner.sections().get(0).sentGameTimeMillis();
         assertNotEquals(99_999L, relayedStamp, "Host must re-stamp relayed section onto host stream clock");
         assertTrue(relayedStamp >= 0L && relayedStamp < 10_000L, "Unexpected host clock stamp: " + relayedStamp);
+    }
+
+    /**
+     * R8.1, multi-guest tail: a guest's {@code MAP_MARK} must reach the other guests, and the host is
+     * the only seat that can do it — a guest's broadcast has exactly one peer, the host.
+     */
+    @Test
+    void hostRelaysAGuestsMapMarkToTheOtherGuestsAndNotBack() {
+        java.util.Map<String, List<CoopMessages.Message>> sentToTarget = new java.util.LinkedHashMap<>();
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST) {
+            @Override
+            public int peerCapacity() {
+                return 3;
+            }
+
+            @Override
+            public void sendTo(String senderId, CoopMessages.Message message) {
+                super.sendTo(senderId, message);
+                sentToTarget.computeIfAbsent(senderId, ignored -> new ArrayList<>()).add(message);
+            }
+        };
+        CoopSessionState session = new CoopSessionState(
+                new SequencedIds("lobby-a", "host-player", "session-a", "session-b"));
+        session.startHost("Host");
+        session.setMaxGuests(3);
+        session.hostAcceptGuest(new CoopPlayerInfo("guest-a", "Guest A"));
+        session.hostAcceptHandshake("guest-a");
+        session.hostAcceptGuest(new CoopPlayerInfo("guest-b", "Guest B"));
+        session.hostAcceptHandshake("guest-b");
+        session.recordSeedLock(123456789L, "coop-seed", "fingerprint-host");
+        session.recordSeedLockForGuest("guest-a", 123456789L, "coop-seed", "fingerprint-host");
+        session.recordSeedLockForGuest("guest-b", 123456789L, "coop-seed", "fingerprint-host");
+        session.releaseLobby();
+
+        AtomicLong now = new AtomicLong(1_000L);
+        Global.setSector(new RecordingSector(false).proxy());
+        CoopNetPump pump = new CoopNetPump(service, session, now::get,
+                () -> emptyManifest("0.98.5a-RC9", "commit-a"), () -> false,
+                () -> new CoopSeedSync.SeedData(123456789L, "coop-seed", "fingerprint-host"),
+                () -> "fingerprint-host",
+                () -> "coop-seed");
+
+        service.inbound.add(CoopMessages.mapMark("session-a", 1L, now.get(),
+                "loc-1", 100f, 200f, "Derinkuyu", now.get(), "Артур").withSenderId("guest-a"));
+        pump.advance(0f);
+
+        List<CoopMessages.Message> marksToGuestB = sentToTarget.getOrDefault("guest-b", List.of())
+                .stream()
+                .filter(m -> m.type() == CoopMessages.Type.MAP_MARK)
+                .toList();
+        assertFalse(marksToGuestB.isEmpty(), "the second guest must see the first guest's mark");
+        CoopMessages.MapMark relayed = CoopMessages.parseMapMark(marksToGuestB.get(0));
+        assertEquals("Артур", relayed.senderName(),
+                "the author rides in the body, so the receiver reads 'Артур отметил'");
+        assertEquals("Derinkuyu", relayed.label());
+        assertEquals("loc-1", relayed.locationId());
+        assertEquals("guest-a", marksToGuestB.get(0).senderId(),
+                "the original sender is preserved, not replaced by the relaying host");
+        assertTrue(sentToTarget.getOrDefault("guest-a", List.of()).stream()
+                        .noneMatch(m -> m.type() == CoopMessages.Type.MAP_MARK),
+                "never back to the author");
+        assertFalse(service.sendToTargets.contains("host-player"),
+                "a relay is a unicast per other guest, never to itself: " + service.sendToTargets);
+    }
+
+    /**
+     * The loop guard is the role branch: the host's own mark leaves as a broadcast, so a frame stamped
+     * with the host's own player id must never be relayed again — otherwise a two-guest session would
+     * echo it forever.
+     */
+    @Test
+    void theHostNeverRelaysAMarkStampedWithItsOwnPlayerId() {
+        java.util.Map<String, List<CoopMessages.Message>> sentToTarget = new java.util.LinkedHashMap<>();
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST) {
+            @Override
+            public int peerCapacity() {
+                return 3;
+            }
+
+            @Override
+            public void sendTo(String senderId, CoopMessages.Message message) {
+                super.sendTo(senderId, message);
+                sentToTarget.computeIfAbsent(senderId, ignored -> new ArrayList<>()).add(message);
+            }
+        };
+        CoopSessionState session = new CoopSessionState(
+                new SequencedIds("lobby-a", "host-player", "session-a", "session-b"));
+        session.startHost("Host");
+        session.setMaxGuests(3);
+        session.hostAcceptGuest(new CoopPlayerInfo("guest-a", "Guest A"));
+        session.hostAcceptHandshake("guest-a");
+        session.hostAcceptGuest(new CoopPlayerInfo("guest-b", "Guest B"));
+        session.hostAcceptHandshake("guest-b");
+        session.recordSeedLock(123456789L, "coop-seed", "fingerprint-host");
+        session.recordSeedLockForGuest("guest-a", 123456789L, "coop-seed", "fingerprint-host");
+        session.recordSeedLockForGuest("guest-b", 123456789L, "coop-seed", "fingerprint-host");
+        session.releaseLobby();
+
+        AtomicLong now = new AtomicLong(2_000L);
+        Global.setSector(new RecordingSector(false).proxy());
+        CoopNetPump pump = new CoopNetPump(service, session, now::get,
+                () -> emptyManifest("0.98.5a-RC9", "commit-a"), () -> false,
+                () -> new CoopSeedSync.SeedData(123456789L, "coop-seed", "fingerprint-host"),
+                () -> "fingerprint-host",
+                () -> "coop-seed");
+
+        service.inbound.add(CoopMessages.mapMark("session-a", 1L, now.get(),
+                "loc-1", 10f, 20f, "Mine", now.get(), "Host").withSenderId("host-player"));
+        pump.advance(0f);
+
+        boolean anyMarkRelayed = sentToTarget.values().stream()
+                .flatMap(List::stream)
+                .anyMatch(m -> m.type() == CoopMessages.Type.MAP_MARK);
+        assertFalse(anyMarkRelayed,
+                "the host's own mark already went out as a broadcast: " + sentToTarget);
     }
 
     private static RecordingNetService recordingHostWithDropTracking(List<String> dropped) {

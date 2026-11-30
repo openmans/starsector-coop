@@ -91,7 +91,8 @@ class CoopMessageTypePolicyTest {
             CoopMessages.Type.SESSION_LOAD,
             CoopMessages.Type.WORLD_FINGERPRINT,
             CoopMessages.Type.ALLY_ECONOMY,
-            CoopMessages.Type.MAP_MARK);
+            CoopMessages.Type.MAP_MARK,
+            CoopMessages.Type.SAVE_STATUS);
 
     // ---- table: CoopNetService.coalesceKey(Message) ------------------------------------------
     // Whitelist of whole-state snapshots that may supersede a queued copy of themselves; every
@@ -163,6 +164,9 @@ class CoopMessageTypePolicyTest {
             // R8.1: a marked spot is pressed once and sent once, and there is no snapshot that
             // would recreate it - a lost mark is a player pointing at nothing.
             CoopMessages.Type.MAP_MARK,
+            // R8.3: nothing re-derives "the partner's save completed"; the receiver's sequence
+            // check is what makes a replayed copy harmless.
+            CoopMessages.Type.SAVE_STATUS,
             // Phase 33: the only report of what a battle on the other engine did to this player's
             // ships. Nothing re-sends it, and losing it leaves the owner flying wrecks.
             CoopMessages.Type.ALLY_BATTLE_RESULT,
@@ -237,6 +241,9 @@ class CoopMessageTypePolicyTest {
             // R8.1: the same argument, and stronger - the spot has not moved, so a mark written a
             // frame before the socket died still means the partner can go there.
             CoopMessages.Type.MAP_MARK,
+            // R8.3: "the partner's save finished" does not become false when the socket dies, and
+            // dropping it would leave the local indicator waiting for a save already on disk.
+            CoopMessages.Type.SAVE_STATUS,
             // Phase 33: both halves describe a battle on the other engine that the drop edge does
             // not un-fight.
             CoopMessages.Type.ALLY_BATTLE_JOIN, CoopMessages.Type.ALLY_BATTLE_RESULT,

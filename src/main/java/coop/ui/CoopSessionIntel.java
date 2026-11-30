@@ -136,6 +136,12 @@ public class CoopSessionIntel extends BaseIntelPlugin {
     static final String BUTTON_RELEASE_PAUSE = "coop_release_partner_pause";
     /** R6.4: the native fleet-info cards for the partner's mirror; disabled when it is elsewhere. */
     static final String BUTTON_PARTNER_FLEET = "coop_partner_fleet";
+    /** R8.4: copies the support report to the system clipboard, or shows it when there is none. */
+    static final String BUTTON_COPY_REPORT = "coop_copy_report";
+    /** R8.4 fallback: writes the same report into {@code starsector.log} between the report markers. */
+    static final String BUTTON_LOG_REPORT = "coop_log_report";
+    /** R8.4: collapses the on-page report without rebuilding it. */
+    static final String BUTTON_HIDE_REPORT = "coop_hide_report";
 
     /**
      * R2: button id for one guest's Kick row.
@@ -166,6 +172,24 @@ public class CoopSessionIntel extends BaseIntelPlugin {
     /** R4: whether the help list is currently expanded; for tests and for the button label. */
     public boolean isHelpOpen() {
         return helpOpen;
+    }
+
+    /**
+     * R8.4: the last report built on this page, held so the fallback block can be re-rendered and
+     * logged without rebuilding it (a rebuild would walk the mod list again and could quote a
+     * different log tail than the one the player is looking at). Empty until the button is pressed.
+     */
+    private String reportText = "";
+
+    /** R8.4: whether the last press actually reached the clipboard; the fallback block depends on it. */
+    private boolean reportCopied;
+
+    /** R8.4: one line under the copy button — copied / unavailable and what to do instead. */
+    private String reportStatus = "";
+
+    /** For tests: the report text the page is holding, or {@code ""}. */
+    public String reportTextForTest() {
+        return reportText;
     }
 
     // ---- registration ----------------------------------------------------------------------------
@@ -466,6 +490,15 @@ public class CoopSessionIntel extends BaseIntelPlugin {
         if (CoopSessionIntelFeed.isTradeAvailable()) {
             info.addButton("Trade with Partner", BUTTON_OPEN_TRADE, 220f, 26f, 6f);
         }
+        if (CoopSessionIntelFeed.isReportAvailable()) {
+            // R8.4: the support button, next to the other page-level actions rather than buried in
+            // the report block, because the report is exactly what a player is told to send.
+            info.addButton(CoopUiLang.tr("Copy Report", "Скопировать отчёт"),
+                    BUTTON_COPY_REPORT, 260f, 24f, 8f);
+            if (!reportStatus.isEmpty()) {
+                info.addPara(reportStatus, 3f, reportCopied ? highlight : gray);
+            }
+        }
 
         renderPlayers(info, value, highlight, gray);
         renderPauseRelease(info, highlight, gray);
@@ -475,6 +508,7 @@ public class CoopSessionIntel extends BaseIntelPlugin {
         renderReachability(info, value, highlight);
         renderEvents(info, value, gray);
         renderHistory(info, value, highlight, gray);
+        renderReport(info, highlight, gray);
     }
 
     /**
@@ -718,6 +752,25 @@ public class CoopSessionIntel extends BaseIntelPlugin {
             // R6.4: the pump opens the engine's fleet cards and posts the feed line when the mirror is
             // not here; the page itself is unchanged either way, so no re-render is needed.
             CoopSessionIntelFeed.requestShowPartnerFleetInfo();
+        } else if (BUTTON_COPY_REPORT.equals(buttonId)) {
+            // R8.4: one press, one report. Works without a clipboard by holding the text on this
+            // page; the second button in that block writes the same text into starsector.log.
+            copyReportOrShowIt();
+            if (ui != null) {
+                ui.updateUIForItem(this);
+            }
+        } else if (BUTTON_LOG_REPORT.equals(buttonId)) {
+            writeReportToLog();
+            if (ui != null) {
+                ui.updateUIForItem(this);
+            }
+        } else if (BUTTON_HIDE_REPORT.equals(buttonId)) {
+            reportText = "";
+            reportStatus = "";
+            reportCopied = false;
+            if (ui != null) {
+                ui.updateUIForItem(this);
+            }
         } else if (buttonId instanceof KickButton kick) {
             // The pump answers whether the guest was actually dropped. Either way the page is
             // re-rendered: on a success the row is gone, and on a refusal the row is still there,
@@ -726,6 +779,132 @@ public class CoopSessionIntel extends BaseIntelPlugin {
             if (ui != null) {
                 ui.updateUIForItem(this);
             }
+        }
+    }
+
+    // ---- R8.4: the support report ------------------------------------------------------------------
+
+    /**
+     * Builds the report once, tries the clipboard, and keeps the text either way.
+     *
+     * <p><b>The fallback is the page, not a second dialog.</b> The intel page's large description is
+     * already a scrolling surface the player knows how to open, so when the clipboard refuses the
+     * report is drawn here in full plus a button that writes it into {@code starsector.log} between
+     * {@code COOP-REPORT-BEGIN} / {@code COOP-REPORT-END} — the file the player is being asked to send
+     * anyway. Two destinations, one text: whatever a player can copy, they can also attach.
+     *
+     * <p>Wrapped in {@code Throwable} around the clipboard call specifically: a refused
+     * {@code java.awt} class load surfaces as an {@code Error} at first use (see
+     * {@link CoopClipboard}), and a support button must degrade to the on-page copy rather than take
+     * the intel tab down with it.
+     */
+    private void copyReportOrShowIt() {
+        String report;
+        try {
+            report = CoopSessionIntelFeed.requestSessionReport();
+        } catch (RuntimeException | LinkageError ex) {
+            report = "";
+        }
+        if (report == null || report.isEmpty()) {
+            reportText = "";
+            reportCopied = false;
+            reportStatus = CoopUiLang.tr(
+                    "The report is not available in this session.",
+                    "Отчёт в этой сессии недоступен.");
+            return;
+        }
+        reportText = report;
+        int lines = CoopReport.lineCount(report);
+        CoopClipboard.Result result;
+        try {
+            result = CoopClipboard.copy(report);
+        } catch (Throwable ex) {
+            CoopLog.warn(CoopSessionIntel.class,
+                    "The clipboard refused the coop report; showing it on the page instead", ex);
+            result = new CoopClipboard.Result(false, "clipboard unavailable");
+        }
+        reportCopied = result.copied();
+        if (reportCopied) {
+            reportStatus = CoopUiLang.tr(
+                    "Copied to the clipboard: " + lines + " lines.",
+                    "Скопировано в буфер обмена: " + lines + " строк.");
+            return;
+        }
+        reportStatus = CoopUiLang.tr(
+                "The clipboard is unavailable (" + result.reason() + "). The report is below:"
+                        + " press \"Write report to log\" and send starsector.log.",
+                "Буфер обмена недоступен (" + result.reason() + "). Отчёт ниже: нажмите"
+                        + " «Записать отчёт в лог» и пришлите starsector.log.");
+    }
+
+    /**
+     * Writes the report into the game log, one line at a time, through
+     * {@link CoopLog#logReportLine} so the log line cannot push the very tail it is quoting out of
+     * the ring. The {@code BEGIN}/{@code END} markers are already inside the text.
+     */
+    private void writeReportToLog() {
+        String text = reportText;
+        if (text == null || text.isEmpty()) {
+            try {
+                text = CoopSessionIntelFeed.requestSessionReport();
+            } catch (RuntimeException | LinkageError ex) {
+                text = "";
+            }
+        }
+        if (text == null || text.isEmpty()) {
+            reportStatus = CoopUiLang.tr(
+                    "There is nothing to write: build the report first.",
+                    "Записывать нечего: сначала сформируйте отчёт.");
+            return;
+        }
+        reportText = text;
+        try {
+            for (String line : CoopReport.lines(text)) {
+                CoopLog.logReportLine(CoopSessionIntel.class, line);
+            }
+            reportStatus = CoopUiLang.tr(
+                    "Written to starsector.log between " + CoopReport.BEGIN + " and "
+                            + CoopReport.END + ".",
+                    "Записано в starsector.log между " + CoopReport.BEGIN + " и "
+                            + CoopReport.END + ".");
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopSessionIntel.class, "Could not write the coop report to the log", ex);
+            reportStatus = CoopUiLang.tr(
+                    "The report could not be written to the log.",
+                    "Отчёт не удалось записать в лог.");
+        }
+    }
+
+    /**
+     * The on-page report, drawn last so it cannot push the live sections off the top of the page.
+     * Only present after a press, and only in full when the clipboard failed — a successful copy needs
+     * one status line, not a hundred rows of text over the diagnostics the player came for.
+     */
+    private void renderReport(TooltipMakerAPI info, Color highlight, Color gray) {
+        if (reportText == null || reportText.isEmpty()) {
+            return;
+        }
+        info.addSectionHeading(CoopUiLang.tr("Support report", "Отчёт для поддержки"),
+                Alignment.MID, 12f);
+        info.addPara(CoopUiLang.tr(
+                        "One text: the clipboard, this page, and starsector.log. It carries no passwords"
+                                + " or keys.",
+                        "Один текст: буфер обмена, эта страница и starsector.log. Паролей и ключей в нём нет."),
+                4f, gray);
+        if (reportCopied) {
+            info.addPara(CoopUiLang.tr("Already on the clipboard - " + CoopReport.lineCount(reportText)
+                            + " lines.", "Уже в буфере обмена - " + CoopReport.lineCount(reportText)
+                            + " строк."), 4f, highlight);
+            return;
+        }
+        info.addButton(CoopUiLang.tr("Write Report to Log", "Записать отчёт в лог"),
+                BUTTON_LOG_REPORT, 260f, 24f, 6f);
+        info.addButton(CoopUiLang.tr("Hide Report", "Скрыть отчёт"),
+                BUTTON_HIDE_REPORT, 200f, 24f, 6f);
+        float pad = 2f;
+        for (String line : CoopReport.lines(reportText)) {
+            info.addPara(line, pad);
+            pad = 0f;
         }
     }
 

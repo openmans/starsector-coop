@@ -82,6 +82,8 @@ public final class CoopSessionIntelFeed {
     /** R6.4: whether the partner's fleet cards can be opened, and the press that opens them. */
     private volatile java.util.function.BooleanSupplier partnerFleetAvailable;
     private volatile java.util.function.BooleanSupplier partnerFleetOpener;
+    /** R8.4: builds the support report text; the page copies it or falls back to showing it. */
+    private volatile java.util.function.Supplier<String> reportBuilder;
 
     /** Wall-clock timestamp plus the line; the display age is derived at snapshot time. */
     private record EventEntry(long atMillis, String line) {
@@ -469,6 +471,43 @@ public final class CoopSessionIntelFeed {
             return opener.getAsBoolean();
         } catch (RuntimeException | LinkageError ex) {
             return false;
+        }
+    }
+
+    /**
+     * R8.4: registers the builder behind the "copy report" button.
+     *
+     * <p>A supplier rather than published data: the report is built on a button press, once, from
+     * whatever the session looks like at that moment. Building it on a cadence would cost a mod-list
+     * walk and a log-tail copy for a text nobody reads until they ask.
+     */
+    public void setReportHook(java.util.function.Supplier<String> builder) {
+        this.reportBuilder = builder;
+    }
+
+    /** Whether the page should draw the "copy report" row: a session is live and a builder exists. */
+    public static boolean isReportAvailable() {
+        CoopSessionIntelFeed feed = active;
+        return feed != null && feed.reportBuilder != null
+                && feed.currentRole() != CoopConnectionRole.NONE;
+    }
+
+    /**
+     * The report text for one press, or {@code ""} when there is nothing to report (no pump, no
+     * builder, or the builder threw — a support button that can take the intel page down is worse
+     * than one that says "unavailable").
+     */
+    public static String requestSessionReport() {
+        CoopSessionIntelFeed feed = active;
+        java.util.function.Supplier<String> builder = feed == null ? null : feed.reportBuilder;
+        if (builder == null) {
+            return "";
+        }
+        try {
+            String report = builder.get();
+            return report == null ? "" : report;
+        } catch (RuntimeException | LinkageError ex) {
+            return "";
         }
     }
 

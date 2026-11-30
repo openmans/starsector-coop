@@ -43,7 +43,7 @@ class CoopSessionHelpTest {
         assertTrue(items.size() <= CoopSessionHelp.MAX_ITEMS,
                 "a scrolling page is not a quick reference: " + items.size());
         assertEquals(CoopSessionHelp.MIN_ITEMS, 8);
-        assertEquals(CoopSessionHelp.MAX_ITEMS, 12);
+        assertEquals(CoopSessionHelp.MAX_ITEMS, 13);
     }
 
     @Test

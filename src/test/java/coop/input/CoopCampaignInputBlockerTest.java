@@ -188,6 +188,51 @@ class CoopCampaignInputBlockerTest {
     }
 
     @Test
+    void pingModeClicksAndEscapeReachTheirListenerWhileTheInteractionIsBlocked() {
+        CoopCampaignInputBlocker blocker = new CoopCampaignInputBlocker();
+        blocker.setInteractionBlocked(true);
+        coop.ui.CoopPingMode.resetForTests();
+        coop.ui.CoopPingMode.setActive(true);
+        try {
+            RecordingInputEvent mapClick = RecordingInputEvent.mouseClickAt(700, 500);
+            RecordingInputEvent esc = RecordingInputEvent.keyEvent(org.lwjgl.input.Keyboard.KEY_ESCAPE);
+            RecordingInputEvent otherKey = RecordingInputEvent.keyEvent(org.lwjgl.input.Keyboard.KEY_A);
+
+            blocker.processCampaignInputPreCore(
+                    List.of(mapClick.proxy(), esc.proxy(), otherKey.proxy()));
+
+            // An armed ping mode owns the map click and the Esc that leaves it, on every role - the
+            // guest's blocker must not swallow the one gesture the HUD advertises.
+            assertFalse(mapClick.consumed, "a ping-mode map click must reach its listener");
+            assertFalse(esc.consumed, "Esc is how the mode is left");
+            assertTrue(otherKey.consumed, "every other key stays blocked during the interaction");
+        } finally {
+            coop.ui.CoopPingMode.resetForTests();
+        }
+    }
+
+    @Test
+    void aClickOnThePingButtonReachesItsListenerEvenWhileTheModeIsOff() {
+        CoopCampaignInputBlocker blocker = new CoopCampaignInputBlocker();
+        blocker.setInteractionBlocked(true);
+        coop.ui.CoopPingMode.resetForTests();
+        coop.ui.CoopPingButton.setActiveRectForTest(
+                new coop.ui.CoopLinkHud.PillRect(1728f, 40f, 84f, 23f));
+        try {
+            RecordingInputEvent onButton = RecordingInputEvent.mouseClickAt(1760, 50);
+            RecordingInputEvent elsewhere = RecordingInputEvent.mouseClickAt(400, 400);
+
+            blocker.processCampaignInputPreCore(List.of(onButton.proxy(), elsewhere.proxy()));
+
+            assertFalse(onButton.consumed, "the button must be clickable while the mode is off");
+            assertTrue(elsewhere.consumed, "the rest of the map stays blocked during the interaction");
+        } finally {
+            coop.ui.CoopPingButton.setActiveRectForTest(null);
+            coop.ui.CoopPingMode.resetForTests();
+        }
+    }
+
+    @Test
     void theMapMarkKeyReachesItsListenerEvenWhileAnInteractionIsBlocked() {
         CoopCampaignInputBlocker blocker = new CoopCampaignInputBlocker();
         blocker.setInteractionBlocked(true);

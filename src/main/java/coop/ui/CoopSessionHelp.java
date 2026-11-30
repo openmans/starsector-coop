@@ -26,11 +26,12 @@ public final class CoopSessionHelp {
 
     /**
      * The roadmap's floor and ceiling for this list. Held here rather than in a test so the page and
-     * the test agree on what "short" means; a growing list is a decision, not an accident. Twelve
-     * since R8 added the two keys/rows a player has to know about (F10 mark, the partner-where row).
+     * the test agree on what "short" means; a growing list is a decision, not an accident. Thirteen
+     * since R8.4 added the copy-report button — the one control a player is told to press before
+     * asking for help.
      */
     public static final int MIN_ITEMS = 8;
-    public static final int MAX_ITEMS = 12;
+    public static final int MAX_ITEMS = 13;
 
     private CoopSessionHelp() {
     }
@@ -84,6 +85,9 @@ public final class CoopSessionHelp {
                 CoopUiLang.tr(
                         "Files for a bug: starsector.log in the Starsector folder, plus the launcher's \"Bug report\" zip (log + settings + save).",
                         "Файлы для бага: starsector.log в папке Starsector и zip из \"Bug report\" в лаунчере (лог + настройки + сейв)."),
+                CoopUiLang.tr(
+                        "Copy report: Intel - Coop Session - \"Copy Report\": build, game, mods, COOP codes and the last log lines in one block.",
+                        "Скопировать отчёт: Intel - Coop Session - «Скопировать отчёт»: билд, игра, моды, коды COOP и последние строки лога одним блоком."),
                 CoopUiLang.tr(
                         "COOP-CRYPTO - the two installs could not open each other's frames: check that coop.password and coop.encryption match.",
                         "COOP-CRYPTO - установки не смогли расшифровать кадры друг друга: проверьте, что coop.password и coop.encryption совпадают."),

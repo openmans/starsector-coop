@@ -461,7 +461,20 @@ public final class CoopMessages {
          * <p>A peer built before this type existed counts the frame as invalid (one WARN, no
          * disconnect), which the handshake's build pin makes acceptable.
          */
-        MAP_MARK
+        MAP_MARK,
+        /**
+         * R8.3, either direction: "I have just completed a save, sequence N". The missing half of
+         * the coordinated-save channel — {@code SAVE_CHECKPOINT} orders the guest's autosave and
+         * {@code SAVE_CHECKPOINT_RESULT} only speaks when that autosave had to wait behind a screen,
+         * so the ordinary case left each side unable to say whether the other had actually written.
+         * This is what lets the feed and the HUD answer "оба сохранились, можно выходить".
+         *
+         * <p>Sequence-scoped rather than time-scoped: the two machines' wall clocks disagree, so a
+         * receiver pairs on the sender's monotonic counter and its own save round (see
+         * {@link coop.net.CoopSaveStatus}). A peer built before this type existed counts the frame as
+         * invalid (one WARN, no disconnect), which the handshake's build pin makes acceptable.
+         */
+        SAVE_STATUS
     }
 
     /**
@@ -521,6 +534,11 @@ public final class CoopMessages {
                  // R8.1: one press, one send. Nothing re-derives "the spot I pointed at", and a
                  // mark that reaches neither player is a key that does nothing.
                  MAP_MARK,
+                 // R8.3: nothing re-derives "the partner's save completed". Losing it leaves the
+                 // indicator claiming the partner has not saved when the file is already on disk,
+                 // which is worse than no indicator at all; the receiver's sequence check drops a
+                 // duplicate replay.
+                 SAVE_STATUS,
                   // Phase 33: the only report of what a battle on the other engine did to this
                   // player's ships. Nothing re-sends it and nothing else carries the same facts.
                   ALLY_BATTLE_RESULT,
@@ -3156,6 +3174,66 @@ public final class CoopMessages {
         } catch (RuntimeException ex) {
             return fallback;
         }
+    }
+
+    // ---- R8.3: each side reports its own completed save -------------------------------------------
+
+    /** Longest {@code reason} that comes off the wire; it is a log/feed qualifier, not a sentence. */
+    public static final int SAVE_STATUS_MAX_REASON = 48;
+
+    /**
+     * One completed save, either direction. See {@link Type#SAVE_STATUS}.
+     *
+     * <p>{@code seq} is the sender's monotonic save counter and the only field the receiver decides
+     * on: a copy whose {@code seq} is not greater than the last one accepted is a replay and is
+     * dropped. {@code atMillis} is the sender's wall clock, carried for the log and never compared
+     * against the receiver's clock — two machines in one session routinely differ by minutes.
+     */
+    public record SaveStatus(long seq, long atMillis, String reason) {
+        public SaveStatus {
+            reason = reason == null ? "" : reason;
+        }
+    }
+
+    /**
+     * The wire body: {@code seq|atMillis|reason}. Same shape as the other Phase 12 bodies — one
+     * string through {@link #bodyMessage}, pipe-separated, every field sanitised of pipes first so
+     * the far side's split cannot drift by one field.
+     */
+    public static String saveStatusBody(long saveSeq, long atMillis, String reason) {
+        return saveSeq + "|" + atMillis + "|" + mapMarkField(reason, SAVE_STATUS_MAX_REASON);
+    }
+
+    /** One completed save, either direction. */
+    public static Message saveStatus(String sessionId, long seq, long sentAtMillis,
+                                     long saveSeq, long atMillis, String reason) {
+        return bodyMessage(Type.SAVE_STATUS, sessionId, seq, sentAtMillis,
+                saveStatusBody(saveSeq, atMillis, reason));
+    }
+
+    /**
+     * Parses a {@link Type#SAVE_STATUS} body. A blank or unreadable body is an empty report rather
+     * than an exception: the caller decides what an unusable frame means, and a missing save report
+     * must never take down the receive loop.
+     */
+    public static SaveStatus parseSaveStatus(Message message) {
+        if (message == null) {
+            return null;
+        }
+        String body;
+        try {
+            body = parseBody(message);
+        } catch (RuntimeException ex) {
+            return null;
+        }
+        if (body == null || body.isBlank()) {
+            return new SaveStatus(0L, message.sentAtMillis(), "");
+        }
+        String[] parts = body.split("\\|", 3);
+        return new SaveStatus(
+                parts.length > 0 ? mapMarkLong(parts[0], 0L) : 0L,
+                parts.length > 1 ? mapMarkLong(parts[1], message.sentAtMillis()) : message.sentAtMillis(),
+                parts.length > 2 ? mapMarkField(parts[2], SAVE_STATUS_MAX_REASON) : "");
     }
 
     // ---- Extended sync messages (Phase 26 ambient, restore, consent, contacts, story, trade, chat, Nexerelin) ----

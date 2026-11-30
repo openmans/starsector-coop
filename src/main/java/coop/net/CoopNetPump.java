@@ -398,6 +398,12 @@ public class CoopNetPump implements EveryFrameScript {
     private CoopTimeLock.TimeSnapshot latestTimeSnapshot;
     private final CoopSaveCheckpoint saveCheckpoint = new CoopSaveCheckpoint();
     /**
+     * R8.3: which side has saved in the current round, fed by {@code SAVE_STATUS} in both directions.
+     * Nothing here touches the coordinated-save protocol — {@code CoopSaveCheckpoint} still orders the
+     * guest's autosave; this only makes the fact visible to both players.
+     */
+    private final CoopSaveStatus saveStatusModel = new CoopSaveStatus();
+    /**
      * Phase 29 M1 wire prerequisite: outbound stream stamping, sender-side redundancy, and the
      * receive-side epoch watermark for the UDP state streams. The stream clock advances by campaign
      * dt (0 while paused) at the top of every frame; the watermark and redundancy reset on the
@@ -1357,6 +1363,9 @@ public class CoopNetPump implements EveryFrameScript {
         // R6.4: the "Partner's Fleet" row. Availability is read live (a mirror that jumped away must
         // grey the button on the same frame), and the press is the same entry point as F9.
         this.intelFeed.setPartnerFleetHook(this::isPartnerFleetInfoAvailable, this::showPartnerFleetInfo);
+        // R8.4: the "copy report" button's text, built once per press from the handshake manifest,
+        // the live session reading and CoopLog's own ring.
+        this.intelFeed.setReportHook(this::buildSessionReport);
         this.sessionState.setMaxGuests(this.service.peerCapacity());
         coop.ui.CoopSessionIntelFeed.install(this.intelFeed);
         // Phase 28: same static-handle argument. The options page is constructed by the intel screen
@@ -5728,6 +5737,10 @@ public class CoopNetPump implements EveryFrameScript {
                  ABILITY_ACTIVATE,
                  BATTLE_BEGIN, BATTLE_STATUS, BATTLE_END, BATTLE_RESULT, ENGAGE_GUEST,
                  SAVE_CHECKPOINT, SAVE_CHECKPOINT_RESULT, RESPAWN_PLAYER, STALL_NOTICE,
+                 // R8.3: the fact "the partner's save finished" does not stop being true when the
+                 // socket it arrived on dies - and dropping it would leave the local indicator
+                 // waiting for a save that is already on the other player's disk.
+                 SAVE_STATUS,
                  // 0.1.1, and the second member of isConnectionScopedControl that survives. The two
                  // questions are opposites: "may a leftover copy be written to the NEXT socket" is
                  // no, and "does a copy the partner wrote to the LAST one still mean something" is
@@ -6628,6 +6641,7 @@ public class CoopNetPump implements EveryFrameScript {
             case GUEST_SNAPSHOT -> handleGuestSnapshot(message);
             case SAVE_CHECKPOINT -> handleSaveCheckpoint(message);
             case SAVE_CHECKPOINT_RESULT -> handleSaveCheckpointResult(message);
+            case SAVE_STATUS -> handleSaveStatus(message);
             case PLAYER_SAVE_SYNC -> handlePlayerSaveSync(message);
             case SESSION_LEAVE -> handleSessionLeave(message);
             case SESSION_LOAD -> handleSessionLoad(message);
@@ -7478,6 +7492,9 @@ public class CoopNetPump implements EveryFrameScript {
         // was 1, the new session's first SAVE_CHECKPOINT read as "already handled" and the guest
         // silently skipped the coordinated autosave that keeps the two saves in step.
         saveCheckpoint.reset();
+        // R8.3: a new session starts with neither side having saved in it, and with the previous
+        // session's sequences forgotten so the new one's counter from 1 is not read as a replay.
+        saveStatusModel.reset();
         CoopSeedSync.storeCurrentSectorPersistentData(new CoopSeedSync.SeedData(seedLong, seedString, hostFingerprint));
         String ackFingerprint = sameCampaignResume && !mismatch.isEmpty() ? hostFingerprint : guestFingerprint;
         CoopMessages.Message ack = CoopMessages.seedLockAck(
@@ -9212,6 +9229,11 @@ public class CoopNetPump implements EveryFrameScript {
             // Exemption (b) of the link-death rule: both processes stop to write a save around a
             // checkpoint, and a late-game sector save runs well past the 15 s silence threshold.
             lastSaveCheckpointAtMillis = clockMillis.getAsLong();
+            // R8.3: the host's save is half of "оба сохранились". The session-end notice is not a
+            // save — nothing was written on the way out — so it must not claim one.
+            if (!CoopSaveCheckpoint.REASON_SESSION_END.equals(reason)) {
+                noteLocalSaveCompleted(reason == null ? CoopSaveStatus.REASON_LOCAL_SAVE : reason);
+            }
             return true;
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopNetPump.class, "Failed to send SAVE_CHECKPOINT", ex);
@@ -9306,11 +9328,193 @@ public class CoopNetPump implements EveryFrameScript {
         }
     }
 
+    // ---- R8.3: "both of us have saved" ------------------------------------------------------------
+
+    /** Feed kinds for the three R8.3 lines; the per-kind rate limit keeps a save pair from spamming. */
+    private static final String FEED_SAVE_LOCAL = "saveLocal";
+    private static final String FEED_SAVE_REMOTE = "saveRemote";
+    private static final String FEED_SAVE_BOTH = "saveBoth";
+
+    /**
+     * R8.3: this side has just completed a save — called from the host's checkpoint send and from the
+     * guest's {@link #onLocalSaveCompleted()}.
+     *
+     * <p>The report goes out even when the round is already complete locally: the order of the two
+     * saves is not fixed (a guest can press F5 first), and the peer is the only side that knows
+     * whether its own half is in. Delivery failures are the sender's problem and are logged, never
+     * turned into a UI error — the HUD simply keeps saying "waiting for the partner", which is true.
+     */
+    private void noteLocalSaveCompleted(String reason) {
+        if (service.role() == CoopConnectionRole.NONE || !isGameplaySessionActive()) {
+            return;
+        }
+        long now = clockMillis.getAsLong();
+        long saveSeq = saveStatusModel.noteLocalSave(now);
+        sendSaveStatus(saveSeq, reason);
+        announceSaveStatus(now);
+        CoopLog.info(CoopNetPump.class, "Coop local save status: seq=" + saveSeq
+                + " reason=" + (reason == null ? "" : reason));
+    }
+
+    /**
+     * Either direction: "my save finished". Flushed inline for the same reason the checkpoint is —
+     * the frames around a save are exactly the frames where both processes stop pumping, and a
+     * report sitting in the outbound queue behind a save is read a second and a half late.
+     */
+    private boolean sendSaveStatus(long saveSeq, String reason) {
+        if (service.role() == CoopConnectionRole.NONE || !service.isConnected()
+                || !isGameplaySessionActive() || sessionState.sessionId() == null) {
+            return false;
+        }
+        try {
+            long now = clockMillis.getAsLong();
+            CoopMessages.Message message = CoopMessages.saveStatus(
+                    sessionState.sessionId(), service.nextSeq(), now, saveSeq, now, reason);
+            service.send(message);
+            log("outbound", message);
+            service.flushOutbound();
+            return true;
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Failed to send SAVE_STATUS", ex);
+            return false;
+        }
+    }
+
+    /**
+     * The partner's save report. A replayed sequence is dropped by the model itself (the message rides
+     * the reliable one-shot path, so a socket replacement can deliver it twice), and the feed lines
+     * are posted from the announcement the model hands back rather than from the message — one place
+     * decides what a player is told.
+     */
+    private void handleSaveStatus(CoopMessages.Message message) {
+        if (service.role() == CoopConnectionRole.NONE || !isGameplaySessionActive()) {
+            return;
+        }
+        try {
+            CoopMessages.SaveStatus status = CoopMessages.parseSaveStatus(message);
+            if (status == null) {
+                return;
+            }
+            long now = clockMillis.getAsLong();
+            if (!saveStatusModel.noteRemoteSave(status.seq(), now)) {
+                CoopLog.debug(CoopNetPump.class, "Coop ignoring a repeated save status seq="
+                        + status.seq());
+                return;
+            }
+            CoopLog.info(CoopNetPump.class, "Coop partner save status: seq=" + status.seq()
+                    + " reason=" + status.reason() + " sentAt=" + status.atMillis());
+            announceSaveStatus(now);
+        } catch (RuntimeException ex) {
+            CoopLog.warn(CoopNetPump.class, "Failed to apply SAVE_STATUS", ex);
+        }
+    }
+
+    /** Posts whatever the model says is owed: the side line that opened a round, then "both". */
+    private void announceSaveStatus(long now) {
+        CoopSaveStatus.Announcement announcement = saveStatusModel.take();
+        if (!announcement.any()) {
+            return;
+        }
+        if (announcement.localLine()) {
+            postFeed(FEED_SAVE_LOCAL, now, CoopSaveStatus.feedLocalLine(), FEED_GOOD_COLOR);
+        }
+        if (announcement.partnerLine()) {
+            postFeed(FEED_SAVE_REMOTE, now,
+                    CoopSaveStatus.feedPartnerLine(remoteDisplayName()), FEED_GOOD_COLOR);
+        }
+        if (announcement.bothLine()) {
+            postFeed(FEED_SAVE_BOTH, now, CoopSaveStatus.feedBothLine(), FEED_GOOD_COLOR);
+            CoopLog.info(CoopNetPump.class,
+                    "Coop both players have saved; it is safe to leave the session");
+        }
+    }
+
+    /** R8.3: the HUD row's source. Immutable, so the renderer cannot see a half-updated pair. */
+    public CoopSaveStatus.View saveStatus() {
+        return saveStatusModel.view();
+    }
+
+    /**
+     * R8.4: the text behind Intel &rarr; Coop Session &rarr; «Скопировать отчёт».
+     *
+     * <p>Every value comes from a live source: the build identity and the enabled-mod list from
+     * {@link CoopHandshakeManifest#capture()} — the same manifest the handshake compares, so the
+     * report can never disagree with what the session was admitted under — the session reading from
+     * the pump itself, and the log tail from {@link coop.util.CoopLog}'s ring (the script sandbox
+     * forbids reading {@code starsector.log} back). Formatting, truncation and secret scrubbing are
+     * {@link coop.ui.CoopReport}'s, which is pure and unit-tested.
+     *
+     * <p>Called on a button press, from the UI thread: the manifest walk is the only expensive part
+     * and it runs once, for a text the player explicitly asked for.
+     */
+    public String buildSessionReport() {
+        String modVersion = "";
+        String gitCommit = "";
+        String gameVersion = "";
+        java.util.List<coop.ui.CoopReport.ModLine> mods = new java.util.ArrayList<>();
+        try {
+            CoopHandshakeManifest manifest = CoopHandshakeManifest.capture();
+            modVersion = manifest.coopBuildVersion();
+            gitCommit = manifest.coopGitCommit();
+            gameVersion = manifest.gameVersion();
+            for (CoopHandshakeManifest.ModEntry entry : manifest.enabledMods()) {
+                mods.add(new coop.ui.CoopReport.ModLine(entry.id(), entry.name(), entry.version()));
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop report could not read the build manifest", ex);
+        }
+
+        String roleText = service.role() == CoopConnectionRole.HOST ? "HOST"
+                : service.role() == CoopConnectionRole.GUEST ? "GUEST" : "NONE";
+        String stateText = "";
+        try {
+            stateText = hudState(false).status();
+        } catch (RuntimeException | LinkageError ex) {
+            stateText = "";
+        }
+        int peers = 0;
+        try {
+            peers = service.role() == CoopConnectionRole.HOST
+                    ? sessionState.guests().size()
+                    : (service.isConnected() ? 1 : 0);
+        } catch (RuntimeException | LinkageError ex) {
+            peers = 0;
+        }
+        boolean paused = false;
+        SectorAPI sector = sectorOrNull();
+        if (sector != null) {
+            try {
+                paused = sector.isPaused();
+            } catch (RuntimeException | LinkageError ex) {
+                paused = false;
+            }
+        }
+        String pauseText = "";
+        try {
+            pauseText = pauseBannerLine();
+        } catch (RuntimeException | LinkageError ex) {
+            pauseText = "";
+        }
+
+        coop.ui.CoopReport.Session session = new coop.ui.CoopReport.Session(
+                roleText, stateText, remoteDisplayName(), peers, paused, pauseText);
+        return coop.ui.CoopReport.build(new coop.ui.CoopReport.Data(
+                modVersion, gitCommit, gameVersion, mods, session,
+                coop.util.CoopLog.recentLines(coop.util.CoopLog.RECENT_CAPACITY)));
+    }
+
     /**
      * Called from {@code CoopModPlugin.afterGameSave()}: on a guest in an active session,
      * packages the just-written save directory and streams it to the host's per-name vault.
      */
     public void onLocalSaveCompleted() {
+        // R8.3 first, and ahead of the vault-upload guards: "my save finished" is a fact the partner
+        // needs even when the zip upload cannot happen (a link that just dropped, an unreadable save
+        // folder), and it is the guest's only save-completion hook — manual F5 and the coordinated
+        // autosave both land in afterGameSave, which calls this.
+        if (service.role() == CoopConnectionRole.GUEST && isGameplaySessionActive()) {
+            noteLocalSaveCompleted(CoopSaveStatus.REASON_LOCAL_SAVE);
+        }
         if (service.role() != CoopConnectionRole.GUEST || !isGameplaySessionActive()
                 || !service.isConnected() || !peerProvenForOutbound()) {
             return;
@@ -12648,6 +12852,137 @@ public class CoopNetPump implements EveryFrameScript {
     }
 
     /**
+     * R8.4: whether a mark from this seat can actually reach somebody. The same five conditions
+     * {@link #requestPartnerMapMark()} checks, exposed so the HUD can hide the PING button instead of
+     * offering a mode that would silently swallow map clicks in a solo session.
+     *
+     * @return true when {@link #requestMapMarkAt} would have a session to send into
+     */
+    public boolean canSendMapMark() {
+        try {
+            return service.role() != CoopConnectionRole.NONE && isGameplaySessionActive()
+                    && service.isConnected() && peerProvenForOutbound()
+                    && sessionState.sessionId() != null;
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    /**
+     * R8.4: mark an explicit point — the mouse half of R8.1. Same {@code MAP_MARK} message, same
+     * relay, same TTL as the F10 key; the only difference is where the point comes from: the caller
+     * converts the cursor's screen position with the campaign viewport, so "there, under the mouse"
+     * on empty space can be marked, which the F10 key's dialog/course/fleet fallbacks cannot express.
+     *
+     * <p>The location is the player's own — the campaign map shows one location at a time, so the
+     * system the sender is standing in is the system the mark belongs to. When even that cannot be
+     * read the id goes out empty: the codec accepts it and the receiver still draws the point, which
+     * is the point of the message.
+     *
+     * <p>Deliberately silent on failure. No session, no viewport and a rate-limited click all return
+     * false without a feed line: ping mode's whole interaction is a click on the map, and a toast per
+     * dropped sample would be noise over the map the player is aiming at.
+     *
+     * @param x     world x, already converted from screen coordinates
+     * @param y     world y, already converted from screen coordinates
+     * @param label the entity's name, or {@code "x, y"}; truncated by the codec
+     * @return true when the message went out
+     */
+    public boolean requestMapMarkAt(float x, float y, String label) {
+        long now = clockMillis.getAsLong();
+        try {
+            if (!canSendMapMark()) {
+                return false;
+            }
+            String locationId = "";
+            String locationNameText = "";
+            try {
+                SectorAPI sector = Global.getSector();
+                CampaignFleetAPI player = sector == null ? null : sector.getPlayerFleet();
+                com.fs.starfarer.api.campaign.LocationAPI where =
+                        player == null ? null : player.getContainingLocation();
+                if (where != null) {
+                    locationId = where.getId() == null ? "" : where.getId();
+                    locationNameText = locationName(where);
+                }
+            } catch (RuntimeException | LinkageError ignored) {
+                // A mark without a location is still a point the partner can look at.
+            }
+            String safeLabel = label == null ? "" : label.trim();
+            CoopMessages.Message outgoing = CoopMessages.mapMark(sessionState.sessionId(),
+                    service.nextSeq(), now, locationId, x, y, safeLabel,
+                    now, safeLocalDisplayName());
+            service.send(outgoing);
+            log("outbound", outgoing);
+            String own = coop.ui.CoopMapMarkText.ownFeedLine(safeLabel, locationNameText);
+            CoopFeed.post(own, MAP_MARK_FEED_COLOR, coop.ui.CoopFeed.Severity.IMPORTANT);
+            coop.ui.CoopHudNotice.show(own, now);
+            CoopLog.info(CoopNetPump.class, "Coop map mark sent from the cursor: label=" + safeLabel
+                    + " location=" + locationId + " x=" + x + " y=" + y);
+            noteMapMarkFirstUse();
+            return true;
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop could not send a cursor map mark", ex);
+            return false;
+        }
+    }
+
+    /**
+     * Host-only fan-out for a guest's {@code MAP_MARK} (multi-guest tail of R8.1).
+     *
+     * <p><b>Why the host and nothing else.</b> {@code requestPartnerMapMark()} sends through
+     * {@code service.send(...)}: the host's copy is a broadcast and already reaches every guest, but a
+     * guest's copy has exactly one peer — the host. With a second and third guest seated, a mark from
+     * one of them was invisible to the others. The host is the only seat that sees every mark, so it
+     * is the only relay, and a guest can never relay (its role check fails) — which is the loop guard
+     * by construction, with no flag on the wire and no new message type.
+     *
+     * <p>The body is forwarded verbatim, so {@code senderName} stays the player who pressed the key
+     * and the receiver's feed line reads «Артур отметил», not the host's name. The message is
+     * re-stamped with the <em>original</em> sender id for the same reason (the transport leaves an
+     * already-stamped message alone), matching the Phase 27 fleet-snapshot relay.
+     */
+    private void relayMapMarkToOtherGuests(CoopMessages.Message message, CoopMessages.MapMark mark) {
+        if (service.role() != CoopConnectionRole.HOST || mark == null) {
+            return;
+        }
+        String senderId = message == null ? null : message.senderId();
+        if (senderId == null || senderId.isEmpty()) {
+            return;
+        }
+        // The host's own mark went out as a broadcast; only a guest's copy needs fanning out.
+        String localId = sessionState.localPlayerId();
+        if (senderId.equals(localId)) {
+            return;
+        }
+        java.util.List<String> guestIds = sessionState.guestIds();
+        if (guestIds.size() < 2) {
+            return;
+        }
+        try {
+            long now = clockMillis.getAsLong();
+            CoopMessages.Message relay = CoopMessages.mapMark(
+                    sessionState.sessionId(), service.nextSeq(), now,
+                    mark.locationId(), mark.x(), mark.y(), mark.label(),
+                    mark.createdAtMillis(), mark.senderName()).withSenderId(senderId);
+            int forwarded = 0;
+            for (String otherGuestId : guestIds) {
+                if (otherGuestId != null && !otherGuestId.isEmpty()
+                        && !otherGuestId.equals(senderId)) {
+                    service.sendTo(otherGuestId, relay);
+                    forwarded++;
+                }
+            }
+            if (forwarded > 0) {
+                CoopLog.info(CoopNetPump.class, "Coop relayed a map mark from " + senderId
+                        + " to " + forwarded + " other guest(s)");
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Failed to relay MAP_MARK", ex);
+        }
+    }
+
+    /**
      * What the player is pointing at, in the order documented on {@link #requestPartnerMapMark()}.
      * Every engine read is wrapped: the key is pressed while playing, and a mark must not be able to
      * cost a frame or a dialog.
@@ -12754,6 +13089,10 @@ public class CoopNetPump implements EveryFrameScript {
                 return;
             }
             long now = clockMillis.getAsLong();
+            // Multi-guest (R8.1 tail): a guest's mark reaches the host only — its broadcast has one
+            // peer — so the host forwards it to every OTHER guest. Before the local apply, because
+            // the relay is about the other seats and must happen even when this host cannot draw it.
+            relayMapMarkToOtherGuests(message, mark);
             partnerMark = mark;
             partnerMarkReceivedAtMillis = now;
             coop.ui.CoopMapMark.View view = partnerMapMark(now);

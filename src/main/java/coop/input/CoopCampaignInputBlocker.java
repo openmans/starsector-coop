@@ -92,10 +92,39 @@ public class CoopCampaignInputBlocker implements CampaignInputListener {
     }
 
     private boolean shouldConsume(InputEventAPI event) {
+        if (pingModeOwns(event)) {
+            // R8.4: ping mode's clicks are the HUD listener's, not world input - and both listeners
+            // sit at Integer.MAX_VALUE, so declining the event here is a fact rather than a race,
+            // exactly like the chat and marker keys below.
+            return false;
+        }
         if (isLockedControl(event)) {
             return true;
         }
         return interactionBlocked && isWorldInput(event);
+    }
+
+    /**
+     * True for the input ping mode owns: a click on the PING button, or - while the mode is armed -
+     * any click, plus Esc. Mouse movement and the wheel stay vanilla's (camera pan and zoom), and the
+     * click that disarms the mode has to reach its listener too, or the mode could not be turned off
+     * by the one gesture the HUD advertises.
+     */
+    private boolean pingModeOwns(InputEventAPI event) {
+        try {
+            if (event.isMouseEvent() && !event.isMouseMoveEvent() && !event.isMouseScrollEvent()) {
+                if (coop.ui.CoopPingButton.isPointInButton(event.getX(), event.getY())) {
+                    return true;
+                }
+                return coop.ui.CoopPingMode.isActive();
+            }
+            if (event.isKeyboardEvent() && coop.ui.CoopPingMode.isActive()) {
+                return event.getEventValue() == org.lwjgl.input.Keyboard.KEY_ESCAPE;
+            }
+            return false;
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
     }
 
     private boolean isWorldInput(InputEventAPI event) {

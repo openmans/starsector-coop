@@ -152,6 +152,13 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
      */
     private static final Color MAP_MARK_COLOR = new Color(255, 210, 140);
 
+    /**
+     * R8.3: the "both saved" row. The feed's good green, because it is the one line on this HUD that
+     * answers "may I close the game now" - and it fades after five minutes, so it is never mistaken
+     * for a permanent state.
+     */
+    private static final Color SAVE_ROW_COLOR = new Color(150, 230, 150);
+
     private final CoopNetPump pump;
     /**
      * Phase 28 milestone 3: no longer fixed at install. {@code coop.hudCorner} and
@@ -215,9 +222,24 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
     private String cachedPartnerWhereLine = "";
     /** R8.1: the partner's latest mark, arrow and distance included; {@code ""} when none is live. */
     private String cachedMapMarkLine = "";
-    /** Log-once guards for the two R8 rows, like the ones above. */
+    /** R8.3: the save row — "both saved", or which side is still missing; {@code ""} when idle. */
+    private String cachedSaveLine = "";
+    /**
+     * R8.4: the ping-mode reminder, {@code ПИНГ: ЛКМ — метка, ПКМ — выход}, or {@code ""} while the
+     * mode is off. Read from {@link CoopPingMode} on the refresh tick like every other row.
+     */
+    private String cachedPingLine = "";
+    /**
+     * R8.4: whether the PING button is drawn at all. Cached per tick rather than asked at 60 Hz,
+     * because the answer is four session reads; a solo player gets no button, and therefore no
+     * mode, because there is nobody to ping.
+     */
+    private boolean cachedPingAvailable;
+    /** Log-once guards for the R8 rows, like the ones above. */
     private static boolean partnerWhereFailureLogged;
     private static boolean mapMarkFailureLogged;
+    private static boolean saveRowFailureLogged;
+    private static boolean pingRowFailureLogged;
 
     private CoopLinkHud(CoopNetPump pump, CoopHudCorner corner) {
         this.pump = pump;
@@ -231,6 +253,10 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
      */
     public static void install(SectorAPI sector, CoopNetPump pump) {
         activeRejoinPillRect = null;
+        // R8.4: a mode left armed across a game load would swallow the first map click of the new
+        // session, so both the mode and its button rect start clear.
+        CoopPingMode.setActive(false);
+        CoopPingButton.clear();
         if (sector == null || pump == null) {
             return;
         }
@@ -360,10 +386,21 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
             activeRejoinPillRect = null;
         }
 
+        // R8.4: the PING button, bottom-right. Drawn before the "no rows" early return below,
+        // because the button is the mode's only entry point and a quiet HUD must not hide it.
+        // A dialog or menu owns the mouse when one is open, and the button would be a click trap
+        // behind the dialog's own furniture, so it goes away with them.
+        if (hiddenByOption || !cachedPingAvailable || ui.isShowingDialog() || ui.isShowingMenu()) {
+            CoopPingButton.clear();
+        } else {
+            CoopPingButton.draw(font, screenWidth, lineHeight);
+        }
+
         if (hiddenByOption
                 || (cachedLine.isEmpty() && cachedStatusLine.isEmpty()
                         && cachedNetFaultLine.isEmpty() && cachedNoticeLine.isEmpty()
                         && cachedPartnerWhereLine.isEmpty() && cachedMapMarkLine.isEmpty()
+                        && cachedSaveLine.isEmpty() && cachedPingLine.isEmpty()
                         && cachedEconomyLines.isEmpty())) {
             return;
         }
@@ -404,6 +441,18 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
             row++;
         }
 
+        if (!cachedSaveLine.isEmpty()) {
+            // R8.3: the save row, directly under the session readout because it is the same kind of
+            // fact ("what state is the session in") and it is the row a player looks for before
+            // closing the game. It blanks itself: the model drops it on the next save and the
+            // formatter stops drawing "оба сохранились" five minutes after the pair completed.
+            float saveWidth = font.width(cachedSaveLine);
+            HudAnchor saveAnchor = anchor(corner, screenWidth, screenHeight, saveWidth, lineHeight);
+            font.draw(cachedSaveLine, saveAnchor.x(),
+                    rowY(corner, saveAnchor.y(), lineHeight, row), SAVE_ROW_COLOR);
+            row++;
+        }
+
         if (!cachedPartnerWhereLine.isEmpty()) {
             // R8.2: where the partner is, one line, read from their mirror fleet. Directly under the
             // link readout because it answers the question the COOP row raises ("is he there?" ->
@@ -440,6 +489,16 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
             HudAnchor noticeAnchor = anchor(corner, screenWidth, screenHeight, noticeWidth, lineHeight);
             font.draw(cachedNoticeLine, noticeAnchor.x(),
                     rowY(corner, noticeAnchor.y(), lineHeight, row), NOTICE_COLOR);
+            row++;
+        }
+
+        if (!cachedPingLine.isEmpty()) {
+            // R8.4: only while the mode is on, and in the highlight colour the button is lit with,
+            // so the row and the button read as one state rather than two unrelated decorations.
+            float pingWidth = font.width(cachedPingLine);
+            HudAnchor pingAnchor = anchor(corner, screenWidth, screenHeight, pingWidth, lineHeight);
+            font.draw(cachedPingLine, pingAnchor.x(),
+                    rowY(corner, pingAnchor.y(), lineHeight, row), highlightColor());
             row++;
         }
 
@@ -611,8 +670,60 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
         cachedNoticeLine = CoopHudNotice.current(now);
         cachedVoteBanner = pump.dialogVoteBanner(now);
         cachedRejoinBanner = pump.dialogSpectatorRejoinBanner();
+        refreshSaveRow(now);
         refreshPartnerRows(now);
+        refreshPingRow();
         refreshEconomyPanel(now);
+    }
+
+    /**
+     * R8.4: the ping button's availability and the mode's reminder row. Its own {@code catch} like
+     * the other optional rows: a broken session read must blank one row and hide one button, never
+     * trip the render catch that turns the whole HUD off for the session.
+     *
+     * <p>The mode is also dropped here when it can no longer send (partner left, link down): an armed
+     * mode that silently swallows map clicks with nobody to send them to would be a mouse that does
+     * not work, which is worse than a mode that turned itself off.
+     */
+    private void refreshPingRow() {
+        try {
+            cachedPingAvailable = pump.canSendMapMark();
+            if (!cachedPingAvailable) {
+                CoopPingMode.setActive(false);
+            }
+            cachedPingLine = CoopPingMode.isActive() ? CoopPingMode.hintLine() : "";
+        } catch (Throwable ex) {
+            cachedPingAvailable = false;
+            cachedPingLine = "";
+            CoopPingMode.setActive(false);
+            if (!pingRowFailureLogged) {
+                pingRowFailureLogged = true;
+                CoopLog.warn(CoopLinkHud.class,
+                        "Coop ping row could not be read; drawing the HUD without it", ex);
+            }
+        }
+    }
+
+    /**
+     * R8.3: the save row. Its own {@code catch} like the other optional rows: a broken read must blank
+     * one line, never trip the render catch that turns the whole HUD off for the session.
+     *
+     * <p>The five-minute fade is decided by {@link coop.net.CoopSaveStatus#hudLine} against the same
+     * clock this tick just read, so the row disappears on the tick after the window closes rather than
+     * on the next save.
+     */
+    private void refreshSaveRow(long now) {
+        try {
+            coop.net.CoopSaveStatus.View view = pump.saveStatus();
+            cachedSaveLine = coop.net.CoopSaveStatus.hudLine(view, now, separator);
+        } catch (Throwable ex) {
+            cachedSaveLine = "";
+            if (!saveRowFailureLogged) {
+                saveRowFailureLogged = true;
+                CoopLog.warn(CoopLinkHud.class,
+                        "Coop save row could not be read; drawing the HUD without it", ex);
+            }
+        }
     }
 
     /**
@@ -686,7 +797,8 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
         }
     }
 
-    private static boolean isMouseInside(PillRect rect) {
+    /** True while the cursor is over a HUD rect; UI-scaled, so it agrees with what was drawn. */
+    static boolean isMouseInside(PillRect rect) {
         try {
             float scale = Math.max(0.5f, Global.getSettings().getScreenScaleMult());
             float mx = Global.getSettings().getMouseX() / scale;
@@ -713,6 +825,12 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
             // not make F10 dead. The key is consumed either way - vanilla has no use for F10 and a
             // key that also toggled something would be a surprise at the wrong moment.
             if (consumeMapMarkKey(events)) {
+                return;
+            }
+            // R8.4: ping mode, same place in the order and for the same reason - the click that
+            // marks a spot is the click vanilla would turn into a move order, so it is consumed
+            // here, before anything below can swallow or use it.
+            if (handlePingInput(events)) {
                 return;
             }
             if (disabled) {
@@ -751,6 +869,81 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
 
     @Override
     public void processCampaignInputPreFleetControl(List<InputEventAPI> events) {
+    }
+
+    /**
+     * R8.4: ping mode's input edge. One click on the PING button arms the mode; while armed a left
+     * click marks the spot under the cursor, a right click or Esc disarms it, and each of those
+     * events is consumed so vanilla never reads the same click as a fleet order.
+     *
+     * <p>The cursor-on-button test is the HUD's own (UI-scaled) hit test, the same one the hover
+     * highlight uses, so the button can never highlight without being clickable or the other way
+     * round. The map coordinates come from the event, which is already in screen pixels — exactly
+     * what {@code ViewportAPI.convertScreenXToWorldX} takes.
+     *
+     * <p>A dialog or menu owns the mouse while it is open: the mode is dropped rather than left
+     * armed behind the screen, where it would eat the first click meant for the dialog.
+     *
+     * @return true when this listener handled the frame's input and the caller should stop
+     */
+    private boolean handlePingInput(List<InputEventAPI> events) {
+        SectorAPI sector = Global.getSector();
+        CampaignUIAPI ui = sector == null ? null : sector.getCampaignUI();
+        if (ui == null || ui.isShowingDialog() || ui.isShowingMenu()) {
+            CoopPingMode.setActive(false);
+            return false;
+        }
+        PillRect button = CoopPingButton.activeRect();
+        boolean onButton = button != null && isMouseInside(button);
+        if (disabled) {
+            // The HUD is off for the session, so the button is never drawn; an armed mode would be
+            // a click eater with no visible cause.
+            CoopPingMode.setActive(false);
+            return false;
+        }
+        if (!CoopPingMode.isActive() && !onButton) {
+            return false;
+        }
+        CoopPingMode.handleInput(events, System.currentTimeMillis(), onButton,
+                enginePingTarget(), this::sendPingAt);
+        return true;
+    }
+
+    /**
+     * The engine half of {@link CoopPingMode.PingTarget}: the campaign viewport for the conversion and
+     * the entity under the cursor for the caption. Every read is wrapped - this runs while the player
+     * is clicking on the map, not in a test.
+     */
+    private static CoopPingMode.PingTarget enginePingTarget() {
+        return new CoopPingMode.PingTarget() {
+            @Override
+            public float[] worldPointAt(int screenX, int screenY) {
+                try {
+                    SectorAPI sector = Global.getSector();
+                    return CoopPingMode.worldPointAt(sector == null ? null : sector.getViewport(),
+                            screenX, screenY);
+                } catch (RuntimeException | LinkageError ex) {
+                    return null;
+                }
+            }
+
+            @Override
+            public String nameUnderCursor() {
+                try {
+                    SectorAPI sector = Global.getSector();
+                    com.fs.starfarer.api.campaign.SectorEntityToken over =
+                            sector == null ? null : sector.getMousedOverEntity();
+                    return CoopPingMode.entityNameOrEmpty(over == null ? null : over.getName());
+                } catch (RuntimeException | LinkageError ex) {
+                    return "";
+                }
+            }
+        };
+    }
+
+    /** The send half of a ping: the same {@code MAP_MARK} the F10 key uses, at explicit coordinates. */
+    private boolean sendPingAt(float x, float y, String label) {
+        return pump != null && pump.requestMapMarkAt(x, y, label);
     }
 
     /**
