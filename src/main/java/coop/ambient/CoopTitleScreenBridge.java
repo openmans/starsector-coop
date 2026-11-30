@@ -41,6 +41,9 @@ public final class CoopTitleScreenBridge {
     private static final String TITLE_STATE_CLASS = "com.fs.starfarer.title.TitleScreenState";
     private static final String PREF_NODE = "/coop/launcher";
     private static final String PREF_LANG_KEY = "launcher.lang";
+    /** Same marker key the Swing launcher stamps when it migrates a stale {@code en} to RU once. */
+    private static final String PREF_RU_DEFAULT_MARKER = "launcher.lang.ru-default";
+    private static final String RU_DEFAULT_MARKER = "1";
     private static final String PREF_NAME_KEY = "launcher.playerName";
     public static final String SHARED_SAVE_DIR_NAME = "save_coop_shared";
     public static final String PLAYER_VAULT_DIR_NAME = "coop_vault";
@@ -757,6 +760,32 @@ public final class CoopTitleScreenBridge {
             if ("EN".equalsIgnoreCase(saved)) {
                 return false;
             }
+        } catch (Throwable ignored) {
+        }
+        return true;
+    }
+
+    /**
+     * Loads the RU/EN preference with the same one-shot migration the launcher performs: an
+     * {@code EN} saved before the Russian-by-default release is the old default that followed the
+     * player across versions, not a decision, so it is dropped once (a marker key records that this
+     * build already migrated). After the marker is stamped, an explicit EN is honoured for good.
+     * The marker key and node are shared with the launcher, so whichever surface starts first does
+     * the single migration and the other simply reads the result.
+     */
+    public static boolean loadPreferRussianWithMigration() {
+        try {
+            Preferences prefs = Preferences.userRoot().node(PREF_NODE);
+            String marker = prefs.get(PREF_RU_DEFAULT_MARKER, "");
+            String saved = prefs.get(PREF_LANG_KEY, "");
+            if (!RU_DEFAULT_MARKER.equals(marker) && "EN".equalsIgnoreCase(saved)) {
+                prefs.remove(PREF_LANG_KEY);
+                saved = "";
+            }
+            if (!RU_DEFAULT_MARKER.equals(marker)) {
+                prefs.put(PREF_RU_DEFAULT_MARKER, RU_DEFAULT_MARKER);
+            }
+            return !"EN".equalsIgnoreCase(saved);
         } catch (Throwable ignored) {
         }
         return true;

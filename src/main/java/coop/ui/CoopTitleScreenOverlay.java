@@ -13,6 +13,7 @@ import com.fs.starfarer.api.ui.LabelAPI;
 import com.fs.starfarer.api.ui.PositionAPI;
 import com.fs.starfarer.api.ui.TextFieldAPI;
 import com.fs.starfarer.api.ui.TooltipMakerAPI;
+import com.fs.starfarer.api.ui.UIComponentAPI;
 import com.fs.starfarer.api.ui.UIPanelAPI;
 import coop.ambient.CoopTitleScreenBridge;
 import coop.config.CoopOptionsStore;
@@ -24,34 +25,28 @@ import java.awt.Color;
 import java.util.List;
 
 /**
- * Native Starsector Title Screen green {@code CO-OP} button and Host / Join configuration modal.
+ * Native Starsector title-screen {@code CO-OP} card and the Host / Join configuration window.
  *
  * <p>Driven on the LWJGL main thread via {@code CoopBattleStatusCombatPlugin.advance(...)} while
  * {@code Global.getCurrentState() == GameState.TITLE}. Automatically attaches once per
  * {@code TitleScreenState.screenPanel} instance, hides whenever a vanilla modal dialog
  * (Load Game, New Game, Settings, Codex, Missions) is open, and cleans up cleanly on state exit.
+ *
+ * <p>Visual language: one dark-space card ({@link CoopUiTheme#CARD}), one hairline border, one
+ * orange accent reserved for the single primary action, labels always above their fields, and
+ * Russian by default ({@link CoopUiLang#isRussianPlayerUi()}). Geometry lives in
+ * {@link CoopUiLayout} so the card chrome, the widgets and the labels share one grid.
  */
 public final class CoopTitleScreenOverlay {
 
-    // Emerald-green Starsector palette for the CO-OP button & modal
+    /** Legacy emerald accent still read by the other co-op dialogs (chat, trade, HUD). */
     static final Color GREEN_BRIGHT = new Color(110, 255, 165);
-    static final Color GREEN_BORDER = new Color(72, 224, 130);
-    static final Color GREEN_BG = new Color(20, 82, 46);
-    static final Color GREEN_TAB_ACTIVE_BG = new Color(28, 108, 60);
-    static final Color TAB_INACTIVE_TEXT = new Color(155, 200, 185);
-    static final Color TAB_INACTIVE_BG = new Color(16, 34, 48);
-    static final Color ACTION_TEXT = new Color(195, 240, 255);
-    static final Color ACTION_BG = new Color(20, 56, 76);
-    static final Color DANGER_TEXT = new Color(255, 165, 155);
-    static final Color DANGER_BG = new Color(82, 28, 28);
-    static final Color LABEL_MUTED = new Color(150, 195, 212);
-    static final Color FIELD_BG = new Color(9, 19, 29);
 
-    private static final float MODAL_W = 600f;
-    private static final float MODAL_H = 524f;
-    private static final float DOCK_W = 328f;
-    private static final float DOCK_H = 256f;
-    private static final float DOCK_MARGIN = 18f;
+    private static final float DOCK_W = CoopUiTheme.DOCK_W;
+    private static final float DOCK_H = CoopUiTheme.DOCK_H;
+    private static final float DOCK_MARGIN = CoopUiTheme.DOCK_MARGIN;
+    private static final float MODAL_W = CoopUiTheme.MODAL_W;
+    private static final float MODAL_H = CoopUiTheme.MODAL_H;
 
     // Button IDs
     private static final String ID_DOCK_CONNECT = "coop.dock.connect";
@@ -59,6 +54,8 @@ public final class CoopTitleScreenOverlay {
     private static final String ID_DOCK_LOAD = "coop.dock.load";
     private static final String ID_CLOSE = "coop.close";
     private static final String ID_LANG = "coop.lang";
+    private static final String ID_LANG_RU = "coop.lang.ru";
+    private static final String ID_LANG_EN = "coop.lang.en";
     private static final String ID_TAB_HOST = "coop.tab.host";
     private static final String ID_TAB_JOIN = "coop.tab.join";
     private static final String ID_LOOKUP_IP = "coop.host.lookupIp";
@@ -90,6 +87,8 @@ public final class CoopTitleScreenOverlay {
     private static volatile String pendingPublicIp;
     private static boolean lookupInFlight;
     private static boolean loggedError;
+    /** Scale applied to layout rects while a dialog is built into a panel narrower than 720 px. */
+    private static float buildScale = 1f;
 
     // Active form text fields (read before rebuild / apply)
     private static TextFieldAPI playerNameField;
@@ -153,12 +152,12 @@ public final class CoopTitleScreenOverlay {
                     session.setHostAddress(foundIp);
                     session.setStatus(
                             session.tr("Detected IP: " + foundIp, "Определён IP: " + foundIp),
-                            GREEN_BRIGHT);
+                            CoopUiTheme.ONLINE);
                 } else {
                     session.setStatus(
                             session.tr("Could not detect public IP; enter manually.",
                                     "Не удалось определить IP; введите адрес вручную."),
-                            new Color(255, 185, 80));
+                            CoopUiTheme.ACCENT);
                 }
                 if (modalOpen) {
                     rebuildPending = true;
@@ -200,7 +199,7 @@ public final class CoopTitleScreenOverlay {
                     removeModal();
                 }
                 long rev = session.preGameLobby().revision();
-                boolean ru = CoopUiLang.isRussian();
+                boolean ru = CoopUiLang.isRussianPlayerUi();
                 if (dockPanel == null || dockRebuildPending || rev != dockLastRevision || ru != dockLastRussian) {
                     dockRebuildPending = false;
                     dockLastRevision = rev;
@@ -306,10 +305,27 @@ public final class CoopTitleScreenOverlay {
         guestPwField = null;
     }
 
+    // ------------------------------------------------------------------ widget placement
+
+    /** Places a widget on the card: layout rects are bottom-up, {@code inTL} is top-down. */
+    private static void place(UIComponentAPI widget, CoopUiLayout.Rect rect, float cardH) {
+        float k = buildScale;
+        PositionAPI position = widget.getPosition();
+        position.setSize(rect.w() * k, rect.h() * k);
+        position.inTL(rect.x() * k, (cardH - rect.y() - rect.h()) * k);
+    }
+
+    /** Player-facing string: Russian unless English was chosen explicitly. */
+    private static String t(String en, String ru) {
+        return CoopUiLang.trPlayerUi(en, ru);
+    }
+
+    // ------------------------------------------------------------------ title screen card
+
     /**
-     * Always-open compact bottom-left Lobby & Participants dock on the Title Screen with a
-     * one-click {@code CONNECT} button using previously saved settings (and auto-opening the full
-     * Join settings modal with the exact error banner if connecting fails).
+     * Compact bottom-left {@code CO-OP} card: status, two information lines and three stacked
+     * actions (orange primary, outlined secondary, ghost settings). 320 x 180 at a 24 px margin —
+     * 76 px shorter than the old dock, which is what used to climb into the centred tutorial box.
      */
     private static void attachDock(UIPanelAPI screen, CoopInGameLauncherSession session) {
         removeDock();
@@ -319,209 +335,84 @@ public final class CoopTitleScreenOverlay {
         CustomPanelAPI panel = Global.getSettings().createCustom(DOCK_W, DOCK_H, new DockPlugin());
         TooltipMakerAPI ui = panel.createUIElement(DOCK_W, DOCK_H, false);
 
-        // Header line inside 30px emerald bar
-        LabelAPI hdr = ui.addPara(session.tr("CO-OP LOBBY", "CO-OP ЛОББИ"), GREEN_BRIGHT, 0f);
-        hdr.getPosition().inTL(10f, 7f);
+        // Header: wordmark left, status dot + label right (the dot is painted by DockPlugin).
+        LabelAPI header = ui.addPara("CO-OP", CoopUiTheme.TEXT, 0f);
+        place(header, CoopUiLayout.dockHeader(), DOCK_H);
 
-        String badgeText;
-        Color badgeColor;
-        if (lobby.isTransferringSave()) {
-            badgeText = (lobby.isHost() ? session.tr("SENDING ", "ОТПРАВКА ")
-                    : session.tr("DOWNLOADING ", "СКАЧИВАНИЕ ")) + lobby.saveTransferPercent() + "%";
-            badgeColor = new Color(130, 225, 255);
-        } else if (lobby.isConnected()) {
-            badgeText = session.tr("READY ", "ГОТОВЫ ") + lobby.readyCount() + "/" + lobby.totalCount();
-            badgeColor = lobby.allReady() ? GREEN_BRIGHT : new Color(255, 214, 102);
-        } else if (lst == coop.net.CoopPreGameLobby.State.CONNECTING) {
-            badgeText = session.tr("CONNECTING...", "ПОДКЛЮЧЕНИЕ...");
-            badgeColor = new Color(130, 225, 255);
-        } else if (lobby.isLaunchTriggered()) {
-            badgeText = session.tr("LAUNCHING!", "ЗАПУСК!");
-            badgeColor = GREEN_BRIGHT;
-        } else if (lst == coop.net.CoopPreGameLobby.State.ERROR) {
-            badgeText = session.tr("ERROR", "ОШИБКА");
-            badgeColor = new Color(255, 130, 115);
-        } else {
-            badgeText = session.tr("OFFLINE", "ОФФЛАЙН");
-            badgeColor = LABEL_MUTED;
-        }
-        LabelAPI badge = ui.addPara(badgeText, badgeColor, 0f);
+        String badgeText = CoopUiText.dockStatus(dockState(lobby, lst), CoopUiLang.isRussianPlayerUi());
+        LabelAPI badge = ui.addPara(badgeText, dockStateColor(dockState(lobby, lst)), 0f);
         badge.setAlignment(Alignment.RMID);
-        badge.getPosition().setSize(150f, 18f);
-        badge.getPosition().inTR(10f, 7f);
+        place(badge, CoopUiLayout.dockStatus(), DOCK_H);
 
-        float y = 38f;
-        float innerW = DOCK_W - 20f;
+        String nick = session.playerName().isEmpty() ? t("User", "Игрок") : session.playerName();
+        LabelAPI player = ui.addPara(t("Player: ", "Игрок: ") + nick, CoopUiTheme.TEXT, 0f);
+        place(player, CoopUiLayout.dockInfo(0), DOCK_H);
 
+        boolean isHostArmed = session.armedRole() == coop.net.CoopConnectionRole.HOST;
+        String modeText;
+        Color modeColor;
         if (lobby.isConnected()) {
-            LabelAPI pHdr = ui.addPara(
-                    session.tr("Participants:", "Участники лобби:"), LABEL_MUTED, 0f);
-            pHdr.getPosition().inTL(10f, y);
-            y += 20f;
-
-            List<coop.net.CoopPreGameLobby.Member> members = lobby.members();
-            int shown = Math.min(4, members.size());
-            for (int i = 0; i < shown; i++) {
-                coop.net.CoopPreGameLobby.Member m = members.get(i);
-                String prefix = m.host() ? "[H] " : " -  ";
-                LabelAPI nameLbl = ui.addPara(prefix + m.name(),
-                        m.host() ? GREEN_BRIGHT : Color.WHITE, 0f);
-                nameLbl.getPosition().setSize(176f, 20f);
-                nameLbl.getPosition().inTL(10f, y);
-
-                LabelAPI stateLbl = ui.addPara(
-                        m.ready() ? session.tr("READY", "ГОТОВ") : session.tr("WAIT", "ЖДЁТ"),
-                        m.ready() ? GREEN_BRIGHT : new Color(255, 205, 100), 0f);
-                stateLbl.setAlignment(Alignment.RMID);
-                stateLbl.getPosition().setSize(102f, 20f);
-                stateLbl.getPosition().inTR(10f, y);
-                y += 22f;
-            }
-            if (members.size() > shown) {
-                LabelAPI more = ui.addPara("+" + (members.size() - shown)
-                        + session.tr(" more...", " ещё..."), LABEL_MUTED, 0f);
-                more.getPosition().inTL(10f, y);
-            }
-            if (!lobby.worldSeed().isEmpty()) {
-                LabelAPI seedLbl = ui.addPara(session.tr("Seed: ", "Сид: ") + lobby.worldSeed(),
-                        LABEL_MUTED, 0f);
-                seedLbl.getPosition().setSize(innerW, 18f);
-                seedLbl.getPosition().inTL(10f, DOCK_H - 94f);
-            }
+            modeText = t("Mode: lobby " + lobby.readyCount() + "/" + lobby.totalCount(),
+                    "Режим: лобби " + lobby.readyCount() + "/" + lobby.totalCount());
+            modeColor = CoopUiTheme.ONLINE;
         } else if (lst == coop.net.CoopPreGameLobby.State.CONNECTING) {
-            LabelAPI connLbl = ui.addPara(
-                    session.tr("Connecting to " + session.savedJoinTargetLabel() + "...",
-                            "Подключение к " + session.savedJoinTargetLabel() + "..."),
-                    new Color(130, 225, 255), 0f);
-            connLbl.getPosition().setSize(innerW, 40f);
-            connLbl.getPosition().inTL(10f, y + 10f);
-        } else if (lobby.isLaunchTriggered()) {
-            LabelAPI launchLbl = ui.addPara(
-                    session.tr("World is starting!\nClick New Game or Load Game.",
-                            "Мир запускается!\nНажмите «Новая игра» или «Загрузить»."),
-                    GREEN_BRIGHT, 0f);
-            launchLbl.getPosition().setSize(innerW, 56f);
-            launchLbl.getPosition().inTL(10f, y + 10f);
+            modeText = t("Mode: connecting to " + session.savedJoinTargetLabel() + "…",
+                    "Режим: подключение к " + session.savedJoinTargetLabel() + "…");
+            modeColor = CoopUiTheme.TEXT;
+        } else if (isHostArmed) {
+            modeText = CoopUiText.dockModeHost(portOrDefault(session.hostPort()),
+                    CoopUiLang.isRussianPlayerUi());
+            modeColor = CoopUiTheme.TEXT;
+        } else if (session.hasSavedJoinSettings()) {
+            modeText = CoopUiText.dockModeGuest(session.savedJoinTargetLabel(),
+                    CoopUiLang.isRussianPlayerUi());
+            modeColor = CoopUiTheme.TEXT;
         } else {
-            String nick = session.playerName().isEmpty() ? "User" : session.playerName();
-            LabelAPI nickLbl = ui.addPara(session.tr("Player: ", "Ник: ") + nick, Color.WHITE, 0f);
-            nickLbl.getPosition().setSize(innerW, 18f);
-            nickLbl.getPosition().inTL(10f, y);
-            y += 22f;
-
-            boolean isHostArmed = session.armedRole() == coop.net.CoopConnectionRole.HOST;
-            if (isHostArmed) {
-                LabelAPI modeLbl = ui.addPara(
-                        session.tr("Mode: HOST (port " + session.hostPort() + ")",
-                                "Режим: ХОСТ (порт " + session.hostPort() + ")"),
-                        GREEN_BRIGHT, 0f);
-                modeLbl.getPosition().setSize(innerW, 18f);
-                modeLbl.getPosition().inTL(10f, y);
-            } else {
-                String target = session.hasSavedJoinSettings()
-                        ? session.savedJoinTargetLabel()
-                        : session.tr("not configured", "не задан");
-                LabelAPI hostLbl = ui.addPara(
-                        session.tr("Last server: ", "Сервер: ") + target,
-                        session.hasSavedJoinSettings() ? new Color(150, 230, 255) : LABEL_MUTED, 0f);
-                hostLbl.getPosition().setSize(innerW, 18f);
-                hostLbl.getPosition().inTL(10f, y);
-            }
-            y += 24f;
-
-            String defaultHint = isHostArmed
-                    ? session.tr("Press CONNECT to open Host Lobby, or Load Game to pick a save.",
-                            "Нажмите CONNECT чтобы открыть лобби хоста, или «Загрузка» для выбора сейва.")
-                    : session.tr("Press CONNECT to join using your last settings, or Settings to Host/edit.",
-                            "Нажмите CONNECT для входа по прошлым настройкам, или «Настройки» для хоста.");
-            String hint = !session.statusText().isEmpty() ? session.statusText() : defaultHint;
-            Color hintColor = !session.statusText().isEmpty() ? session.statusColor() : LABEL_MUTED;
-            LabelAPI hintLbl = ui.addPara(hint, hintColor, 0f);
-            hintLbl.getPosition().setSize(innerW, 66f);
-            hintLbl.getPosition().inTL(10f, y);
+            modeText = CoopUiText.dockModeNone(CoopUiLang.isRussianPlayerUi());
+            modeColor = CoopUiTheme.MUTED;
         }
+        LabelAPI mode = ui.addPara(modeText, modeColor, 0f);
+        place(mode, CoopUiLayout.dockInfo(1), DOCK_H);
 
-        // Bottom action area inside dock
+        // Actions, stacked: one orange primary, one outlined secondary, one ghost.
         if (lobby.isConnected()) {
-            float row1Y = DOCK_H - 72f;
-            float row2Y = DOCK_H - 36f;
             if (lobby.isHost()) {
-                ButtonAPI readyBtn = ui.addButton(
-                        lobby.isLocalReady() ? session.tr("Unready", "Не готов") : session.tr("READY", "ГОТОВ"),
-                        ID_LOBBY_READY,
-                        lobby.isLocalReady() ? new Color(255, 215, 110) : GREEN_BRIGHT,
-                        lobby.isLocalReady() ? new Color(82, 58, 20) : GREEN_BG,
-                        Alignment.MID, CutStyle.ALL, 126f, 28f, 0f);
-                readyBtn.getPosition().inTL(10f, row1Y);
-
-                boolean transferring = lobby.isTransferringSave();
-                boolean allReady = lobby.allReady() && !transferring;
-                ButtonAPI startBtn = ui.addButton(
-                        transferring
-                                ? session.tr("SAVE " + lobby.saveTransferPercent() + "%",
-                                        "СЕЙВ " + lobby.saveTransferPercent() + "%")
-                                : (allReady ? session.tr("START SESSION", "СТАРТ СЕССИИ")
-                                : session.tr("Wait (" + lobby.readyCount() + "/" + lobby.totalCount() + ")",
-                                        "Ждём (" + lobby.readyCount() + "/" + lobby.totalCount() + ")")),
-                        ID_LOBBY_START,
-                        allReady ? GREEN_BRIGHT : LABEL_MUTED,
-                        allReady ? GREEN_TAB_ACTIVE_BG : TAB_INACTIVE_BG,
-                        Alignment.MID, CutStyle.ALL, 176f, 28f, 0f);
-                startBtn.setEnabled(allReady);
-                startBtn.getPosition().inTL(142f, row1Y);
+                boolean allReady = lobby.allReady() && !lobby.isTransferringSave();
+                String startLabel = lobby.isTransferringSave()
+                        ? t("Save " + lobby.saveTransferPercent() + "%", "Сейв " + lobby.saveTransferPercent() + "%")
+                        : allReady
+                                ? t("Start session", "Старт сессии")
+                                : t("Waiting " + lobby.readyCount() + "/" + lobby.totalCount(),
+                                        "Ждём " + lobby.readyCount() + "/" + lobby.totalCount());
+                ButtonAPI start = primaryButton(ui, startLabel, ID_LOBBY_START,
+                        CoopUiLayout.dockPrimary(), DOCK_H, allReady);
+                start.setEnabled(allReady);
+            } else if (lobby.isLocalReady()) {
+                secondaryButton(ui, t("Ready — cancel", "Готов — отменить"), ID_LOBBY_READY,
+                        CoopUiLayout.dockPrimary(), DOCK_H);
             } else {
-                ButtonAPI readyBtn = ui.addButton(
-                        lobby.isLocalReady() ? session.tr("READY (click to cancel)", "ГОТОВ (отменить)")
-                                : session.tr("I AM READY", "Я ГОТОВ"),
-                        ID_LOBBY_READY,
-                        lobby.isLocalReady() ? new Color(255, 215, 110) : GREEN_BRIGHT,
-                        lobby.isLocalReady() ? new Color(82, 58, 20) : GREEN_TAB_ACTIVE_BG,
-                        Alignment.MID, CutStyle.ALL, innerW, 28f, 0f);
-                readyBtn.getPosition().inTL(10f, row1Y);
+                primaryButton(ui, t("I am ready", "Я готов"), ID_LOBBY_READY,
+                        CoopUiLayout.dockPrimary(), DOCK_H, true);
             }
-
-            ButtonAPI cfgBtn = ui.addButton(session.tr("Settings", "Настройки"), ID_DOCK_OPEN,
-                    ACTION_TEXT, ACTION_BG, Alignment.MID, CutStyle.ALL, 146f, 26f, 0f);
-            cfgBtn.getPosition().inTL(10f, row2Y);
-
-            ButtonAPI leaveBtn = ui.addButton(session.tr("Leave Lobby", "Выйти из лобби"), ID_LOBBY_LEAVE,
-                    DANGER_TEXT, DANGER_BG, Alignment.MID, CutStyle.ALL, 156f, 26f, 0f);
-            leaveBtn.getPosition().inTL(162f, row2Y);
+            secondaryButton(ui, t("Copy invite", "Копировать приглашение"), ID_COPY_INVITE,
+                    CoopUiLayout.dockSecondary(), DOCK_H);
+            ghostButton(ui, t("Leave lobby", "Выйти из лобби"), ID_LOBBY_LEAVE,
+                    CoopUiLayout.dockGhost(), DOCK_H, true);
         } else if (lst == coop.net.CoopPreGameLobby.State.CONNECTING) {
-            float barY = DOCK_H - 40f;
-            ButtonAPI cancelBtn = ui.addButton(session.tr("Cancel", "Отмена"), ID_LOBBY_LEAVE,
-                    DANGER_TEXT, DANGER_BG, Alignment.MID, CutStyle.ALL, 148f, 30f, 0f);
-            cancelBtn.getPosition().inTL(10f, barY);
-
-            ButtonAPI cfgBtn = ui.addButton(session.tr("Settings", "Настройки"), ID_DOCK_OPEN,
-                    ACTION_TEXT, ACTION_BG, Alignment.MID, CutStyle.ALL, 154f, 30f, 0f);
-            cfgBtn.getPosition().inTL(164f, barY);
+            ButtonAPI connecting = primaryButton(ui, t("Connecting…", "Подключение…"), ID_DOCK_CONNECT,
+                    CoopUiLayout.dockPrimary(), DOCK_H, false);
+            connecting.setEnabled(false);
+            ghostButton(ui, t("Settings", "Настройки"), ID_DOCK_OPEN,
+                    CoopUiLayout.dockSecondary(), DOCK_H, false);
+            ghostButton(ui, t("Cancel", "Отмена"), ID_LOBBY_LEAVE,
+                    CoopUiLayout.dockGhost(), DOCK_H, true);
         } else {
-            boolean isHostArmed = session.armedRole() == coop.net.CoopConnectionRole.HOST;
-            if (isHostArmed) {
-                float row1Y = DOCK_H - 72f;
-                float row2Y = DOCK_H - 36f;
-                ButtonAPI connectBtn = ui.addButton("CONNECT", ID_DOCK_CONNECT,
-                        GREEN_BRIGHT, GREEN_TAB_ACTIVE_BG, Alignment.MID, CutStyle.ALL, 156f, 28f, 0f);
-                connectBtn.getPosition().inTL(10f, row1Y);
-
-                ButtonAPI loadBtn = ui.addButton(session.tr("Load Save", "Загрузка"), ID_DOCK_LOAD,
-                        GREEN_BRIGHT, GREEN_BG, Alignment.MID, CutStyle.ALL, 146f, 28f, 0f);
-                loadBtn.getPosition().inTL(172f, row1Y);
-
-                ButtonAPI cfgBtn = ui.addButton(session.tr("Settings", "Настройки"), ID_DOCK_OPEN,
-                        ACTION_TEXT, ACTION_BG, Alignment.MID, CutStyle.ALL, innerW, 26f, 0f);
-                cfgBtn.getPosition().inTL(10f, row2Y);
-            } else {
-                float barY = DOCK_H - 40f;
-                ButtonAPI connectBtn = ui.addButton("CONNECT", ID_DOCK_CONNECT,
-                        GREEN_BRIGHT, GREEN_TAB_ACTIVE_BG, Alignment.MID, CutStyle.ALL, 156f, 30f, 0f);
-                connectBtn.getPosition().inTL(10f, barY);
-
-                ButtonAPI cfgBtn = ui.addButton(session.tr("Settings", "Настройки"), ID_DOCK_OPEN,
-                        ACTION_TEXT, ACTION_BG, Alignment.MID, CutStyle.ALL, 146f, 30f, 0f);
-                cfgBtn.getPosition().inTL(172f, barY);
-            }
+            primaryButton(ui, t("Connect", "Подключиться"), ID_DOCK_CONNECT,
+                    CoopUiLayout.dockPrimary(), DOCK_H, true);
+            secondaryButton(ui, t("Load game", "Загрузить игру"), ID_DOCK_LOAD,
+                    CoopUiLayout.dockSecondary(), DOCK_H);
+            ghostButton(ui, t("Settings", "Настройки"), ID_DOCK_OPEN,
+                    CoopUiLayout.dockGhost(), DOCK_H, false);
         }
 
         panel.addUIElement(ui).inTL(0f, 0f);
@@ -530,18 +421,107 @@ public final class CoopTitleScreenOverlay {
         dockPanel = panel;
     }
 
+    private static String dockState(coop.net.CoopPreGameLobby lobby,
+                                    coop.net.CoopPreGameLobby.State state) {
+        if (lobby.isTransferringSave()) {
+            return "TRANSFER";
+        }
+        if (lobby.isConnected()) {
+            return "ONLINE";
+        }
+        if (state == coop.net.CoopPreGameLobby.State.CONNECTING) {
+            return "CONNECTING";
+        }
+        if (lobby.isLaunchTriggered()) {
+            return "LAUNCHING";
+        }
+        if (state == coop.net.CoopPreGameLobby.State.ERROR) {
+            return "ERROR";
+        }
+        return "OFFLINE";
+    }
+
+    private static Color dockStateColor(String state) {
+        return switch (state) {
+            case "ONLINE", "LAUNCHING" -> CoopUiTheme.ONLINE;
+            case "CONNECTING", "TRANSFER" -> CoopUiTheme.ACCENT;
+            case "ERROR" -> CoopUiTheme.DANGER;
+            default -> CoopUiTheme.MUTED;
+        };
+    }
+
+    // ------------------------------------------------------------------ button factories
+
+    private static ButtonAPI primaryButton(TooltipMakerAPI ui, String text, Object id,
+                                           CoopUiLayout.Rect rect, float cardH, boolean enabled) {
+        ButtonAPI button = ui.addButton(text, id,
+                enabled ? CoopUiTheme.ON_ACCENT : CoopUiTheme.MUTED,
+                enabled ? CoopUiTheme.ACCENT : CoopUiTheme.CARD_EDGE,
+                Alignment.MID, CutStyle.ALL, rect.w(), rect.h(), 0f);
+        place(button, rect, cardH);
+        return button;
+    }
+
+    private static ButtonAPI secondaryButton(TooltipMakerAPI ui, String text, Object id,
+                                             CoopUiLayout.Rect rect, float cardH) {
+        ButtonAPI button = ui.addButton(text, id,
+                CoopUiTheme.TEXT, CoopUiTheme.CARD_EDGE,
+                Alignment.MID, CutStyle.ALL, rect.w(), rect.h(), 0f);
+        place(button, rect, cardH);
+        return button;
+    }
+
+    private static ButtonAPI ghostButton(TooltipMakerAPI ui, String text, Object id,
+                                         CoopUiLayout.Rect rect, float cardH, boolean danger) {
+        ButtonAPI button = ui.addButton(text, id,
+                danger ? CoopUiTheme.DANGER : CoopUiTheme.MUTED, CoopUiTheme.CARD,
+                Alignment.MID, CutStyle.ALL, rect.w(), rect.h(), 0f);
+        place(button, rect, cardH);
+        return button;
+    }
+
+    private static ButtonAPI helperButton(TooltipMakerAPI ui, String text, Object id,
+                                          CoopUiLayout.Rect rect, float cardH) {
+        ButtonAPI button = ui.addButton(text, id,
+                CoopUiTheme.MUTED, CoopUiTheme.CARD,
+                Alignment.MID, CutStyle.ALL, rect.w(), rect.h(), 0f);
+        place(button, rect, cardH);
+        return button;
+    }
+
+    private static ButtonAPI dangerButton(TooltipMakerAPI ui, String text, Object id,
+                                          CoopUiLayout.Rect rect, float cardH) {
+        ButtonAPI button = ui.addButton(text, id, CoopUiTheme.ON_DANGER, CoopUiTheme.DANGER,
+                Alignment.MID, CutStyle.ALL, rect.w(), rect.h(), 0f);
+        place(button, rect, cardH);
+        return button;
+    }
+
+    private static void label(TooltipMakerAPI ui, String text, Color color,
+                              CoopUiLayout.Rect rect, float cardH) {
+        LabelAPI line = ui.addPara(text == null ? "" : text, color, 0f);
+        place(line, rect, cardH);
+    }
+
+    private static void caption(TooltipMakerAPI ui, String text, CoopUiLayout.Rect rect, float cardH) {
+        LabelAPI line = ui.addPara(text, CoopUiTheme.MUTED, 0f);
+        line.setOpacity(0.85f);
+        place(line, rect, cardH);
+    }
+
+    // ------------------------------------------------------------------ Host / Join window
+
     private static void attachModal(UIPanelAPI screen, CoopInGameLauncherSession session) {
         removeModal();
         float screenW = Global.getSettings().getScreenWidth();
-        float screenH = Global.getSettings().getScreenHeight();
-        float cardX = Math.round((screenW - MODAL_W) * 0.5f);
-        float cardY = Math.round((screenH - MODAL_H) * 0.5f);
+        float screenH = Math.max(Global.getSettings().getScreenHeight(), MODAL_H);
+        CoopUiLayout.Rect card = CoopUiLayout.modal(screenW, screenH);
 
         CustomPanelAPI backdrop = Global.getSettings().createCustom(screenW, screenH,
-                new ModalPlugin(cardX, cardY, MODAL_W, MODAL_H));
+                new ModalPlugin(card.x(), card.y(), card.w(), card.h()));
         TooltipMakerAPI ui = backdrop.createUIElement(MODAL_W, MODAL_H, false);
         buildModalContents(ui, session, MODAL_W, false, null, null);
-        backdrop.addUIElement(ui).inBL(cardX, cardY);
+        backdrop.addUIElement(ui).inBL(card.x(), card.y());
 
         screen.addComponent(backdrop).inBL(0f, 0f);
         screen.bringComponentToTop(backdrop);
@@ -549,426 +529,352 @@ public final class CoopTitleScreenOverlay {
     }
 
     /**
-     * Populates the native Host / Join form into {@code ui}. Shared between the Title Screen
-     * modal and the in-campaign {@link CoopCampaignConnectDialog}.
+     * Populates the Host / Join form into {@code ui}. Shared between the Title Screen window and
+     * the in-campaign {@link CoopCampaignConnectDialog}.
+     *
+     * <p>Layout: 720 x 540 card, 20/16 insets on an 8 px grid; header (title + {@code RU | EN}
+     * segments + close), a full-width segmented Host/Join control, one labelled row per field with
+     * its helper button right of the field, an inset status band where the old build had an empty
+     * third, and a single orange primary action at the bottom.
      */
     static void buildModalContents(TooltipMakerAPI ui, CoopInGameLauncherSession s, float width,
                                    boolean inCampaign, String liveSessionBanner, Runnable unused) {
         clearFieldRefs();
-        float pad = 16f;
-        float innerW = width - pad * 2f;
-
-        // ---- Header row: Title + RU/EN + Close ----
-        LabelAPI title = ui.addPara("STARSECTOR CO-OP", GREEN_BRIGHT, 0f);
-        title.setHighlight("STARSECTOR CO-OP");
-        title.setHighlightColor(GREEN_BRIGHT);
-        title.getPosition().inTL(pad, 14f);
-
-        float closeW = 76f;
-        float langW = 76f;
-        ButtonAPI closeBtn = ui.addButton(s.tr("Close", "Закрыть"), ID_CLOSE,
-                ACTION_TEXT, ACTION_BG, Alignment.MID, CutStyle.ALL, closeW, 24f, 0f);
-        closeBtn.getPosition().inTR(pad, 11f);
-        closeBtn.setShortcut(Keyboard.KEY_ESCAPE, true);
-
-        ButtonAPI langBtn = ui.addButton(CoopUiLang.shortToggleLabel(), ID_LANG,
-                GREEN_BRIGHT, GREEN_BG, Alignment.MID, CutStyle.ALL, langW, 24f, 0f);
-        langBtn.getPosition().inTR(pad + closeW + 8f, 11f);
-
-        // ---- Pre-game Lobby view (Title Screen only, while hosting or connected to a lobby) ----
-        if (!inCampaign && s.isPreGameLobbyActive()) {
-            float y = 52f;
-            y = buildPreGameLobbyBody(ui, s, pad, innerW, y);
-            if (!s.statusText().isEmpty()) {
-                LabelAPI st = ui.addPara(s.statusText(), s.statusColor(), 0f);
-                st.getPosition().setSize(innerW, 44f);
-                st.getPosition().inTL(pad, y + 6f);
-            }
-            return;
-        }
-
-        // ---- Mode Tabs: HOST | JOIN ----
-        float tabY = 46f;
-        float tabW = (innerW - 8f) * 0.5f;
-        boolean isHost = s.activeTab() == CoopInGameLauncherSession.Tab.HOST;
-
-        ButtonAPI hostTab = ui.addButton(s.tr("HOST A GAME", "ЗАПУСТИТЬ СЕРВЕР"), ID_TAB_HOST,
-                isHost ? GREEN_BRIGHT : TAB_INACTIVE_TEXT,
-                isHost ? GREEN_TAB_ACTIVE_BG : TAB_INACTIVE_BG,
-                Alignment.MID, CutStyle.ALL, tabW, 30f, 0f);
-        hostTab.getPosition().inTL(pad, tabY);
-
-        ButtonAPI joinTab = ui.addButton(s.tr("JOIN A GAME", "ПОДКЛЮЧИТЬСЯ"), ID_TAB_JOIN,
-                !isHost ? GREEN_BRIGHT : TAB_INACTIVE_TEXT,
-                !isHost ? GREEN_TAB_ACTIVE_BG : TAB_INACTIVE_BG,
-                Alignment.MID, CutStyle.ALL, tabW, 30f, 0f);
-        joinTab.getPosition().inTL(pad + tabW + 8f, tabY);
-
-        float y = tabY + 40f;
-
-        if (!inCampaign) {
-            float nickLblW = 148f;
-            LabelAPI nickLbl = ui.addPara(s.tr("Your lobby nickname:", "Ваш ник в лобби:"), LABEL_MUTED, 0f);
-            nickLbl.getPosition().inTL(pad, y + 5f);
-            playerNameField = createField(ui, innerW - nickLblW - 8f, s.playerName(), 28);
-            playerNameField.getPosition().inTL(pad + nickLblW + 8f, y);
-            y += 38f;
-        }
-
-        if (liveSessionBanner != null && !liveSessionBanner.isEmpty()) {
-            LabelAPI banner = ui.addPara(liveSessionBanner, GREEN_BRIGHT, 0f);
-            banner.getPosition().inTL(pad, y);
-            y += 24f;
-        }
-
-        if (isHost) {
-            y = buildHostBody(ui, s, pad, innerW, y, inCampaign);
-        } else {
-            y = buildJoinBody(ui, s, pad, innerW, y, inCampaign);
-        }
-
-        // ---- Status line ----
-        if (!s.statusText().isEmpty()) {
-            LabelAPI st = ui.addPara(s.statusText(), s.statusColor(), 0f);
-            st.getPosition().setSize(innerW, 42f);
-            st.getPosition().inTL(pad, y + 6f);
+        // The title screen and the in-campaign window share one card; a panel narrower than 720 px
+        // (the campaign interaction dialog is 580 by default) is served by scaling the same grid.
+        buildScale = width > 1f
+                ? Math.max(0.6f, Math.min(1.5f, width / CoopUiTheme.MODAL_W))
+                : 1f;
+        try {
+            buildModalBody(ui, s, inCampaign, liveSessionBanner);
+        } finally {
+            buildScale = 1f;
         }
     }
 
-    private static float buildPreGameLobbyBody(TooltipMakerAPI ui, CoopInGameLauncherSession s,
-                                               float pad, float innerW, float y) {
+    private static void buildModalBody(TooltipMakerAPI ui, CoopInGameLauncherSession s,
+                                       boolean inCampaign, String liveSessionBanner) {
+        float h = CoopUiTheme.MODAL_H;
+        boolean ru = CoopUiLang.isRussianPlayerUi();
+
+        // ---- Header: wordmark, RU | EN segmented control, close ----
+        ui.setParaFont(Fonts.ORBITRON_20AABOLD);
+        LabelAPI title = ui.addPara("STARSECTOR CO-OP", CoopUiTheme.TEXT, 0f);
+        place(title, CoopUiLayout.modalTitle(), h);
+        ui.setParaFontDefault();
+
+        String[] segments = CoopUiLang.languageSegments();
+        ButtonAPI segRu = ui.addButton(segments[0], ID_LANG_RU,
+                ru ? CoopUiTheme.ON_ACCENT : CoopUiTheme.MUTED,
+                ru ? CoopUiTheme.ACCENT : CoopUiTheme.CARD,
+                Alignment.MID, CutStyle.ALL,
+                CoopUiTheme.LANG_SEG_W, CoopUiTheme.HEADER_H, 0f);
+        place(segRu, CoopUiLayout.modalLang(0), h);
+        ButtonAPI segEn = ui.addButton(segments[1], ID_LANG_EN,
+                !ru ? CoopUiTheme.ON_ACCENT : CoopUiTheme.MUTED,
+                !ru ? CoopUiTheme.ACCENT : CoopUiTheme.CARD,
+                Alignment.MID, CutStyle.ALL,
+                CoopUiTheme.LANG_SEG_W, CoopUiTheme.HEADER_H, 0f);
+        place(segEn, CoopUiLayout.modalLang(1), h);
+
+        CoopUiLayout.Rect closeRect = CoopUiLayout.modalClose();
+        ButtonAPI closeBtn = ui.addButton("X", ID_CLOSE, CoopUiTheme.MUTED, CoopUiTheme.CARD,
+                Alignment.MID, CutStyle.ALL, closeRect.w(), closeRect.h(), 0f);
+        place(closeBtn, closeRect, h);
+        closeBtn.setShortcut(Keyboard.KEY_ESCAPE, true);
+        attachTooltipToPrevious(ui, t("Close (Esc)", "Закрыть (Esc)"));
+
+        // ---- Pre-game lobby view (Title Screen only, while hosting or connected) ----
+        if (!inCampaign && s.isPreGameLobbyActive()) {
+            buildPreGameLobbyBody(ui, s, h);
+            return;
+        }
+
+        // ---- Mode tabs: a segmented control across the full inner width ----
+        boolean isHost = s.activeTab() == CoopInGameLauncherSession.Tab.HOST;
+        tabButton(ui, t("Host a game", "Запустить сервер"), ID_TAB_HOST, CoopUiLayout.modalTab(0), h, isHost);
+        tabButton(ui, t("Join a game", "Подключиться"), ID_TAB_JOIN, CoopUiLayout.modalTab(1), h, !isHost);
+
+        // ---- Form: labels above fields, one grid, helper buttons right of their field ----
+        int row = 0;
+        CoopUiLayout.Row nickRow = CoopUiLayout.row(row, false);
+        if (!inCampaign) {
+            caption(ui, t("Nickname in the lobby", "Ник в лобби"), nickRow.label(), h);
+            playerNameField = createField(ui, nickRow.field().w(), s.playerName(), 28);
+            place(playerNameField, nickRow.field(), h);
+            row++;
+        } else if (liveSessionBanner != null && !liveSessionBanner.isEmpty()) {
+            label(ui, liveSessionBanner, CoopUiTheme.ONLINE, nickRow.field(), h);
+            row++;
+        }
+
+        if (isHost) {
+            buildHostBody(ui, s, row, inCampaign);
+        } else {
+            buildJoinBody(ui, s, row);
+        }
+
+        // ---- Status band: invitation / UPnP / hint, filling the space above the action bar ----
+        String[] lines = isHost
+                ? CoopUiText.hostStatusLines(safeInvite(s), portOrDefault(s.hostPort()),
+                        s.portMappingAuto(), s.statusText(), ru)
+                : CoopUiText.joinStatusLines(joinTarget(s), s.guestSeed(), s.statusText(), ru);
+        for (int i = 0; i < 3; i++) {
+            Color lineColor = i == 2 && !s.statusText().isEmpty() ? s.statusColor() : CoopUiTheme.MUTED;
+            label(ui, lines[i], lineColor, CoopUiLayout.statusLine(i), h);
+        }
+
+        // ---- Action bar: ONE orange primary, secondary right-aligned, red only to disable ----
+        primaryButton(ui, isHost ? t("Open host lobby", "Открыть лобби") : t("Connect to host", "Подключиться"),
+                isHost ? ID_APPLY_HOST : ID_APPLY_JOIN,
+                CoopUiLayout.actionPrimary(), h, true);
+        if (isHost) {
+            secondaryButton(ui, t("Copy invite", "Копировать приглашение"), ID_COPY_INVITE,
+                    CoopUiLayout.actionSecondary(), h);
+        }
+        dangerButton(ui, inCampaign ? t("Disconnect", "Отключиться") : t("Disable", "Отключить"),
+                ID_DISABLE, CoopUiLayout.actionDanger(), h);
+    }
+
+    private static void tabButton(TooltipMakerAPI ui, String text, Object id,
+                                  CoopUiLayout.Rect rect, float cardH, boolean active) {
+        ButtonAPI button = ui.addButton(text, id,
+                active ? CoopUiTheme.ON_ACCENT : CoopUiTheme.MUTED,
+                active ? CoopUiTheme.ACCENT : CoopUiTheme.CARD,
+                Alignment.MID, CutStyle.ALL, rect.w(), rect.h(), 0f);
+        place(button, rect, cardH);
+    }
+
+    /** Attaches a tooltip to the element added just before; never fatal if the API refuses. */
+    private static void attachTooltipToPrevious(TooltipMakerAPI ui, String text) {
+        try {
+            ui.addTooltipToPrevious(new TooltipMakerAPI.TooltipCreator() {
+                @Override
+                public boolean isTooltipExpandable(Object tooltipParam) {
+                    return false;
+                }
+
+                @Override
+                public float getTooltipWidth(Object tooltipParam) {
+                    return 170f;
+                }
+
+                @Override
+                public void createTooltip(TooltipMakerAPI tooltip, boolean expanded, Object tooltipParam) {
+                    tooltip.addPara(text, 0f);
+                }
+            }, TooltipMakerAPI.TooltipLocation.LEFT);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static int portOrDefault(String text) {
+        int port = CoopInGameLauncherSession.parsePort(text);
+        return port > 0 ? port : CoopInGameLauncherSession.DEFAULT_PORT;
+    }
+
+    private static String safeInvite(CoopInGameLauncherSession s) {
+        try {
+            String invite = s.buildHostInvite();
+            return invite == null ? "" : invite;
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static String joinTarget(CoopInGameLauncherSession s) {
+        String host = s.guestHost().trim();
+        if (host.isEmpty()) {
+            return s.hasSavedJoinSettings() ? s.savedJoinTargetLabel() : "";
+        }
+        return host + ":" + s.guestPort();
+    }
+
+    /**
+     * Pre-game lobby view inside the same 720 x 540 card: heading, world line, roster, the status
+     * band and the action bar, all on the Host / Join grid.
+     */
+    private static void buildPreGameLobbyBody(TooltipMakerAPI ui, CoopInGameLauncherSession s, float h) {
         coop.net.CoopPreGameLobby lobby = s.preGameLobby();
         boolean isHost = lobby.isHost();
         boolean connecting = lobby.state() == coop.net.CoopPreGameLobby.State.CONNECTING;
 
-        // 1. Lobby title & readiness counter
-        String heading = connecting
-                ? s.tr("CONNECTING TO HOST LOBBY...", "ПОДКЛЮЧЕНИЕ К ЛОББИ ХОСТА...")
-                : s.tr("PRE-GAME LOBBY  ·  READY: " + lobby.readyCount() + " / " + lobby.totalCount(),
-                        "ЛОББИ ОЖИДАНИЯ  ·  ГОТОВЫ: " + lobby.readyCount() + " / " + lobby.totalCount());
-        LabelAPI headerLbl = ui.addPara(heading, GREEN_BRIGHT, 0f);
-        headerLbl.getPosition().inTL(pad, y);
-        y += 24f;
+        LabelAPI heading = ui.addPara(connecting
+                        ? t("Connecting to the host lobby…", "Подключение к лобби хоста…")
+                        : t("Pre-game lobby", "Лобби ожидания"),
+                CoopUiTheme.TEXT, 0f);
+        place(heading, CoopUiLayout.modalTitle(), h);
 
-        // 2. World parameters summary
-        String seedText = lobby.worldSeed().isEmpty() ? "—" : lobby.worldSeed();
-        String worldLine = s.tr(
-                "Port: " + lobby.boundPort() + "  ·  Seed: " + seedText
-                        + "  ·  Size: " + lobby.worldSize() + "  ·  Age: " + lobby.worldAge(),
-                "Порт: " + lobby.boundPort() + "  ·  Сид: " + seedText
-                        + "  ·  Сектор: " + lobby.worldSize() + "  ·  Звёзды: " + lobby.worldAge());
-        LabelAPI worldLbl = ui.addPara(worldLine, LABEL_MUTED, 0f);
-        worldLbl.getPosition().setSize(innerW, 20f);
-        worldLbl.getPosition().inTL(pad, y);
-        y += 26f;
+        LabelAPI ready = ui.addPara(t("Ready " + lobby.readyCount() + " / " + lobby.totalCount(),
+                        "Готовы " + lobby.readyCount() + " / " + lobby.totalCount()),
+                CoopUiTheme.MUTED, 0f);
+        ready.setAlignment(Alignment.RMID);
+        place(ready, CoopUiLayout.modalTitle(), h);
 
-        // 3. Connected players roster
-        LabelAPI rosterTitle = ui.addPara(
-                s.tr("Players in lobby (" + lobby.totalCount() + "):",
-                        "Игроки в лобби (" + lobby.totalCount() + "):"),
-                ACTION_TEXT, 0f);
-        rosterTitle.getPosition().inTL(pad, y);
-        y += 24f;
+        String seed = lobby.worldSeed().isEmpty() ? "—" : lobby.worldSeed();
+        label(ui, t("Port " + lobby.boundPort() + "   ·   seed " + seed
+                        + "   ·   size " + lobby.worldSize() + "   ·   stars " + lobby.worldAge(),
+                        "Порт " + lobby.boundPort() + "   ·   сид " + seed
+                                + "   ·   сектор " + lobby.worldSize() + "   ·   звёзды " + lobby.worldAge()),
+                CoopUiTheme.MUTED,
+                new CoopUiLayout.Rect(CoopUiTheme.MODAL_PAD_X, 452f, CoopUiLayout.innerW(), 20f), h);
 
         List<coop.net.CoopPreGameLobby.Member> members = lobby.members();
-        Color amberText = new Color(255, 215, 110);
-        Color amberBg = new Color(64, 48, 18);
-        int shown = 0;
-        for (coop.net.CoopPreGameLobby.Member m : members) {
-            if (shown >= 6) {
-                break;
-            }
-            boolean isSelf = (isHost && m.host()) || (!isHost && !m.host() && m.name().equals(s.playerName()));
-            String roleTag = m.host() ? s.tr("[HOST] ", "[ХОСТ] ") : s.tr("[GUEST] ", "[ГОСТЬ] ");
-            String youTag = isSelf ? s.tr(" (you)", " (вы)") : "";
-            String vaultTag = (isHost && !m.host() && CoopTitleScreenBridge.hasPlayerSaveZip(m.name()))
-                    ? s.tr(" [Save ✓]", " [Сейв ✓]") : "";
-            String badge = m.ready() ? s.tr("READY", "ГОТОВ") : s.tr("NOT READY", "НЕ ГОТОВ");
-
-            float badgeW = 128f;
-            float nameW = innerW - badgeW - 8f;
-            ButtonAPI namePill = ui.addButton(roleTag + m.name() + youTag + vaultTag, "coop.lobby.member." + shown,
-                    m.ready() ? GREEN_BRIGHT : ACTION_TEXT,
-                    m.ready() ? new Color(16, 54, 34) : TAB_INACTIVE_BG,
-                    Alignment.LMID, CutStyle.ALL, nameW, 28f, 0f);
-            namePill.setEnabled(false);
-            namePill.getPosition().inTL(pad, y);
-
-            ButtonAPI statePill = ui.addButton(badge, "coop.lobby.state." + shown,
-                    m.ready() ? GREEN_BRIGHT : amberText,
-                    m.ready() ? GREEN_BG : amberBg,
-                    Alignment.MID, CutStyle.ALL, badgeW, 28f, 0f);
-            statePill.setEnabled(false);
-            statePill.getPosition().inTL(pad + nameW + 8f, y);
-
-            y += 34f;
-            shown++;
+        float y = 424f;
+        for (int i = 0; i < Math.min(6, members.size()); i++) {
+            coop.net.CoopPreGameLobby.Member m = members.get(i);
+            String role = m.host() ? t("[host] ", "[хост] ") : t("[guest] ", "[гость] ");
+            String vault = (isHost && !m.host() && CoopTitleScreenBridge.hasPlayerSaveZip(m.name()))
+                    ? t("  ·  save ✓", "  ·  сейв ✓") : "";
+            LabelAPI name = ui.addPara(role + m.name() + vault,
+                    m.host() ? CoopUiTheme.TEXT : CoopUiTheme.MUTED, 0f);
+            place(name, new CoopUiLayout.Rect(CoopUiTheme.MODAL_PAD_X, y,
+                    CoopUiLayout.innerW() - 150f, 24f), h);
+            LabelAPI state = ui.addPara(m.ready() ? t("ready", "готов") : t("waiting", "ждёт"),
+                    m.ready() ? CoopUiTheme.ONLINE : CoopUiTheme.MUTED, 0f);
+            state.setAlignment(Alignment.RMID);
+            place(state, new CoopUiLayout.Rect(CoopUiTheme.MODAL_W - CoopUiTheme.MODAL_PAD_X - 140f, y,
+                    140f, 24f), h);
+            y -= 34f;
         }
 
-        if (isHost && members.size() <= 1) {
-            LabelAPI waitTip = ui.addPara(
-                    s.tr("Waiting for partner(s)... Copy the invite and send it to your friend.",
-                            "Ожидание напарника... Скопируйте инвайт и отправьте другу."),
-                    LABEL_MUTED, 0f);
-            waitTip.getPosition().setSize(innerW, 24f);
-            waitTip.getPosition().inTL(pad, y + 4f);
-        } else if (!isHost && !connecting) {
-            LabelAPI guestTip = ui.addPara(
-                    s.tr("Host's sector seed & settings synced automatically. Waiting for host to start...",
-                            "Сид и настройки мира синхронизированы с хостом. Ожидание старта от хоста..."),
-                    LABEL_MUTED, 0f);
-            guestTip.getPosition().setSize(innerW, 24f);
-            guestTip.getPosition().inTL(pad, y + 4f);
-        }
-
-        // Fixed bottom action bar inside the lobby card
-        float barY = 382f;
-        boolean localReady = lobby.isLocalReady();
-        if (isHost) {
-            float readyW = 176f;
-            float copyW = 184f;
-            float leaveW = innerW - readyW - copyW - 16f;
-
-            ButtonAPI readyBtn = ui.addButton(
-                    localReady ? s.tr("READY (click to unset)", "ГОТОВ (снять)")
-                            : s.tr("MARK READY", "ГОТОВ"),
-                    ID_LOBBY_READY,
-                    localReady ? GREEN_BRIGHT : amberText,
-                    localReady ? GREEN_TAB_ACTIVE_BG : amberBg,
-                    Alignment.MID, CutStyle.ALL, readyW, 32f, 0f);
-            readyBtn.getPosition().inTL(pad, barY);
-
-            ButtonAPI copyBtn = ui.addButton(s.tr("Copy Invite", "Копировать инвайт"), ID_COPY_INVITE,
-                    ACTION_TEXT, ACTION_BG, Alignment.MID, CutStyle.ALL, copyW, 32f, 0f);
-            copyBtn.getPosition().inTL(pad + readyW + 8f, barY);
-
-            ButtonAPI leaveBtn = ui.addButton(s.tr("Close Lobby", "Закрыть лобби"), ID_LOBBY_LEAVE,
-                    DANGER_TEXT, DANGER_BG, Alignment.MID, CutStyle.ALL, leaveW, 32f, 0f);
-            leaveBtn.getPosition().inTL(pad + readyW + copyW + 16f, barY);
-
-            boolean allReady = lobby.allReady();
-            String startLabel = allReady
-                    ? (lobby.totalCount() <= 1
-                            ? s.tr("START SESSION (SOLO)", "СТАРТ СЕССИИ (СОЛО)")
-                            : s.tr("ALL READY — START SESSION", "ВСЕ ГОТОВЫ — СТАРТ СЕССИИ"))
-                    : s.tr("WAITING FOR ALL READY (" + lobby.readyCount() + "/" + lobby.totalCount() + ")",
-                            "ЖДЁМ ГОТОВНОСТИ ВСЕХ (" + lobby.readyCount() + "/" + lobby.totalCount() + ")");
-            ButtonAPI startBtn = ui.addButton(startLabel, ID_LOBBY_START,
-                    allReady ? GREEN_BRIGHT : LABEL_MUTED,
-                    allReady ? new Color(26, 132, 68) : TAB_INACTIVE_BG,
-                    Alignment.MID, CutStyle.ALL, innerW, 36f, 0f);
-            startBtn.setEnabled(allReady);
-            startBtn.getPosition().inTL(pad, barY + 40f);
-            return barY + 82f;
+        String hint;
+        if (connecting) {
+            hint = t("Handshake in progress — the host must keep the lobby open.",
+                    "Идёт рукопожатие — хост должен держать лобби открытым.");
+        } else if (isHost) {
+            hint = lobby.totalCount() <= 1
+                    ? t("Waiting for a partner. Copy the invite and send it over.",
+                            "Ждём напарника. Скопируйте приглашение и отправьте его.")
+                    : t("Everyone who joined must be ready before the world starts.",
+                            "Перед стартом мира все подключившиеся должны быть готовы.");
         } else {
-            float readyW = innerW - 188f;
-            float leaveW = 180f;
-            ButtonAPI readyBtn = ui.addButton(
-                    localReady ? s.tr("[READY] (click to cancel)", "[ГОТОВ] (отменить)")
-                            : s.tr("I AM READY", "Я ГОТОВ"),
-                    ID_LOBBY_READY,
-                    localReady ? GREEN_BRIGHT : amberText,
-                    localReady ? new Color(26, 132, 68) : amberBg,
-                    Alignment.MID, CutStyle.ALL, readyW, 38f, 0f);
-            readyBtn.setEnabled(!connecting);
-            readyBtn.getPosition().inTL(pad, barY + 22f);
-
-            ButtonAPI leaveBtn = ui.addButton(s.tr("Leave Lobby", "Выйти из лобби"), ID_LOBBY_LEAVE,
-                    DANGER_TEXT, DANGER_BG, Alignment.MID, CutStyle.ALL, leaveW, 38f, 0f);
-            leaveBtn.getPosition().inTL(pad + readyW + 8f, barY + 22f);
-            return barY + 72f;
+            hint = t("World seed and settings come from the host; waiting for the start.",
+                    "Сид и настройки мира приходят от хоста; ждём старта.");
         }
+        String[] lines = { CoopUiText.truncateMiddle(safeInvite(s), 96),
+                t("UPnP: " + (s.portMappingAuto() ? "automatic" : "off"),
+                        "UPnP: " + (s.portMappingAuto() ? "авто" : "выкл")), hint };
+        for (int i = 0; i < lines.length; i++) {
+            label(ui, lines[i], CoopUiTheme.MUTED, CoopUiLayout.statusLine(i), h);
+        }
+
+        if (isHost) {
+            boolean allReady = lobby.allReady() && !lobby.isTransferringSave();
+            ButtonAPI start = primaryButton(ui, lobby.isTransferringSave()
+                            ? t("Sending save " + lobby.saveTransferPercent() + "%",
+                                    "Отправка сейва " + lobby.saveTransferPercent() + "%")
+                            : allReady
+                                    ? t("Start session", "Старт сессии")
+                                    : t("Waiting " + lobby.readyCount() + "/" + lobby.totalCount(),
+                                            "Ждём " + lobby.readyCount() + "/" + lobby.totalCount()),
+                    ID_LOBBY_START, CoopUiLayout.actionPrimary(), h, allReady);
+            start.setEnabled(allReady);
+            secondaryButton(ui, lobby.isLocalReady() ? t("Unready", "Снять готовность")
+                    : t("Mark ready", "Готов"), ID_LOBBY_READY, CoopUiLayout.actionSecondary(), h);
+        } else {
+            ButtonAPI readyBtn = secondaryButton(ui, lobby.isLocalReady()
+                            ? t("Ready — cancel", "Готов — отменить")
+                            : t("I am ready", "Я готов"),
+                    ID_LOBBY_READY, CoopUiLayout.actionPrimary(), h);
+            readyBtn.setEnabled(!connecting);
+        }
+        dangerButton(ui, isHost ? t("Close lobby", "Закрыть лобби") : t("Leave lobby", "Выйти из лобби"),
+                ID_LOBBY_LEAVE, CoopUiLayout.actionDanger(), h);
     }
 
-    private static float buildHostBody(TooltipMakerAPI ui, CoopInGameLauncherSession s,
-                                       float pad, float innerW, float y, boolean inCampaign) {
-        // Row 1: Public / LAN address + Detect IP button
-        LabelAPI addrLbl = ui.addPara(
-                s.tr("Address for invite (public / LAN / VPN IP):", "Адрес для инвайта (публичный / LAN / VPN IP):"),
-                LABEL_MUTED, 0f);
-        addrLbl.getPosition().inTL(pad, y);
-        y += 20f;
+    private static void buildHostBody(TooltipMakerAPI ui, CoopInGameLauncherSession s, int row,
+                                      boolean inCampaign) {
+        // Row 1: invite address + Detect IP
+        CoopUiLayout.Row addr = CoopUiLayout.row(row++, true);
+        caption(ui, t("Address for the invite (public / LAN / VPN IP)",
+                "Адрес для приглашения (публичный / LAN / VPN IP)"), addr.label(), MODAL_H);
+        hostAddrField = createField(ui, addr.field().w(), s.hostAddress(), 120);
+        place(hostAddrField, addr.field(), MODAL_H);
+        helperButton(ui, lookupInFlight ? t("Detecting…", "Поиск…") : t("Detect IP", "Узнать IP"),
+                ID_LOOKUP_IP, addr.helper(), MODAL_H);
 
-        float detectW = 136f;
-        hostAddrField = createField(ui, innerW - detectW - 8f, s.hostAddress(), 120);
-        hostAddrField.getPosition().inTL(pad, y);
+        // Row 2: port + password + Random
+        CoopUiLayout.Pair pair = CoopUiLayout.pairRow(row++, 140f, true);
+        caption(ui, t("Port", "Порт"), pair.left().label(), MODAL_H);
+        hostPortField = createField(ui, pair.left().field().w(), s.hostPort(), 6);
+        place(hostPortField, pair.left().field(), MODAL_H);
+        caption(ui, t("Password (optional)", "Пароль (необязательно)"), pair.right().label(), MODAL_H);
+        hostPwField = createField(ui, pair.right().field().w(), s.hostPassword(), 48);
+        place(hostPwField, pair.right().field(), MODAL_H);
+        helperButton(ui, t("Random", "Случайный"), ID_GEN_PW, pair.right().helper(), MODAL_H);
 
-        ButtonAPI detectBtn = ui.addButton(
-                lookupInFlight ? s.tr("Detecting...", "Поиск...") : s.tr("Detect IP", "Узнать IP"),
-                ID_LOOKUP_IP, ACTION_TEXT, ACTION_BG, Alignment.MID, CutStyle.ALL, detectW, 28f, 0f);
-        detectBtn.getPosition().inTL(pad + innerW - detectW, y);
-        y += 38f;
+        // Row 3: campaign seed + New seed
+        CoopUiLayout.Row seed = CoopUiLayout.row(row, true);
+        caption(ui, inCampaign
+                        ? t("Current sector seed", "Сид текущего сектора")
+                        : t("New campaign seed (keep it or generate one)",
+                                "Сид новой кампании (оставьте или сгенерируйте)"),
+                seed.label(), MODAL_H);
+        hostSeedField = createField(ui, seed.field().w(), s.hostSeed(), 40);
+        place(hostSeedField, seed.field(), MODAL_H);
+        ButtonAPI newSeed = helperButton(ui, t("New seed", "Новый сид"), ID_GEN_SEED,
+                seed.helper(), MODAL_H);
+        newSeed.setEnabled(!inCampaign);
 
-        // Row 2: Port + Password + New PW button
-        float portW = 110f;
-        float genPwW = 92f;
-        float pwW = innerW - portW - genPwW - 16f;
-
-        LabelAPI portLbl = ui.addPara(s.tr("Port:", "Порт:"), LABEL_MUTED, 0f);
-        portLbl.getPosition().inTL(pad, y);
-        LabelAPI pwLbl = ui.addPara(s.tr("Password (optional):", "Пароль (опционально):"), LABEL_MUTED, 0f);
-        pwLbl.getPosition().inTL(pad + portW + 8f, y);
-        y += 20f;
-
-        hostPortField = createField(ui, portW, s.hostPort(), 6);
-        hostPortField.getPosition().inTL(pad, y);
-
-        hostPwField = createField(ui, pwW, s.hostPassword(), 48);
-        hostPwField.getPosition().inTL(pad + portW + 8f, y);
-
-        ButtonAPI genPwBtn = ui.addButton(s.tr("Random", "Новый"), ID_GEN_PW,
-                ACTION_TEXT, ACTION_BG, Alignment.MID, CutStyle.ALL, genPwW, 28f, 0f);
-        genPwBtn.getPosition().inTL(pad + innerW - genPwW, y);
-        y += 38f;
-
-        // Row 3: Sector seed + Generate button
-        LabelAPI seedLbl = ui.addPara(
-                inCampaign
-                        ? s.tr("Current sector seed:", "Сид текущего сектора:")
-                        : s.tr("New campaign seed (leave as-is or generate):", "Сид новой кампании (или оставьте как есть):"),
-                LABEL_MUTED, 0f);
-        seedLbl.getPosition().inTL(pad, y);
-        y += 20f;
-
-        float genSeedW = 120f;
-        hostSeedField = createField(ui, innerW - genSeedW - 8f, s.hostSeed(), 40);
-        hostSeedField.getPosition().inTL(pad, y);
-
-        ButtonAPI genSeedBtn = ui.addButton(s.tr("New Seed", "Новый сид"), ID_GEN_SEED,
-                ACTION_TEXT, ACTION_BG, Alignment.MID, CutStyle.ALL, genSeedW, 28f, 0f);
-        genSeedBtn.setEnabled(!inCampaign);
-        genSeedBtn.getPosition().inTL(pad + innerW - genSeedW, y);
-        y += 38f;
-
-        // Row 4: World settings & UPnP toggles
-        float thirdW = (innerW - 16f) / 3f;
-        ButtonAPI sizeBtn = ui.addButton(
-                s.tr("Size: ", "Сектор: ") + s.sectorSizeLabel(), ID_SIZE,
-                ACTION_TEXT, ACTION_BG, Alignment.MID, CutStyle.ALL, thirdW, 26f, 0f);
+        // Legend: sector size / star age / UPnP, three small ghost buttons in one row
+        ButtonAPI sizeBtn = ghostButton(ui, t("Sector: ", "Сектор: ") + s.sectorSizeLabel(), ID_SIZE,
+                CoopUiLayout.legend(0), MODAL_H, false);
         sizeBtn.setEnabled(!inCampaign);
-        sizeBtn.getPosition().inTL(pad, y);
-
-        ButtonAPI ageBtn = ui.addButton(
-                s.tr("Age: ", "Звёзды: ") + s.starAgeLabel(), ID_AGE,
-                ACTION_TEXT, ACTION_BG, Alignment.MID, CutStyle.ALL, thirdW, 26f, 0f);
+        ButtonAPI ageBtn = ghostButton(ui, t("Stars: ", "Звёзды: ") + s.starAgeLabel(), ID_AGE,
+                CoopUiLayout.legend(1), MODAL_H, false);
         ageBtn.setEnabled(!inCampaign);
-        ageBtn.getPosition().inTL(pad + thirdW + 8f, y);
-
-        ButtonAPI upnpBtn = ui.addButton(
-                "UPnP: " + (s.portMappingAuto() ? s.tr("Auto", "Авто") : s.tr("Off", "Выкл")),
-                ID_UPNP,
-                s.portMappingAuto() ? GREEN_BRIGHT : TAB_INACTIVE_TEXT,
-                s.portMappingAuto() ? GREEN_BG : TAB_INACTIVE_BG,
-                Alignment.MID, CutStyle.ALL, thirdW, 26f, 0f);
-        upnpBtn.getPosition().inTL(pad + (thirdW + 8f) * 2f, y);
-        y += 32f;
-
-        // Row 5: Primary Host action + Copy Invite + Disable
-        float primaryW = 212f;
-        float copyW = 176f;
-        float offW = innerW - primaryW - copyW - 16f;
-
-        ButtonAPI applyHost = ui.addButton(
-                inCampaign ? s.tr("START HOST SERVER", "ЗАПУСТИТЬ СЕРВЕР")
-                        : s.tr("OPEN HOST LOBBY", "ОТКРЫТЬ ЛОББИ"),
-                ID_APPLY_HOST, GREEN_BRIGHT, GREEN_TAB_ACTIVE_BG,
-                Alignment.MID, CutStyle.ALL, primaryW, 34f, 0f);
-        applyHost.getPosition().inTL(pad, y);
-
-        ButtonAPI copyBtn = ui.addButton(s.tr("Copy Invite", "Копировать инвайт"), ID_COPY_INVITE,
-                ACTION_TEXT, ACTION_BG, Alignment.MID, CutStyle.ALL, copyW, 34f, 0f);
-        copyBtn.getPosition().inTL(pad + primaryW + 8f, y);
-
-        ButtonAPI disableBtn = ui.addButton(
-                inCampaign ? s.tr("Stop", "Стоп") : s.tr("Disable", "Выкл."),
-                ID_DISABLE, DANGER_TEXT, DANGER_BG, Alignment.MID, CutStyle.ALL, offW, 34f, 0f);
-        disableBtn.getPosition().inTL(pad + primaryW + copyW + 16f, y);
-        return y + 44f;
+        ghostButton(ui, "UPnP: " + (s.portMappingAuto() ? t("auto", "авто") : t("off", "выкл")),
+                ID_UPNP, CoopUiLayout.legend(2), MODAL_H, false);
     }
 
-    private static float buildJoinBody(TooltipMakerAPI ui, CoopInGameLauncherSession s,
-                                       float pad, float innerW, float y, boolean inCampaign) {
-        // Row 1: Invite link + Paste button
-        LabelAPI invLbl = ui.addPara(
-                s.tr("Paste coop:// invite from host:", "Вставьте ссылку-инвайт coop:// от хоста:"),
-                LABEL_MUTED, 0f);
-        invLbl.getPosition().inTL(pad, y);
-        y += 20f;
+    private static void buildJoinBody(TooltipMakerAPI ui, CoopInGameLauncherSession s, int row) {
+        // Row 1: coop:// invite + paste
+        CoopUiLayout.Row invite = CoopUiLayout.row(row++, true);
+        caption(ui, t("Paste the host's coop:// invite", "Вставьте приглашение coop:// от хоста"),
+                invite.label(), MODAL_H);
+        guestInviteField = createField(ui, invite.field().w(), s.guestInvite(), 256);
+        place(guestInviteField, invite.field(), MODAL_H);
+        helperButton(ui, t("Paste", "Вставить"), ID_PASTE_INVITE, invite.helper(), MODAL_H);
 
-        float pasteW = 136f;
-        guestInviteField = createField(ui, innerW - pasteW - 8f, s.guestInvite(), 256);
-        guestInviteField.getPosition().inTL(pad, y);
+        // Row 2: host address, full width
+        CoopUiLayout.Row host = CoopUiLayout.row(row++, false);
+        caption(ui, t("Host address (IP or hostname)", "Адрес хоста (IP или домен)"),
+                host.label(), MODAL_H);
+        guestHostField = createField(ui, host.field().w(), s.guestHost(), 120);
+        place(guestHostField, host.field(), MODAL_H);
 
-        ButtonAPI pasteBtn = ui.addButton(s.tr("Paste Invite", "Вставить"), ID_PASTE_INVITE,
-                GREEN_BRIGHT, GREEN_BG, Alignment.MID, CutStyle.ALL, pasteW, 28f, 0f);
-        pasteBtn.getPosition().inTL(pad + innerW - pasteW, y);
-        y += 40f;
+        // Row 3: port + password
+        CoopUiLayout.Pair pair = CoopUiLayout.pairRow(row, 140f, false);
+        caption(ui, t("Port", "Порт"), pair.left().label(), MODAL_H);
+        guestPortField = createField(ui, pair.left().field().w(), s.guestPort(), 6);
+        place(guestPortField, pair.left().field(), MODAL_H);
+        caption(ui, t("Password", "Пароль"), pair.right().label(), MODAL_H);
+        guestPwField = createField(ui, pair.right().field().w(), s.guestPassword(), 48);
+        place(guestPwField, pair.right().field(), MODAL_H);
 
-        // Row 2: Host IP
-        LabelAPI hostLbl = ui.addPara(
-                s.tr("Or enter host address manually (IP / hostname):", "Или укажите адрес хоста вручную (IP / домен):"),
-                LABEL_MUTED, 0f);
-        hostLbl.getPosition().inTL(pad, y);
-        y += 20f;
-
-        guestHostField = createField(ui, innerW, s.guestHost(), 120);
-        guestHostField.getPosition().inTL(pad, y);
-        y += 38f;
-
-        // Row 3: Port + Password
-        float portW = 120f;
-        float pwW = innerW - portW - 8f;
-        LabelAPI portLbl = ui.addPara(s.tr("Port:", "Порт:"), LABEL_MUTED, 0f);
-        portLbl.getPosition().inTL(pad, y);
-        LabelAPI pwLbl = ui.addPara(s.tr("Password:", "Пароль:"), LABEL_MUTED, 0f);
-        pwLbl.getPosition().inTL(pad + portW + 8f, y);
-        y += 20f;
-
-        guestPortField = createField(ui, portW, s.guestPort(), 6);
-        guestPortField.getPosition().inTL(pad, y);
-
-        guestPwField = createField(ui, pwW, s.guestPassword(), 48);
-        guestPwField.getPosition().inTL(pad + portW + 8f, y);
-        y += 38f;
-
-        // Row 4: Parsed seed hint
-        String seedHint = s.guestSeed().isEmpty()
-                ? s.tr("Tip: After enabling Join, click New Game (first time) or Load Game (continue).",
-                        "Совет: после нажатия «Подключиться» выберите «Новая игра» или «Загрузить».")
-                : s.tr("Invite seed: " + s.guestSeed()
-                        + (s.guestSectorSize().isEmpty() ? "" : " · " + s.guestSectorSize())
-                        + (s.guestSectorAge().isEmpty() ? "" : " · " + s.guestSectorAge()),
-                        "Сид из инвайта: " + s.guestSeed()
-                                + (s.guestSectorSize().isEmpty() ? "" : " · " + s.guestSectorSize())
-                                + (s.guestSectorAge().isEmpty() ? "" : " · " + s.guestSectorAge()));
-        LabelAPI hint = ui.addPara(seedHint, LABEL_MUTED, 0f);
-        hint.getPosition().setSize(innerW, 24f);
-        hint.getPosition().inTL(pad, y);
-        y += 30f;
-
-        // Row 5: Primary Join action + Disable
-        float primaryW = 340f;
-        float offW = innerW - primaryW - 8f;
-        ButtonAPI applyJoin = ui.addButton(
-                inCampaign ? s.tr("CONNECT TO HOST", "ПОДКЛЮЧИТЬСЯ К ХОСТУ")
-                        : s.tr("JOIN LOBBY", "ВОЙТИ В ЛОББИ"),
-                ID_APPLY_JOIN, GREEN_BRIGHT, GREEN_TAB_ACTIVE_BG,
-                Alignment.MID, CutStyle.ALL, primaryW, 34f, 0f);
-        applyJoin.getPosition().inTL(pad, y);
-
-        ButtonAPI disableBtn = ui.addButton(
-                inCampaign ? s.tr("Disconnect", "Отключиться") : s.tr("Disable Coop", "Выкл. кооп"),
-                ID_DISABLE, DANGER_TEXT, DANGER_BG, Alignment.MID, CutStyle.ALL, offW, 34f, 0f);
-        disableBtn.getPosition().inTL(pad + primaryW + 8f, y);
-        return y + 44f;
+        // The band the Host tab fills with its size/age legend carries the invite preview here, so
+        // the Join tab has no empty strip under the password row.
+        String preview;
+        if (s.guestSeed().isEmpty()) {
+            preview = t("The invite fills in the world seed and settings automatically.",
+                    "Сид и параметры мира подставит приглашение.");
+        } else {
+            preview = t("From the invite: seed ", "Из приглашения: сид ") + s.guestSeed()
+                    + (s.guestSectorSize().isEmpty() ? "" : "  ·  " + s.guestSectorSize())
+                    + (s.guestSectorAge().isEmpty() ? "" : "  ·  " + s.guestSectorAge());
+        }
+        label(ui, preview, CoopUiTheme.MUTED,
+                new CoopUiLayout.Rect(CoopUiTheme.MODAL_PAD_X, 162f, CoopUiLayout.innerW(), CoopUiTheme.LEGEND_H),
+                MODAL_H);
     }
 
     private static TextFieldAPI createField(TooltipMakerAPI ui, float width, String initial, int maxChars) {
-        TextFieldAPI field = ui.addTextField(width, 28f, Fonts.DEFAULT_SMALL, 0f);
+        TextFieldAPI field = ui.addTextField(width, CoopUiTheme.FIELD_H, Fonts.DEFAULT_SMALL, 0f);
         field.setMaxChars(maxChars);
         field.setHandleCtrlV(true);
-        field.setBgColor(FIELD_BG);
-        field.setBorderColor(GREEN_BORDER);
+        field.setBgColor(CoopUiTheme.FIELD);
+        field.setBorderColor(CoopUiTheme.CARD_EDGE);
         field.setText(initial == null ? "" : initial);
         return field;
     }
@@ -1005,6 +911,14 @@ public final class CoopTitleScreenOverlay {
                 s.toggleLanguage();
                 return true;
             }
+            case ID_LANG_RU -> {
+                CoopUiLang.setRussianPersisted(true);
+                return true;
+            }
+            case ID_LANG_EN -> {
+                CoopUiLang.setRussianPersisted(false);
+                return true;
+            }
             case ID_TAB_HOST -> {
                 s.setActiveTab(CoopInGameLauncherSession.Tab.HOST);
                 return true;
@@ -1016,7 +930,8 @@ public final class CoopTitleScreenOverlay {
             case ID_LOOKUP_IP -> {
                 if (!lookupInFlight) {
                     lookupInFlight = true;
-                    s.setStatus(s.tr("Detecting public IP...", "Определяем публичный IP..."), LABEL_MUTED);
+                    s.setStatus(s.tr("Detecting public IP...", "Определяем публичный IP..."),
+                            CoopUiTheme.MUTED);
                     CoopTitleScreenBridge.lookupPublicIpAsync(ip -> pendingPublicIp = ip == null ? "" : ip);
                 }
                 return true;
@@ -1048,7 +963,7 @@ public final class CoopTitleScreenOverlay {
             case ID_PASTE_INVITE -> {
                 String clip = CoopTitleScreenBridge.readClipboard();
                 if (clip.trim().isEmpty()) {
-                    s.setStatus(s.tr("Clipboard is empty.", "Буфер обмена пуст."), new Color(255, 180, 75));
+                    s.setStatus(s.tr("Clipboard is empty.", "Буфер обмена пуст."), CoopUiTheme.ACCENT);
                 } else {
                     s.applyPastedInvite(clip);
                 }
@@ -1112,7 +1027,7 @@ public final class CoopTitleScreenOverlay {
         return ip;
     }
 
-    // ---- Title Screen bottom-left compact Lobby & Roster dock plugin ----
+    // ---- Title Screen bottom-left compact CO-OP card plugin ----
 
     private static final class DockPlugin implements CustomUIPanelPlugin {
         private float px = DOCK_MARGIN;
@@ -1132,9 +1047,16 @@ public final class CoopTitleScreenOverlay {
 
         @Override
         public void renderBelow(float alphaMult) {
-            drawRect(px, py, pw, ph, 0.043f, 0.086f, 0.133f, 0.94f * alphaMult);
-            drawRect(px, py + ph - 30f, pw, 30f, 0.06f, 0.18f, 0.14f, 0.96f * alphaMult);
-            drawBorder(px, py, pw, ph, 0.28f, 0.88f, 0.51f, 0.92f * alphaMult);
+            drawRoundedRect(px, py, pw, ph, CoopUiTheme.DOCK_RADIUS, CoopUiTheme.CARD,
+                    CoopUiTheme.CARD_ALPHA * alphaMult);
+            drawRoundedBorder(px, py, pw, ph, CoopUiTheme.DOCK_RADIUS, CoopUiTheme.CARD_EDGE,
+                    0.9f * alphaMult);
+            // Status dot: green while online or launching, muted otherwise (the label has the words).
+            coop.net.CoopPreGameLobby lobby = CoopInGameLauncherSession.shared().preGameLobby();
+            String state = dockState(lobby, lobby.state());
+            CoopUiLayout.Rect dot = CoopUiLayout.dockDot();
+            drawDisc(px + dot.x() + dot.w() / 2f, py + dot.y() + dot.h() / 2f, dot.w() / 2f,
+                    dockStateColor(state), 1f * alphaMult);
         }
 
         @Override public void render(float alphaMult) {}
@@ -1179,6 +1101,9 @@ public final class CoopTitleScreenOverlay {
             } else if (ID_LOBBY_START.equals(buttonId)) {
                 s.startGameFromLobby();
                 dockRebuildPending = true;
+            } else if (ID_COPY_INVITE.equals(buttonId)) {
+                s.copyHostInviteToClipboard();
+                dockRebuildPending = true;
             } else if (ID_LOBBY_LEAVE.equals(buttonId)) {
                 openModalOnNextConnectError = false;
                 s.leavePreGameLobby();
@@ -1187,7 +1112,7 @@ public final class CoopTitleScreenOverlay {
         }
     }
 
-    // ---- Title Screen modal plugin ----
+    // ---- Title Screen Host / Join window plugin ----
 
     private static final class ModalPlugin implements CustomUIPanelPlugin {
         private final float cardX;
@@ -1208,9 +1133,29 @@ public final class CoopTitleScreenOverlay {
         public void renderBelow(float alphaMult) {
             float screenW = Global.getSettings().getScreenWidth();
             float screenH = Global.getSettings().getScreenHeight();
-            drawRect(0f, 0f, screenW, screenH, 0.02f, 0.05f, 0.08f, 0.72f * alphaMult);
-            drawRect(cardX, cardY, cardW, cardH, 0.043f, 0.086f, 0.133f, 0.96f * alphaMult);
-            drawBorder(cardX, cardY, cardW, cardH, 0.28f, 0.88f, 0.51f, 0.95f * alphaMult);
+            drawRect(0f, 0f, screenW, screenH, 0.02f, 0.05f, 0.08f, CoopUiTheme.DIM_ALPHA * alphaMult);
+            drawRoundedRect(cardX, cardY, cardW, cardH, CoopUiTheme.MODAL_RADIUS, CoopUiTheme.CARD,
+                    CoopUiTheme.MODAL_ALPHA * alphaMult);
+
+            CoopUiLayout.Rect divider = CoopUiLayout.modalDivider();
+            drawRect(cardX + divider.x(), cardY + divider.y(), divider.w(), divider.h(),
+                    CoopUiTheme.CARD_EDGE, 0.75f * alphaMult);
+
+            // Segmented Host/Join frame (the active half is filled by its own button)
+            CoopUiLayout.Rect hostTab = CoopUiLayout.modalTab(0);
+            CoopUiLayout.Rect joinTab = CoopUiLayout.modalTab(1);
+            drawBorder(cardX + hostTab.x(), cardY + hostTab.y(), hostTab.w() + joinTab.w(), hostTab.h(),
+                    CoopUiTheme.CARD_EDGE, 0.75f * alphaMult);
+
+            // Inset status band, so the space above the action bar reads as a panel, not a hole
+            CoopUiLayout.Rect band = CoopUiLayout.statusBand();
+            drawRect(cardX + band.x(), cardY + band.y(), band.w(), band.h(),
+                    CoopUiTheme.FIELD, 0.55f * alphaMult);
+            drawBorder(cardX + band.x(), cardY + band.y(), band.w(), band.h(),
+                    CoopUiTheme.CARD_EDGE, 0.6f * alphaMult);
+
+            drawRoundedBorder(cardX, cardY, cardW, cardH, CoopUiTheme.MODAL_RADIUS, CoopUiTheme.CARD_EDGE,
+                    0.95f * alphaMult);
         }
 
         @Override public void render(float alphaMult) {}
@@ -1254,6 +1199,8 @@ public final class CoopTitleScreenOverlay {
         }
     }
 
+    // ------------------------------------------------------------------ raw GL chrome
+
     static void drawRect(float x, float y, float w, float h, float r, float g, float b, float a) {
         GL11.glDisable(GL11.GL_TEXTURE_2D);
         GL11.glEnable(GL11.GL_BLEND);
@@ -1267,17 +1214,93 @@ public final class CoopTitleScreenOverlay {
         GL11.glEnd();
     }
 
+    static void drawRect(float x, float y, float w, float h, Color color, float alpha) {
+        drawRect(x, y, w, h, color.getRed() / 255f, color.getGreen() / 255f,
+                color.getBlue() / 255f, alpha);
+    }
+
     static void drawBorder(float x, float y, float w, float h, float r, float g, float b, float a) {
         GL11.glDisable(GL11.GL_TEXTURE_2D);
         GL11.glEnable(GL11.GL_BLEND);
         GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
-        GL11.glLineWidth(1.5f);
+        GL11.glLineWidth(CoopUiTheme.HAIRLINE);
         GL11.glColor4f(r, g, b, a);
         GL11.glBegin(GL11.GL_LINE_LOOP);
         GL11.glVertex2f(x, y);
         GL11.glVertex2f(x + w, y);
         GL11.glVertex2f(x + w, y + h);
         GL11.glVertex2f(x, y + h);
+        GL11.glEnd();
+    }
+
+    static void drawBorder(float x, float y, float w, float h, Color color, float alpha) {
+        drawBorder(x, y, w, h, color.getRed() / 255f, color.getGreen() / 255f,
+                color.getBlue() / 255f, alpha);
+    }
+
+    /** Filled rectangle with rounded corners — the card chrome the launcher also uses. */
+    static void drawRoundedRect(float x, float y, float w, float h, float radius, Color color, float alpha) {
+        float rad = Math.max(0f, Math.min(radius, Math.min(w, h) / 2f));
+        drawRect(x + rad, y, w - rad * 2f, h, color, alpha);
+        drawRect(x, y + rad, rad, h - rad * 2f, color, alpha);
+        drawRect(x + w - rad, y + rad, rad, h - rad * 2f, color, alpha);
+
+        GL11.glDisable(GL11.GL_TEXTURE_2D);
+        GL11.glEnable(GL11.GL_BLEND);
+        GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
+        GL11.glColor4f(color.getRed() / 255f, color.getGreen() / 255f, color.getBlue() / 255f, alpha);
+        for (int corner = 0; corner < 4; corner++) {
+            float cx = (corner == 0 || corner == 3) ? x + rad : x + w - rad;
+            float cy = (corner < 2) ? y + rad : y + h - rad;
+            float start = (float) (Math.PI * 0.5 * corner);
+            GL11.glBegin(GL11.GL_TRIANGLE_FAN);
+            GL11.glVertex2f(cx, cy);
+            for (int i = 0; i <= 6; i++) {
+                double angle = start + (Math.PI / 2.0) * (i / 6.0);
+                GL11.glVertex2f((float) (cx + Math.cos(angle) * rad),
+                        (float) (cy + Math.sin(angle) * rad));
+            }
+            GL11.glEnd();
+        }
+    }
+
+    /** 1 px outline of a rounded rectangle, drawn as a polyline (never a second filled card). */
+    static void drawRoundedBorder(float x, float y, float w, float h, float radius, Color color, float alpha) {
+        float rad = Math.max(0f, Math.min(radius, Math.min(w, h) / 2f));
+        GL11.glDisable(GL11.GL_TEXTURE_2D);
+        GL11.glEnable(GL11.GL_BLEND);
+        GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
+        GL11.glLineWidth(CoopUiTheme.HAIRLINE);
+        GL11.glColor4f(color.getRed() / 255f, color.getGreen() / 255f,
+                color.getBlue() / 255f, alpha);
+        GL11.glBegin(GL11.GL_LINE_LOOP);
+        addArc(x + w - rad, y + rad, rad, -90f, 0f);
+        addArc(x + w - rad, y + h - rad, rad, 0f, 90f);
+        addArc(x + rad, y + h - rad, rad, 90f, 180f);
+        addArc(x + rad, y + rad, rad, 180f, 270f);
+        GL11.glEnd();
+    }
+
+    private static void addArc(float cx, float cy, float rad, float fromDeg, float toDeg) {
+        int steps = 6;
+        for (int i = 0; i <= steps; i++) {
+            double angle = Math.toRadians(fromDeg + (toDeg - fromDeg) * (i / (float) steps));
+            GL11.glVertex2f((float) (cx + Math.cos(angle) * rad), (float) (cy + Math.sin(angle) * rad));
+        }
+    }
+
+    /** Small filled circle (the status dot). */
+    static void drawDisc(float cx, float cy, float radius, Color color, float alpha) {
+        GL11.glDisable(GL11.GL_TEXTURE_2D);
+        GL11.glEnable(GL11.GL_BLEND);
+        GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
+        GL11.glColor4f(color.getRed() / 255f, color.getGreen() / 255f, color.getBlue() / 255f, alpha);
+        GL11.glBegin(GL11.GL_TRIANGLE_FAN);
+        GL11.glVertex2f(cx, cy);
+        for (int i = 0; i <= 12; i++) {
+            double angle = Math.PI * 2.0 * i / 12.0;
+            GL11.glVertex2f((float) (cx + Math.cos(angle) * radius), (float) (cy + Math.sin(angle) * radius));
+        }
         GL11.glEnd();
     }
 }

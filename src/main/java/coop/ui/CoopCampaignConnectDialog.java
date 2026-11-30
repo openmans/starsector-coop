@@ -32,8 +32,8 @@ import java.util.Map;
  */
 public final class CoopCampaignConnectDialog implements InteractionDialogPlugin {
 
-    private static final float PANEL_W = 580f;
-    private static final float PANEL_H = 490f;
+    private static final float PANEL_W = CoopUiTheme.MODAL_W;
+    private static final float PANEL_H = CoopUiTheme.MODAL_H;
 
     private InteractionDialogAPI dialog;
     private boolean rebuildPending;
@@ -147,8 +147,18 @@ public final class CoopCampaignConnectDialog implements InteractionDialogPlugin 
 
         @Override
         public void renderBelow(float alphaMult) {
-            CoopTitleScreenOverlay.drawRect(px, py, pw, ph, 0.043f, 0.086f, 0.133f, 0.96f * alphaMult);
-            CoopTitleScreenOverlay.drawBorder(px, py, pw, ph, 0.28f, 0.88f, 0.51f, 0.95f * alphaMult);
+            CoopTitleScreenOverlay.drawRoundedRect(px, py, pw, ph, CoopUiTheme.MODAL_RADIUS,
+                    CoopUiTheme.CARD, CoopUiTheme.MODAL_ALPHA * alphaMult);
+            CoopUiLayout.Rect band = CoopUiLayout.statusBand();
+            CoopUiLayout.Rect divider = CoopUiLayout.modalDivider();
+            CoopTitleScreenOverlay.drawRect(px + divider.x(), py + divider.y(), divider.w(), divider.h(),
+                    CoopUiTheme.CARD_EDGE, 0.75f * alphaMult);
+            CoopTitleScreenOverlay.drawRect(px + band.x(), py + band.y(), band.w(), band.h(),
+                    CoopUiTheme.FIELD, 0.55f * alphaMult);
+            CoopTitleScreenOverlay.drawBorder(px + band.x(), py + band.y(), band.w(), band.h(),
+                    CoopUiTheme.CARD_EDGE, 0.6f * alphaMult);
+            CoopTitleScreenOverlay.drawRoundedBorder(px, py, pw, ph, CoopUiTheme.MODAL_RADIUS,
+                    CoopUiTheme.CARD_EDGE, 0.95f * alphaMult);
         }
 
         @Override public void render(float alphaMult) {}
