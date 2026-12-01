@@ -88,8 +88,9 @@ Link, with the amount put back if it cannot be delivered.
 **Chat.** **F8** (`coop.chatKey`) collapses or expands a chat window over the campaign map. The world
 keeps running and the mouse keeps driving the fleet while it is open - it is not a dialog and it
 does not take the screen. Type in any layout (Cyrillic included), Enter sends, Esc collapses the
-window and keeps the draft, and Up/Down walk the lines you have already sent; the collapsed title bar
-carries the unread count (`CHAT (3)`). A line that knows a place ends in a coordinate tail,
+window and keeps the draft, and Up/Down walk the lines you have already sent. Collapsed the window is
+not drawn at all - no title bar, no counter - and F8 brings it back. A line that knows a place ends
+in a coordinate tail,
 `[Al Gebbar 1250, -340]`: click it and the game lays in a course when the tail names an entity, or
 copies the coordinates to the clipboard when it is only numbers, with a line in the feed saying so.
 The camera is not moved - the campaign API has no "look here" call.

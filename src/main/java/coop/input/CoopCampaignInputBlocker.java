@@ -117,11 +117,16 @@ public class CoopCampaignInputBlocker implements CampaignInputListener {
      * any click, plus Esc. Mouse movement and the wheel stay vanilla's (camera pan and zoom), and the
      * click that disarms the mode has to reach its listener too, or the mode could not be turned off
      * by the one gesture the HUD advertises.
+     *
+     * <p>The button test is {@link coop.ui.CoopPingButton#isEventInButton}, the same one the HUD's
+     * listener uses, so the blocker and the listener can never disagree about whether the click was
+     * on the button — including at a non-1 UI scale, where a raw-coordinate comparison against the
+     * drawn rectangle reads the click as a world click and swallows it.
      */
     private boolean pingModeOwns(InputEventAPI event) {
         try {
             if (event.isMouseEvent() && !event.isMouseMoveEvent() && !event.isMouseScrollEvent()) {
-                if (coop.ui.CoopPingButton.isPointInButton(event.getX(), event.getY())) {
+                if (coop.ui.CoopPingButton.isEventInButton(event.getX(), event.getY())) {
                     return true;
                 }
                 return coop.ui.CoopPingMode.isActive();

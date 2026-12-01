@@ -184,6 +184,38 @@ class CoopLinkHudTest {
         }
     }
 
+    // ---- the ping row's disarm rule -------------------------------------------------------------
+
+    /**
+     * The mode must survive one "cannot send" tick: the refresh tick is 100 ms and the answer is a
+     * pile of session reads, so a single false is a blip — and turning the armed mode off under the
+     * player's cursor reads exactly like "the button does not work".
+     */
+    @Test
+    void oneUnavailableTickDoesNotDisarmThePingMode() {
+        int afterOne = CoopLinkHud.pingUnavailableStrikes(false, 0);
+
+        assertEquals(1, afterOne);
+        assertFalse(CoopLinkHud.shouldDisarmPing(afterOne),
+                "one 100 ms blip must not turn the mode off");
+    }
+
+    @Test
+    void twoUnavailableTicksInARowDisarmThePingMode() {
+        int afterTwo = CoopLinkHud.pingUnavailableStrikes(false,
+                CoopLinkHud.pingUnavailableStrikes(false, 0));
+
+        assertEquals(2, afterTwo);
+        assertTrue(CoopLinkHud.shouldDisarmPing(afterTwo));
+    }
+
+    @Test
+    void aUsableSessionClearsTheStrikes() {
+        assertEquals(0, CoopLinkHud.pingUnavailableStrikes(true, 5));
+        assertFalse(CoopLinkHud.shouldDisarmPing(0));
+        assertEquals(0, CoopLinkHud.pingUnavailableStrikes(true, -3), "a negative count is a zero");
+    }
+
     @Test
     void rejoinPillHitTestTracksBoundsAndClearsWhenHidden() {
         try {

@@ -235,6 +235,12 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
      * mode, because there is nobody to ping.
      */
     private boolean cachedPingAvailable;
+    /**
+     * R8.4: how many refresh ticks in a row the session has said "cannot send". The mode is disarmed
+     * on the second, not the first: one 100 ms tick of a stale status read must not turn the mode
+     * off under the player's cursor, which reads exactly like "the button does not work".
+     */
+    private int pingUnavailableStrikes;
     /** Log-once guards for the R8 rows, like the ones above. */
     private static boolean partnerWhereFailureLogged;
     private static boolean mapMarkFailureLogged;
@@ -699,20 +705,25 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
      * the other optional rows: a broken session read must blank one row and hide one button, never
      * trip the render catch that turns the whole HUD off for the session.
      *
-     * <p>The mode is also dropped here when it can no longer send (partner left, link down): an armed
+     * <p>The mode is dropped here when it can no longer send (partner left, link down): an armed
      * mode that silently swallows map clicks with nobody to send them to would be a mouse that does
-     * not work, which is worse than a mode that turned itself off.
+     * not work, which is worse than a mode that turned itself off. But dropping it on the <em>first</em>
+     * "cannot send" answer is too eager — this tick is 100 ms, and the answer is a pile of session
+     * reads that can blip while the link is fine. Two in a row is the rule; see
+     * {@link #pingUnavailableStrikes}.
      */
     private void refreshPingRow() {
         try {
             cachedPingAvailable = pump.canSendMapMark();
-            if (!cachedPingAvailable) {
+            pingUnavailableStrikes = pingUnavailableStrikes(cachedPingAvailable, pingUnavailableStrikes);
+            if (shouldDisarmPing(pingUnavailableStrikes)) {
                 CoopPingMode.setActive(false);
             }
             cachedPingLine = CoopPingMode.isActive() ? CoopPingMode.hintLine() : "";
         } catch (Throwable ex) {
             cachedPingAvailable = false;
             cachedPingLine = "";
+            pingUnavailableStrikes = 0;
             CoopPingMode.setActive(false);
             if (!pingRowFailureLogged) {
                 pingRowFailureLogged = true;
@@ -720,6 +731,23 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
                         "Coop ping row could not be read; drawing the HUD without it", ex);
             }
         }
+    }
+
+    /**
+     * The strike counter behind {@link #refreshPingRow}: zero while the session can send, one more
+     * per unusable tick, capped at the disarm threshold. Pure, so "one blip does not disarm" is a
+     * unit test rather than a guess about the tick rate.
+     */
+    static int pingUnavailableStrikes(boolean canSend, int previousStrikes) {
+        if (canSend) {
+            return 0;
+        }
+        return Math.min(2, Math.max(0, previousStrikes) + 1);
+    }
+
+    /** Two consecutive unusable ticks is a session that cannot send, not a blip. */
+    static boolean shouldDisarmPing(int strikes) {
+        return strikes >= 2;
     }
 
     /**
@@ -815,16 +843,12 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
         }
     }
 
-    /** True while the cursor is over a HUD rect; UI-scaled, so it agrees with what was drawn. */
+    /** True while the cursor is over a HUD rect. */
     static boolean isMouseInside(PillRect rect) {
-        try {
-            float scale = Math.max(0.5f, Global.getSettings().getScreenScaleMult());
-            float mx = Global.getSettings().getMouseX() / scale;
-            float my = Global.getSettings().getMouseY() / scale;
-            return rect.contains(mx, my);
-        } catch (Throwable ignored) {
-            return false;
-        }
+        // Delegated so the hover highlight and the click decision are one function: the engine
+        // already reports the mouse in UI units (StarfarerSettings.getMouseX divides by the screen
+        // scale mult), and CoopPingButton.isPointerIn owns the whole scale story.
+        return CoopPingButton.isPointerIn(rect);
     }
 
     @Override
@@ -900,6 +924,9 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
      * panel. On a coordinate tail the click does the tail's job: a course for the entity, or the
      * coordinates on the clipboard with a line in the feed saying so.
      *
+     * <p>Only the expanded window is ever drawn (the collapsed one is invisible), so the click test
+     * runs against the expanded panel only; the chat key is what opens and closes it.
+     *
      * <p>The hit test uses the same UI-scaled mouse position the hover highlighting does, which is
      * what makes "what was clicked" agree with "what was drawn".
      *
@@ -917,18 +944,13 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
                 if (!ev.isMouseDownEvent()) {
                     continue;
                 }
-                float scale = Math.max(0.5f, Global.getSettings().getScreenScaleMult());
-                float mx = ev.getX() / scale;
-                float my = ev.getY() / scale;
+                float[] point = CoopUiScale.toUi(CoopUiScale.surface(), ev.getX(), ev.getY());
+                float mx = point[0];
+                float my = point[1];
                 if (!CoopChatWindow.isPointInside(mx, my)) {
                     continue;
                 }
                 ev.consume();
-                if (!CoopChatWindow.isOpen()) {
-                    // The collapsed title bar is the window's own button: clicking it expands.
-                    CoopChatWindow.open();
-                    return true;
-                }
                 coop.chat.CoopChatSpot spot = CoopChatWindow.tailAt(mx, my);
                 if (spot != null) {
                     CoopChatWindow.activateSpot(spot, engineSpotTarget());
@@ -988,15 +1010,19 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
      * click marks the spot under the cursor, a right click or Esc disarms it, and each of those
      * events is consumed so vanilla never reads the same click as a fleet order.
      *
-     * <p>The cursor-on-button test is the HUD's own (UI-scaled) hit test, the same one the hover
-     * highlight uses, so the button can never highlight without being clickable or the other way
-     * round. The map coordinates come from the event, which is already in screen pixels — exactly
-     * what {@code ViewportAPI.convertScreenXToWorldX} takes.
+     * <p>The button test is <b>per event</b>, not per frame: {@link CoopPingButton#isEventInButton}
+     * is asked with the click's own position, and it accepts both the settings' mouse reading and
+     * the event's, in every scale the engine could report them in. That is what makes the click land
+     * on the drawn rectangle at any {@code screenScaleMult} — the old code compared a
+     * twice-divided mouse position against the rect, so at a UI scale above 1 the click on the
+     * button was simply not recognised. The map coordinates come from the same event, in the same
+     * units the engine itself feeds to {@code ViewportAPI.convertScreenXToWorldX} (it passes
+     * {@code getMouseX()}, which is the same conversion the event's {@code getX()} used).
      *
      * <p>A dialog or menu owns the mouse while it is open: the mode is dropped rather than left
      * armed behind the screen, where it would eat the first click meant for the dialog.
      *
-     * @return true when this listener handled the frame's input and the caller should stop
+     * @return true when this listener consumed at least one event and the caller should stop
      */
     private boolean handlePingInput(List<InputEventAPI> events) {
         SectorAPI sector = Global.getSector();
@@ -1005,20 +1031,18 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
             CoopPingMode.setActive(false);
             return false;
         }
-        PillRect button = CoopPingButton.activeRect();
-        boolean onButton = button != null && isMouseInside(button);
         if (disabled) {
             // The HUD is off for the session, so the button is never drawn; an armed mode would be
             // a click eater with no visible cause.
             CoopPingMode.setActive(false);
             return false;
         }
-        if (!CoopPingMode.isActive() && !onButton) {
+        if (!CoopPingMode.isActive() && CoopPingButton.activeRect() == null) {
+            // No button this frame and no mode to feed: nothing here can own a click.
             return false;
         }
-        CoopPingMode.handleInput(events, System.currentTimeMillis(), onButton,
-                enginePingTarget(), this::sendPingAt);
-        return true;
+        return CoopPingMode.handleInput(events, System.currentTimeMillis(),
+                CoopPingButton::isEventInButton, enginePingTarget(), this::sendPingAt);
     }
 
     /**

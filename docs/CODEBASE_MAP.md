@@ -319,21 +319,25 @@ Owns: every wire type, since the enum lives here.
 - `CoopPartnerWhere` - the "where is my partner" row (`Artur · Al Gebbar · 1 240 su`, or `another
   system`, or `no data`), read from the partner's mirror fleet; engine-free formatter plus the record
   the pump fills.
-- `CoopChatWindow` - R9: the chat **window** drawn in the HUD pass, 380x150 (collapsed: a title bar
-  with the unread count). Static state on purpose: the input listener, the HUD and the pump are three
-  objects installed independently, and there is one window per player. Owns the input row (a
-  `StringBuilder`, because there is no `TextFieldAPI` outside a dialog), the Up/Down sent history
-  (`MAX_SENT_HISTORY = 20`), the last `VISIBLE_LINES = 8` lines, and the tail hit-test. Enter sends,
-  Esc collapses and keeps the draft, `ownsKeyboard()` is false while a vanilla dialog is up.
+- `CoopChatWindow` - R9: the chat **window** drawn in the HUD pass, 380x150. Collapsed it is not
+  drawn at all (no title bar, no unread counter): F8 is the only entry point, and `close()` drops the
+  rect so nothing of it stays clickable. Static state on purpose: the input listener, the HUD and the
+  pump are three objects installed independently, and there is one window per player. Owns the input
+  row (a `StringBuilder`, because there is no `TextFieldAPI` outside a dialog), the Up/Down sent
+  history (`MAX_SENT_HISTORY = 20`), the last `VISIBLE_LINES = 8` lines, and the tail hit-test. Enter
+  sends, Esc collapses and keeps the draft, `ownsKeyboard()` is false while a vanilla dialog is up.
 - `CoopChatLine` / `coop.chat.CoopChatSpot` - one drawn line (`[Pilot] text` plus an optional tail)
   and the tail itself: `[Al Gebbar 1250, -340]`, parsed strictly from the right so a place name may
   contain spaces. A spot with an entity id lays in a course on click; one with only numbers copies
   `1250, -340` to the clipboard.
 - `CoopPingMode` / `CoopPingButton` - R8.4 mouse ping: the `PING`/`ПИНГ` button in the bottom-right
-  corner toggles a click mode whose left click is converted with `sector.getViewport()` and sent
-  through the same `MAP_MARK` message as F10, labelled from `getMousedOverEntity()`. Right click or
-  Esc leaves; a token bucket allows 30 pings a second (`MIN_INTERVAL_MILLIS = 34`), surplus silently
-  dropped. The state is static because the input blocker has to decline those clicks too.
+  corner (220 px above the bottom edge, clear of the campaign bar) toggles a click mode whose left
+  click is converted with `sector.getViewport()` and sent through the same `MAP_MARK` message as F10,
+  labelled from `getMousedOverEntity()`. Right click or Esc leaves; a token bucket allows 30 pings a
+  second (`MIN_INTERVAL_MILLIS = 34`), surplus silently dropped. The state is static because the input
+  blocker has to decline those clicks too, and both test the button through
+  `CoopPingButton.isEventInButton` → `CoopUiScale` (one hit test for the HUD listener and the blocker;
+  see `docs` in that class for the engine's mouse coordinate system).
 - `CoopMapMark` / `CoopMapMarkText` - the received mark and its wording (feed line, HUD notice,
   remaining TTL); the mark's chat tail comes from `CoopChatSpot`.
 - `CoopReport` / `CoopClipboard` - R8.4 "Скопировать отчёт": build, game version, mods, `COOP-*`

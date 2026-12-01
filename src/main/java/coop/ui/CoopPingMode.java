@@ -83,6 +83,18 @@ public final class CoopPingMode {
         boolean send(float x, float y, String label);
     }
 
+    /**
+     * "Is this point on the PING button?" — asked per mouse-down, with the click's own position.
+     *
+     * <p>A function rather than a boolean because the button's hit test needs the event: a click can
+     * arrive on a frame where the settings' mouse read is a frame stale, and the click that toggles
+     * the mode has to be the click the player actually made. {@link CoopPingButton#isEventInButton}
+     * is the live implementation; a test passes a fixed rectangle.
+     */
+    public interface ButtonHit {
+        boolean isOnButton(float x, float y);
+    }
+
     /** True while the mode is armed. Read by the HUD (highlight, hint row) and the blocker. */
     private static volatile boolean active;
 
@@ -170,14 +182,20 @@ public final class CoopPingMode {
      * <p>Events it does not own are left untouched: a left click with the mode off, a right click
      * with the mode off, and every key but Esc are vanilla's.
      *
-     * @param cursorOnButton whether the cursor is over the PING button this frame (computed by the
-     *                       caller, which owns the UI-scale conversion)
+     * <p>The event's position is read <b>before</b> {@code consume()}: the engine's
+     * {@code InputEvent} throws {@code "Attempt to access data of a consumed InputEvent"} from every
+     * getter once consumed, and the old code read {@code getX()/getY()} after consuming, so every
+     * armed ping was dropped by the catch instead of being sent.
+     *
+     * @param button  asked per mouse-down whether that click landed on the PING button
+     * @return true when at least one event was consumed
      */
-    public static void handleInput(List<InputEventAPI> events, long nowMillis, boolean cursorOnButton,
-                                   PingTarget target, PingSender sender) {
+    public static boolean handleInput(List<InputEventAPI> events, long nowMillis, ButtonHit button,
+                                      PingTarget target, PingSender sender) {
         if (events == null) {
-            return;
+            return false;
         }
+        boolean handled = false;
         for (InputEventAPI ev : events) {
             if (ev == null || ev.isConsumed()) {
                 continue;
@@ -189,26 +207,43 @@ public final class CoopPingMode {
                     }
                     ev.consume();
                     active = false;
-                    return;
+                    return true;
                 }
                 if (!ev.isMouseDownEvent()) {
                     continue;
                 }
-                ClickResult result = onMouseDown(ev.getEventValue(), cursorOnButton);
+                // Read everything the event has to say before consuming it; see the class note above.
+                int mouseButton = ev.getEventValue();
+                int eventX = ev.getX();
+                int eventY = ev.getY();
+                boolean onButton = button != null && button.isOnButton(eventX, eventY);
+                ClickResult result = onMouseDown(mouseButton, onButton);
                 if (result == ClickResult.IGNORED) {
                     continue;
                 }
                 ev.consume();
+                handled = true;
                 if (result == ClickResult.PINGED) {
-                    sendPing(nowMillis, ev.getX(), ev.getY(), target, sender);
-                } else {
-                    // Toggling the mode - either way - is the one thing this click does.
-                    return;
+                    sendPing(nowMillis, eventX, eventY, target, sender);
+                    continue;
                 }
+                // Toggling the mode - either way - is the one thing this click does.
+                return true;
             } catch (RuntimeException | LinkageError ignored) {
                 // An event that cannot describe itself is not this mode's; keep looking.
             }
         }
+        return handled;
+    }
+
+    /**
+     * Overload for callers that already know whether the cursor is on the button — the shape the
+     * frame-level tests use. A real listener passes {@link ButtonHit} instead, so the answer is per
+     * click rather than per frame.
+     */
+    public static boolean handleInput(List<InputEventAPI> events, long nowMillis, boolean cursorOnButton,
+                                      PingTarget target, PingSender sender) {
+        return handleInput(events, nowMillis, (x, y) -> cursorOnButton, target, sender);
     }
 
     /** Rate-limit, convert, label, send. A dropped sample is silent by design. */

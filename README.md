@@ -48,8 +48,9 @@ The chat is a window, not a dialog. `F8` (`coop.chatKey`) collapses or expands i
 the campaign keeps ticking and the mouse still drives the fleet, so a message never costs you a
 turn. Type with any layout (Cyrillic included — the engine hands the window the same characters its
 own text fields get), press Enter to send, and Up/Down to walk the lines you have already sent.
-Esc collapses the window and keeps the draft for next time; the collapsed title bar carries the
-unread count (`CHAT (3)` / `ЧАТ (3)`), so a message that arrived while you were flying is not lost.
+Esc collapses the window and keeps the draft for next time. Collapsed, the window is not drawn at
+all — no title bar, no counter, nothing over the map; F8 is the whole entry point and the draft, the
+sent history and the unread count are waiting for you when it comes back.
 
 Anything said about a place can be clicked. A chat line that knows a spot ends in a coordinate tail:
 

@@ -1,5 +1,7 @@
 package coop.ui;
 
+import com.fs.starfarer.api.Global;
+import com.fs.starfarer.api.SettingsAPI;
 import com.fs.starfarer.api.util.Misc;
 
 import java.awt.Color;
@@ -9,10 +11,19 @@ import java.awt.Color;
  * the rectangle it occupies — which is also what the click path and the guest's input blocker test.
  *
  * <p><b>Geometry.</b> The button's right edge sits {@link #RIGHT_MARGIN} px from the right screen
- * edge and its bottom edge {@link #BOTTOM_MARGIN} px above the bottom edge. That clears the vanilla
- * campaign bar (which is a little under 40 px tall and does not put a clickable control in this
- * corner) and stays inside the map, so the button is reachable at any zoom level. The size follows
- * the bitmap font's line height, so it never clips the label at any resolution.
+ * edge and its bottom edge {@link #BOTTOM_MARGIN} px above the bottom edge. The player asked for the
+ * button to sit 200 px higher than it used to ({@code BOTTOM_MARGIN} was {@code 20}), which takes it
+ * out of the vanilla campaign bar entirely — that bar is a little under 40 px tall and used to
+ * overlap the button's lower half — and puts it in clear map air above the bar and above the HUD's
+ * own bottom-corner rows. The size follows the bitmap font's line height, so it never clips the
+ * label at any resolution.
+ *
+ * <p><b>Clicking.</b> The button is drawn in UI coordinates and the click is decided by
+ * {@link CoopUiScale#isHit} (through {@link #isEventInButton}), which accepts both the settings' mouse
+ * reading and the click's own position, in either coordinate convention the engine could use. That is
+ * the fix for "the click does nothing": the old code divided the settings' already-UI-space mouse
+ * position by {@code getScreenScaleMult()} a second time, so at any UI scale above 1 the hit test
+ * looked at a point far from the cursor and the click fell through to vanilla as a move order.
  *
  * <p><b>Look.</b> Inactive: the HUD's own dark panel shade under a hairline in
  * {@code Misc.getHighlightColor()} — the same vocabulary as the ally economy panel, so it reads as
@@ -28,13 +39,15 @@ public final class CoopPingButton {
 
     /** Gap from the right screen edge to the button's right edge, in UI-coordinate pixels. */
     static final float RIGHT_MARGIN = 8f;
-    /** Gap from the bottom screen edge to the button's bottom edge, in UI-coordinate pixels. */
     /**
-     * {@code 20}, not {@code 40}: the HUD status rows start at {@code y = 60} measured from the bottom
-     * edge, so a button whose top edge reached {@code 63} overlapped the first line whenever
-     * {@code coop.hudCorner} put the rows on the right. The button takes the strip below them.
+     * Gap from the bottom screen edge to the button's bottom edge, in UI-coordinate pixels: 200 px
+     * higher than the {@code 20} the button started at, per the player's request. That clears the
+     * vanilla campaign bar (~40 px) and the HUD's bottom row ({@code y = 60}), and keeps the two
+     * click targets - button and bottom bar - from ever being the same strip of screen.
      */
-    static final float BOTTOM_MARGIN = 20f;
+    static final float BOTTOM_MARGIN = 220f;
+    /** How much higher than its original {@code 20} the player asked for. Asserted in the tests. */
+    static final float RAISED_BY = 200f;
     /** Horizontal padding inside the button. */
     static final float PAD_X = 10f;
     /** Vertical padding inside the button. */
@@ -72,9 +85,56 @@ public final class CoopPingButton {
         return activeRect;
     }
 
-    public static boolean isPointInButton(float x, float y) {
+    /** Plain UI-space containment, for callers that already hold a UI-space point. */
+    public static boolean isPointInButton(float uiX, float uiY) {
         CoopLinkHud.PillRect rect = activeRect;
-        return rect != null && rect.contains(x, y);
+        return rect != null && rect.contains(uiX, uiY);
+    }
+
+    /**
+     * Engine-side hover test: is the settings' mouse inside {@code rect}? The same conversion the
+     * click path uses, so the button can never highlight without being clickable, or the other way
+     * round.
+     */
+    static boolean isPointerIn(CoopLinkHud.PillRect rect) {
+        if (rect == null) {
+            return false;
+        }
+        try {
+            SettingsAPI settings = Global.getSettings();
+            if (settings == null) {
+                return false;
+            }
+            return CoopUiScale.contains(rect, CoopUiScale.surface(),
+                    settings.getMouseX(), settings.getMouseY());
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    /**
+     * Engine-side click test for one input event: true when this exact click landed on the drawn
+     * button. This is the entry point the HUD listener and the guest's input blocker both use, so
+     * "the button lit up" and "the click was ours" are the same rectangle in the same scale.
+     *
+     * <p>Falls back to plain UI-space containment when the settings cannot be read, which is the
+     * unit-test path and also the only sane answer during a teardown.
+     */
+    public static boolean isEventInButton(float eventX, float eventY) {
+        CoopLinkHud.PillRect rect = activeRect;
+        if (rect == null) {
+            return false;
+        }
+        try {
+            SettingsAPI settings = Global.getSettings();
+            if (settings == null) {
+                return rect.contains(eventX, eventY);
+            }
+            return CoopUiScale.isHit(rect, CoopUiScale.surface(),
+                    settings.getMouseX(), settings.getMouseY(), eventX, eventY);
+        } catch (RuntimeException | LinkageError ex) {
+            return rect.contains(eventX, eventY);
+        }
     }
 
     /** Forgets the rect before a frame that does not draw the button, so stale clicks are not ours. */
@@ -101,7 +161,7 @@ public final class CoopPingButton {
         CoopLinkHud.PillRect rect = rectFor(screenWidth, font.width(text), lineHeight);
         activeRect = rect;
         boolean on = CoopPingMode.isActive();
-        boolean hovered = CoopLinkHud.isMouseInside(rect);
+        boolean hovered = isPointerIn(rect);
         Color accent = highlightColor();
         float ar = accent.getRed() / 255f;
         float ag = accent.getGreen() / 255f;

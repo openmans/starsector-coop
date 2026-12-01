@@ -192,6 +192,68 @@ class CoopPingModeTest {
         assertTrue(sender.calls.isEmpty(), "the button is not the map");
     }
 
+    /**
+     * The button's hit test is asked <b>per event</b>, with that click's own position — the fix for
+     * "clicking the button does nothing": a per-frame answer taken from the (twice-scaled) settings
+     * mouse could miss the click that was actually made.
+     */
+    @Test
+    void aClickOnTheButtonIsTestedWithTheClicksOwnPositionAndArmsTheMode() {
+        RecordingSender sender = new RecordingSender();
+        FakeEvent click = FakeEvent.mouseDown(CoopPingMode.MOUSE_LEFT, 1900, 230);
+        List<float[]> asked = new ArrayList<>();
+
+        boolean handled = CoopPingMode.handleInput(List.of(click.proxy()), 0L,
+                (x, y) -> {
+                    asked.add(new float[]{x, y});
+                    return x >= 1828f && x <= 1912f && y >= 220f && y <= 243f;
+                },
+                fixedTarget(2f, 3f, ""), sender);
+
+        assertTrue(handled, "the listener did consume the click, so the caller must stop");
+        assertTrue(click.consumed, "the click on the button is ours, not vanilla's move order");
+        assertTrue(CoopPingMode.isActive(), "the click arms the mode");
+        assertTrue(sender.calls.isEmpty(), "the button is not the map");
+        assertEquals(1, asked.size(), "one mouse-down, one hit test");
+        assertEquals(1900f, asked.get(0)[0], 0.0001f, "the test sees the click's x, not a frame value");
+        assertEquals(230f, asked.get(0)[1], 0.0001f);
+    }
+
+    @Test
+    void aClickTheButtonTestRejectsStaysVanillas() {
+        RecordingSender sender = new RecordingSender();
+        FakeEvent click = FakeEvent.mouseDown(CoopPingMode.MOUSE_LEFT, 200, 200);
+
+        boolean handled = CoopPingMode.handleInput(List.of(click.proxy()), 0L, (x, y) -> false,
+                fixedTarget(2f, 3f, ""), sender);
+
+        assertFalse(handled);
+        assertFalse(click.consumed, "a click the button does not own must reach vanilla untouched");
+        assertFalse(CoopPingMode.isActive());
+        assertTrue(sender.calls.isEmpty());
+    }
+
+    /**
+     * The regression behind "the mode arms but nothing is ever marked": the engine's
+     * {@code InputEvent} throws {@code "Attempt to access data of a consumed InputEvent"} from every
+     * getter once consumed, and the old code consumed the click and <em>then</em> read
+     * {@code getX()/getY()}. The catch around it swallowed the ping, so the mode looked armed and
+     * dead at the same time.
+     */
+    @Test
+    void anArmedPingReadsThePositionBeforeItConsumes() {
+        CoopPingMode.setActive(true);
+        RecordingSender sender = new RecordingSender();
+        FakeEvent click = FakeEvent.mouseDown(CoopPingMode.MOUSE_LEFT, 640, 360);
+
+        CoopPingMode.handleInput(List.of(click.proxy()), 0L, false, fixedTarget(2f, 3f, "Station"),
+                sender);
+
+        assertTrue(click.consumed);
+        assertEquals(1, sender.calls.size(), "the ping must be sent, not dropped after consume()");
+        assertEquals("Station", sender.calls.get(0).label);
+    }
+
     @Test
     void aSecondClickInTheSameMillisecondIsConsumedButNotSent() {
         CoopPingMode.setActive(true);
@@ -362,16 +424,28 @@ class CoopPingModeTest {
                                 return self.keyDown;
                             case "isRepeat":
                                 return self.repeat;
+                            // The engine's InputEvent throws this from every data getter once the
+                            // event is consumed (com.fs.starfarer.util.oOOO.C#o00000). Mirroring it
+                            // here is what turns "read getX() after consume()" into a failing test.
                             case "getEventValue":
+                                self.requireReadable();
                                 return self.mouseDown ? self.button : self.keyCode;
                             case "getX":
+                                self.requireReadable();
                                 return self.x;
                             case "getY":
+                                self.requireReadable();
                                 return self.y;
                             default:
                                 throw new UnsupportedOperationException(method.getName());
                         }
                     });
+        }
+
+        private void requireReadable() {
+            if (consumed) {
+                throw new IllegalStateException("Attempt to access data of a consumed InputEvent");
+            }
         }
     }
 

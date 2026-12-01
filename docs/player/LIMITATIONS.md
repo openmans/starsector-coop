@@ -27,18 +27,19 @@ solo play and the preview features that still need in-game checking.
 
 - **The chat is a window, not a dialog.** `F8` collapses or expands it; the campaign keeps ticking and
   the mouse keeps flying while it is open, so a message never pauses the world or takes the screen.
-  Esc collapses it and keeps the draft, Up/Down walk the sent history, and the collapsed title bar
-  carries the unread count. It yields the keyboard to a vanilla dialog and to reconnects, desync
-  dialogs and the lobby.
+  Esc collapses it and keeps the draft, Up/Down walk the sent history. Collapsed the window is not
+  drawn at all — no title bar, no counter, nothing over the map. It yields the keyboard to a vanilla
+  dialog and to reconnects, desync dialogs and the lobby.
 - **Chat lines carry clickable coordinates.** A line that knows a spot ends in `[Al Gebbar 1250, -340]`.
   Clicking a tail that names an entity lays in a course to it; clicking one that is only numbers puts
   the coordinates on the clipboard and says so in the feed. The campaign camera is deliberately not
   moved: the API has no "look here" call, so a mod that guessed would fight the player's own scroll.
-- **A ping can be aimed with the mouse.** The `PING` button in the bottom-right corner arms a click
-  mode: left-click anywhere on the map and the point (converted through the campaign viewport, with
-  the system and the entity under the cursor) reaches the partner as a mark. Right-click or Esc
-  leaves the mode, and it is capped at 30 pings a second. `F10` remains for "whatever you are
-  pointing at" - the open dialog's target, your course, or your own fleet.
+- **A ping can be aimed with the mouse.** The `PING` button in the bottom-right corner (220 px up,
+  clear of the campaign bar) arms a click mode: left-click anywhere on the map and the point
+  (converted through the campaign viewport, with the system and the entity under the cursor) reaches
+  the partner as a mark. Right-click or Esc leaves the mode, and it is capped at 30 pings a second.
+  `F10` remains for "whatever you are pointing at" - the open dialog's target, your course, or your
+  own fleet.
 - **A guest's ping reaches every other guest.** With three or four players a guest's mark is sent
   to the host only, so the host relays it to every other guest and keeps the original author's name
   on the line.

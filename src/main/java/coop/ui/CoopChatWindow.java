@@ -27,11 +27,14 @@ import java.util.function.ToDoubleFunction;
  * colour under a hairline in the engine's highlight colour, the same vocabulary as the ally economy
  * box and the PING button.
  *
- * <p><b>Collapsed and expanded.</b> Collapsed is a title bar, always there, carrying the unread count
- * ({@code ЧАТ (3)}); expanded is the title, the last {@value #VISIBLE_LINES} lines and an input row.
- * F8 flips between them - {@code coop.chatKey}, still installed by {@code CoopTimeLock} through
- * {@link coop.input.CoopChatInputListener}. The window is <em>not</em> modal: the campaign keeps
- * ticking and the mouse still drives the fleet.
+ * <p><b>Collapsed and expanded.</b> Collapsed the window is <b>not drawn at all</b> — no title bar,
+ * no unread count, no fill: the player asked for the chat to be invisible until it is wanted, and a
+ * permanent strip of panel in the corner of the map is not a HUD, it is clutter. Expanded is the
+ * title, the last {@value #VISIBLE_LINES} lines and an input row. F8 flips between them -
+ * {@code coop.chatKey}, still installed by {@code CoopTimeLock} through
+ * {@link coop.input.CoopChatInputListener}. The key is the whole entry point, which is why it keeps
+ * working while nothing is drawn. The window is <em>not</em> modal: the campaign keeps ticking and
+ * the mouse still drives the fleet.
  *
  * <p><b>Typing, without a dialog.</b> There is no {@code TextFieldAPI} outside a dialog, so the input
  * row is a string this class owns and the characters come from {@code InputEventAPI.getEventChar()}
@@ -65,8 +68,8 @@ public final class CoopChatWindow {
 
     /**
      * Gap from the bottom screen edge to the panel. Above the vanilla campaign bar (a little under
-     * 40 px) and above the PING button's top edge ({@code 20 + line + 8}), so the two never overlap
-     * and neither is a click trap for the other.
+     * 40 px) and clear of the PING button, which now sits 220 px up on the right-hand side, so the
+     * two never overlap and neither is a click trap for the other.
      */
     public static final float MARGIN_BOTTOM = 52f;
 
@@ -98,7 +101,6 @@ public final class CoopChatWindow {
     /** The coordinate tail: the one part of a line that is a click target, so it reads as one. */
     static final Color SPOT_COLOR = new Color(150, 200, 255);
     static final Color INPUT_COLOR = new Color(235, 235, 235);
-    static final Color UNREAD_COLOR = new Color(255, 210, 140);
     /** Only reached when {@code Misc} cannot be read; see {@link CoopColors}. */
     static final Color HIGHLIGHT_FALLBACK = new Color(120, 190, 255);
 
@@ -212,14 +214,19 @@ public final class CoopChatWindow {
     }
 
     /**
-     * Collapses the window. Deliberately keeps the draft: a player who presses F8 to look at the map
-     * mid-sentence must get their sentence back, and the unread counter is what tells them the
-     * window is still there.
+     * Collapses the window — which also makes it disappear: the collapsed window draws nothing at
+     * all, so the rect and the line boxes of the last frame are dropped here rather than left to be
+     * hit-tested for one more frame.
+     *
+     * <p>Deliberately keeps the draft: a player who presses F8 to look at the map mid-sentence must
+     * get their sentence back, and the unread counter is kept as state so a future indicator can use
+     * it.
      */
     public static void close() {
         open = false;
         historyCursor = -1;
         activeLines = List.of();
+        activeRect = null;
     }
 
     public static void toggle() {
@@ -266,13 +273,12 @@ public final class CoopChatWindow {
         unread = 0;
     }
 
-    /** {@code ЧАТ}, or {@code ЧАТ (3)} while collapsed with unread lines. */
+    /**
+     * {@code ЧАТ} — the window's title while it is open. The window has no collapsed form any more,
+     * so the unread count is state ({@link #unread()}) rather than a suffix nobody would see.
+     */
     public static String title() {
-        String base = CoopUiLang.tr("CHAT", "ЧАТ");
-        if (!open && unread > 0) {
-            return base + " (" + Math.min(999, unread) + ")";
-        }
-        return base;
+        return CoopUiLang.tr("CHAT", "ЧАТ");
     }
 
     // ---- the input row -------------------------------------------------------------------------
@@ -624,15 +630,28 @@ public final class CoopChatWindow {
     // ---- drawing -------------------------------------------------------------------------------
 
     /**
+     * True when this frame draws the window at all: only the expanded window is drawn. Collapsed, the
+     * window is <b>invisible</b> by the player's request — no title, no unread counter, no fill — and
+     * F8 is the only thing that brings it back. Pure, so the rule is asserted by a test instead of
+     * being a claim about GL calls.
+     */
+    static boolean drawsInFrame(boolean expanded, boolean hasService, boolean chatInstalled) {
+        return expanded && hasService && chatInstalled;
+    }
+
+    /**
      * Draws the window for this frame and records its rect and line boxes. Called from
      * {@link CoopLinkHud#render()} after the PING button, so nothing of the HUD is drawn over it.
+     *
+     * <p>A collapsed window returns before a single rectangle is issued: the player asked for the
+     * chat to be invisible until it is wanted, and the chat key — not a title bar — is what opens it.
      */
     static void draw(CoopBitmapFont font, float screenWidth, float screenHeight, float lineHeight) {
-        if (font == null || service == null || !chatInstalled()) {
+        if (font == null || !drawsInFrame(open, service != null, chatInstalled())) {
             clearActive();
             return;
         }
-        CoopLinkHud.PillRect rect = rect(screenWidth, screenHeight, lineHeight, open);
+        CoopLinkHud.PillRect rect = rect(screenWidth, screenHeight, lineHeight, true);
         activeRect = rect;
         Color accent = highlightColor();
         float ar = accent.getRed() / 255f;
@@ -641,21 +660,10 @@ public final class CoopChatWindow {
         CoopTitleScreenOverlay.drawRect(rect.x(), rect.y(), rect.w(), rect.h(),
                 FILL_COLOR.getRed() / 255f, FILL_COLOR.getGreen() / 255f,
                 FILL_COLOR.getBlue() / 255f, 0.90f);
-        CoopTitleScreenOverlay.drawBorder(rect.x(), rect.y(), rect.w(), rect.h(), ar, ag, ab,
-                open ? 0.70f : 0.40f);
+        CoopTitleScreenOverlay.drawBorder(rect.x(), rect.y(), rect.w(), rect.h(), ar, ag, ab, 0.70f);
 
-        String baseTitle = CoopUiLang.tr("CHAT", "ЧАТ");
-        font.draw(baseTitle, rect.x() + PAD, rect.y() + rect.h() - PAD, accent);
-        if (!open) {
-            // Collapsed: the unread count is the title's suffix, drawn warmer so it reads as news.
-            if (unread > 0) {
-                font.draw(" (" + Math.min(999, unread) + ")",
-                        rect.x() + PAD + font.width(baseTitle), rect.y() + rect.h() - PAD,
-                        UNREAD_COLOR);
-            }
-            activeLines = List.of();
-            return;
-        }
+        String title = CoopUiLang.tr("CHAT", "ЧАТ");
+        font.draw(title, rect.x() + PAD, rect.y() + rect.h() - PAD, accent);
 
         // Input row sits on the panel's bottom edge; the lines fill what is between title and input.
         float inputTop = rect.y() + PAD + lineHeight;

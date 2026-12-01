@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased — a chat that stays out of the way, a PING button that clicks
+
+**Chat.** Collapsed, the co-op chat window is no longer drawn at all — no title bar, no unread count,
+no panel. F8 is the whole entry point: it opens the expanded window, Esc or F8 collapses it back to
+nothing. The draft, the sent-line history and the unread counter survive the collapse.
+
+**PING.** The button moved 200 px up from the bottom edge (220 instead of 20), out of the vanilla
+campaign bar, and its click now works at every UI scale. Two coordinate bugs were behind the dead
+button: the hit test divided the mouse position by `getScreenScaleMult()` although the engine already
+reports it in UI units, and the click itself was tested with the frame's mouse position instead of the
+event's. Both now go through one hit test (`CoopUiScale`) that the HUD listener and the guest's input
+blocker share. A ping's coordinates are also read before the event is consumed — the engine throws on
+any getter of a consumed event, which is why an armed mode used to send nothing.
+
 ## 0.3.1 — the UI can be looked at
 
 The launcher and the in-game co-op window were the last things that still looked like a prototype.

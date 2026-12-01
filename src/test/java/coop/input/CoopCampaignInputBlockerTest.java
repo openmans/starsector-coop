@@ -1,5 +1,7 @@
 package coop.input;
 
+import com.fs.starfarer.api.Global;
+import com.fs.starfarer.api.SettingsAPI;
 import com.fs.starfarer.api.input.InputEventAPI;
 import coop.time.CoopSharedPauseCoordinator;
 import org.junit.jupiter.api.Test;
@@ -270,6 +272,55 @@ class CoopCampaignInputBlockerTest {
         assertFalse(keyboard.consumed, "the chat window owns the keyboard while it is open");
         assertTrue(click.consumed,
                 "a non-modal chat window must not hand the guest the world's clicks");
+    }
+
+    /**
+     * The blocker and the HUD must agree about the button at a UI scale above 1: the blocker used to
+     * compare the event's raw coordinates against the UI-space rectangle while the HUD divided the
+     * mouse reading by the scale a second time, so one of them always read a click on the button as a
+     * world click. Both now go through {@code CoopPingButton.isEventInButton}.
+     */
+    @Test
+    void aClickOnThePingButtonPassesThroughAtANonUnitUiScale() {
+        CoopCampaignInputBlocker blocker = new CoopCampaignInputBlocker();
+        blocker.setInteractionBlocked(true);
+        coop.ui.CoopPingMode.resetForTests();
+        coop.ui.CoopLinkHud.PillRect button = new coop.ui.CoopLinkHud.PillRect(1828f, 220f, 84f, 23f);
+        coop.ui.CoopPingButton.setActiveRectForTest(button);
+        SettingsAPI previous = Global.getSettings();
+        // A 1920-wide UI screen rendered at 3840 px, with the mouse parked somewhere else entirely.
+        Global.setSettings(settings(1920f, 1080f, 2f, 100, 100));
+        try {
+            RecordingInputEvent onButton = RecordingInputEvent.mouseClickAt(1870, 231);
+            RecordingInputEvent elsewhere = RecordingInputEvent.mouseClickAt(400, 400);
+
+            blocker.processCampaignInputPreCore(List.of(onButton.proxy(), elsewhere.proxy()));
+
+            assertFalse(onButton.consumed,
+                    "a click on the button is the HUD listener's at any UI scale, not world input");
+            assertTrue(elsewhere.consumed, "the rest of the map stays blocked during the interaction");
+        } finally {
+            Global.setSettings(previous);
+            coop.ui.CoopPingButton.setActiveRectForTest(null);
+            coop.ui.CoopPingMode.resetForTests();
+        }
+    }
+
+    /** A settings object that answers only the four screen questions a hit test asks. */
+    private static SettingsAPI settings(float width, float height, float scale, int mouseX, int mouseY) {
+        return (SettingsAPI) Proxy.newProxyInstance(
+                SettingsAPI.class.getClassLoader(), new Class<?>[]{SettingsAPI.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getScreenWidth" -> width;
+                    case "getScreenHeight" -> height;
+                    case "getScreenScaleMult" -> scale;
+                    case "getMouseX" -> mouseX;
+                    case "getMouseY" -> mouseY;
+                    case "toString" -> "Settings";
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == args[0];
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
     }
 
     private static final class RecordingInputEvent {

@@ -55,14 +55,35 @@ class CoopChatWindowTest {
     }
 
     @Test
-    void theCollapsedWindowIsOnlyTheTitleBar() {
+    void theCollapsedWindowIsNotDrawnAtAll() {
+        // The player's request: collapsed means invisible — no title bar, no unread count, no panel.
+        assertFalse(CoopChatWindow.drawsInFrame(false, true, true),
+                "a collapsed window must not put a single pixel on screen");
+
         CoopLinkHud.PillRect collapsed =
                 CoopChatWindow.rect(SCREEN_WIDTH, SCREEN_HEIGHT, LINE_HEIGHT, false);
+        assertTrue(collapsed.h() < CoopChatWindow.HEIGHT,
+                "the collapsed box is still the smaller one, it is just never drawn: " + collapsed);
+        assertEquals(CoopChatWindow.MARGIN_BOTTOM, collapsed.y(), 0.001f);
+    }
 
-        assertEquals(CoopChatWindow.WIDTH, collapsed.w(), 0.001f);
-        assertTrue(collapsed.h() < CoopChatWindow.HEIGHT);
-        assertEquals(CoopChatWindow.MARGIN_BOTTOM, collapsed.y(), 0.001f,
-                "both states are anchored on the same bottom edge, so expanding grows upward");
+    @Test
+    void onlyAnExpandedWindowWithASessionIsDrawn() {
+        assertTrue(CoopChatWindow.drawsInFrame(true, true, true),
+                "expanded, with a service and a chat key: the window is the whole point");
+        assertFalse(CoopChatWindow.drawsInFrame(true, false, true), "no service, nothing to show");
+        assertFalse(CoopChatWindow.drawsInFrame(true, true, false),
+                "no chat key installed means no session and no window");
+    }
+
+    @Test
+    void aCollapsedWindowKeepsNothingClickable() {
+        CoopChatWindow.setOpen(true);
+        CoopChatWindow.setOpen(false);
+
+        assertFalse(CoopChatWindow.isVisible(),
+                "collapsing drops the rect, so the next click on the map is the map's");
+        assertTrue(CoopChatWindow.activeRect() == null);
     }
 
     @Test
@@ -269,12 +290,12 @@ class CoopChatWindowTest {
 
         CoopUiLang.setRussian(true);
         assertEquals(2, CoopChatWindow.unread());
-        assertEquals("ЧАТ (2)", CoopChatWindow.title());
+        assertEquals("ЧАТ", CoopChatWindow.title(),
+                "the collapsed window draws nothing, so the title carries no counter");
 
         CoopChatWindow.open();
 
         assertEquals(0, CoopChatWindow.unread());
-        assertEquals("ЧАТ", CoopChatWindow.title());
         CoopChatWindow.noteMessage();
         assertEquals(0, CoopChatWindow.unread(), "a line read on screen is not unread");
     }
