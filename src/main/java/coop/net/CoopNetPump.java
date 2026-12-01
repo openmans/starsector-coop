@@ -55,6 +55,7 @@ import coop.save.CoopSaveCheckpoint;
 import coop.seed.CoopSeedSync;
 import coop.session.CoopIronModeGuard;
 import coop.session.CoopLobbyState;
+import coop.session.CoopPlayerIdentity;
 import coop.session.CoopPlayerInfo;
 import coop.session.CoopSessionState;
 import coop.time.CoopClockReconciler;
@@ -282,6 +283,8 @@ public class CoopNetPump implements EveryFrameScript {
      * across the frames between the flag being set and the box it rides on being re-armed.
      */
     private boolean encryptionMismatchReported;
+    /** 0.4.1: one line per session when a guest shows up wearing this install's player id. */
+    private boolean guestIdentityCollisionLogged;
     private boolean handshakeManifestSent;
     private boolean seedLockRequestSent;
     private boolean channelWasConnected;
@@ -881,6 +884,12 @@ public class CoopNetPump implements EveryFrameScript {
     /** This save's stable player id; see {@link #adoptStableLocalPlayerId()}. */
     private Supplier<String> storedLocalPlayerIdSupplier = CoopSeedSync::currentLocalPlayerId;
     private Consumer<String> localPlayerIdStore = CoopSeedSync::storeLocalPlayerId;
+    /**
+     * This <em>install's</em> id — the one that decides identity (0.4.1). A seam like the save's pair
+     * so a headless test can drive both launches of "the same install" without an engine.
+     */
+    private Supplier<String> installPlayerIdSupplier = CoopPlayerIdentity::readStored;
+    private Consumer<String> installPlayerIdStore = CoopPlayerIdentity::store;
 
     // ---- Phase 20.6 session intel ----------------------------------------------------------------
     /**
@@ -4747,23 +4756,41 @@ public class CoopNetPump implements EveryFrameScript {
     }
 
     /**
-     * Replaces the per-process {@code UUID} with the one this save has used since its first coop
-     * launch, minting and storing it when there is none.
+     * Settles this client's identity before anything is sent.
      *
-     * <p>Player id is the key of everything per-player that rides the save, and the Phase 21 stats
-     * tally is where a per-launch id shows: {@code notePlayer} matches on id, so every reload — and
-     * the documented rejoin-by-loading-the-autosave — appended a fresh column with zeroed counters
-     * beside the old one, which kept the numbers and was never marked away. Never fatal: a save that
-     * will not answer keeps the freshly minted id and the launch proceeds.
+     * <p><b>The install's id, not the save's (0.4.1).</b> The id used to be adopted from the loaded
+     * campaign's persistent data, which is correct only while every install owns its own save. The
+     * documented guest path breaks that: a guest without a personal save receives the host's save from
+     * the title screen and loads it, so it inherited the host's id and the host then accepted a
+     * "guest" that was itself. {@link CoopPlayerIdentity} keeps the id in {@code saves/common}, which
+     * is per install and never travels with a shared save; a save's stored id is no longer adopted,
+     * only written back so older builds and the reconnect bookkeeping still see a self-describing
+     * save.
      */
     private void adoptStableLocalPlayerId() {
         try {
-            String stored = storedLocalPlayerIdSupplier.get();
-            if (stored != null && !stored.trim().isEmpty()) {
-                sessionState.adoptLocalPlayerId(stored.trim());
-                return;
+            String installId = CoopPlayerIdentity.sanitize(installPlayerIdSupplier.get());
+            if (!installId.isEmpty()) {
+                sessionState.adoptLocalPlayerId(installId);
+            } else {
+                // First co-op launch on this install (or an unreadable file): the freshly minted id
+                // becomes this install's identity from now on.
+                installPlayerIdStore.accept(sessionState.localPlayerId());
             }
             localPlayerIdStore.accept(sessionState.localPlayerId());
+            // A save that carries somebody else's id is the shared-save path (the guest received this
+            // save from the host). Say so once: it is the state that used to make two players wear one
+            // identity, and the line is what a future log read needs.
+            try {
+                String saveId = CoopPlayerIdentity.sanitize(storedLocalPlayerIdSupplier.get());
+                if (!saveId.isEmpty() && !saveId.equals(sessionState.localPlayerId())) {
+                    CoopLog.info(CoopNetPump.class, "Coop this save carries another player's id"
+                            + " (save=" + saveId + "); keeping this install's id="
+                            + sessionState.localPlayerId());
+                }
+            } catch (RuntimeException | LinkageError ignored) {
+                // Diagnostics only: the identity is already settled.
+            }
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopNetPump.class, "Coop could not settle a stable local player id;"
                     + " this launch uses a fresh one", ex);
@@ -7090,10 +7117,46 @@ public class CoopNetPump implements EveryFrameScript {
         this.lobbyPassword = password == null ? "" : password.trim();
     }
 
-    /** Test seam: the save's persistent data everywhere else. See {@link #adoptStableLocalPlayerId()}. */
+    /** Test seam: both identity stores are the save's install-level files everywhere else. */
     void setLocalPlayerIdStoreForTest(Supplier<String> reader, Consumer<String> writer) {
         this.storedLocalPlayerIdSupplier = reader == null ? () -> "" : reader;
         this.localPlayerIdStore = writer == null ? id -> { } : writer;
+        // The install id is what decides identity since 0.4.1, so a test that means "the same
+        // machine launching twice" has to point both seams at its store.
+        this.installPlayerIdSupplier = reader == null ? () -> "" : reader;
+        this.installPlayerIdStore = writer == null ? id -> { } : writer;
+    }
+
+    /**
+     * 0.4.1: a guest that presents <em>this</em> install's player id is running a copy of this
+     * install's identity — in practice the guest loaded the save this host served it, back when the
+     * id lived in the save. The session still works, but every per-player fact (mirror owner, pilot
+     * seat, stats column, chat author) resolves to one person, so say it loudly once instead of
+     * letting it read as a broken partner.
+     */
+    private void noteGuestIdentityCollision(String guestPlayerId) {
+        if (guestIdentityCollisionLogged) {
+            return;
+        }
+        try {
+            String guest = guestPlayerId == null ? "" : guestPlayerId.trim();
+            String local = sessionState.localPlayerId();
+            if (guest.isEmpty() || !guest.equals(local)) {
+                return;
+            }
+            guestIdentityCollisionLogged = true;
+            CoopLog.warn(CoopNetPump.class, "Coop the guest presents THIS install's player id="
+                    + guest + "; both sides share one identity (the guest loaded the host's save)."
+                    + " Update the guest's install so it mints its own id (0.4.1+).");
+            coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                            "Co-op: the partner is using your player identity - update their install"
+                                    + " (the partner's build is 0.4.0 or older).",
+                            "Кооп: у напарника ваша же идентичность игрока — обновите установку напарника"
+                                    + " (у него сборка 0.4.0 или старее)."),
+                    null, coop.ui.CoopFeed.Severity.IMPORTANT);
+        } catch (RuntimeException | LinkageError ignored) {
+            // A diagnostic must never refuse a handshake the transport already accepted.
+        }
     }
 
     private void handleLobbyAccept(CoopMessages.Message message) {
@@ -7213,6 +7276,7 @@ public class CoopNetPump implements EveryFrameScript {
         log("outbound", accept);
         CoopLog.info(CoopNetPump.class, "Coop handshake accepted sessionId=" + sessionId
                 + " guest=" + message.senderId());
+        noteGuestIdentityCollision(message.senderId());
         // Phase 27: if a 2nd/3rd guest joins after the session is already seed-locked, send it
         // a unicast SEED_LOCK_REQUEST right away without disturbing the already-running peers.
         if (seedLockRequestSent && sessionState.seedLong() != null) {
