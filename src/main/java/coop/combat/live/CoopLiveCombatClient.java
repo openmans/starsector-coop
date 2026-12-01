@@ -904,7 +904,12 @@ public final class CoopLiveCombatClient {
                     }
                 }
                 List<WeaponGroupAPI> groups = ship.getWeaponGroupsCopy();
-                if (groups != null) {
+                // The hull the player flies keeps the pilot's own group state. The authority's mask
+                // is a round trip behind every Ctrl+number, so writing it back here reverted the
+                // toggle the pilot just made — and the capture, which reads this hull, then sent the
+                // reverted mask to the authority: the toggle could never stick. Level state does not
+                // need the echo either, because every input packet carries the full mask.
+                if (groups != null && !CoopPilotCockpit.isPilotHull(session.pilotedShipNetId(), s.netId())) {
                     for (int i = 0; i < Math.min(7, groups.size()); i++) {
                         WeaponGroupAPI g = groups.get(i);
                         if (g == null) {
