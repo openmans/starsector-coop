@@ -12336,7 +12336,13 @@ public class CoopNetPump implements EveryFrameScript {
         return playerId == null || playerId.isBlank() ? "the partner" : "player=" + playerId;
     }
 
-    /** Ships in a mirror fleet, mothballed hulls excluded; 0 when the roster cannot be read. */
+    /**
+     * Ships that will actually join a battle out of a mirror fleet: mothballed hulls excluded, and
+     * civilian ones too unless {@code coop.allyDeployShips=all} — the same rule
+     * {@code CoopBattleBridge.deployPartnerMirrorIfMissing} deploys by, so the "joined your battle
+     * (N ships)" line and the ALLY_JOIN_RESULT count name the fleet the partner really gets.
+     * 0 when the roster cannot be read.
+     */
     private static int mirrorShipCount(CampaignFleetAPI mirror) {
         int count = 0;
         try {
@@ -12344,9 +12350,11 @@ public class CoopNetPump implements EveryFrameScript {
                     || mirror.getFleetData().getMembersListCopy() == null) {
                 return 0;
             }
+            coop.combat.CoopAllyDeployFilter.Mode mode =
+                    coop.combat.CoopAllyDeployFilter.configuredMode();
             for (com.fs.starfarer.api.fleet.FleetMemberAPI member
                     : mirror.getFleetData().getMembersListCopy()) {
-                if (member != null && !member.isMothballed()) {
+                if (coop.combat.CoopAllyDeployFilter.shouldDeploy(member, mode)) {
                     count++;
                 }
             }

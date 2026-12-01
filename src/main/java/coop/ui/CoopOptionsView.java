@@ -129,6 +129,7 @@ public record CoopOptionsView(List<Section> sections) {
         LABELS.put(CoopOptionsRegistry.HUD_DISABLE, "Hide the link HUD");
         LABELS.put(CoopOptionsRegistry.HUD_CORNER, "Link HUD corner");
         LABELS.put(CoopOptionsRegistry.FEED_VERBOSITY, "Event feed detail");
+        LABELS.put(CoopOptionsRegistry.ALLY_DEPLOY_SHIPS, "Ships the ally brings to battle");
         LABELS.put(CoopOptionsRegistry.PARTNER_COLOR, "Partner marker colour");
         LABELS.put(CoopOptionsRegistry.MARK_KEY, "Log marker key");
         LABELS.put(CoopOptionsRegistry.CHAT_KEY, "In-game chat key");

@@ -177,6 +177,70 @@ class CoopBattleBridgeMirrorDeployTest {
                 "the live-combat roster is the answer when it is not empty");
     }
 
+    @Test
+    void theDefaultModeLeavesThePartnersFreightersInTheCampaign() {
+        // The bug this guards: the ally's whole campaign fleet used to be spawned, tankers and all,
+        // and an AI-flown Atlas in the line is a free kill. Only the warship goes in now.
+        noteMirror("guest-a", "warship-1", "freighter-1", "tanker-1");
+        reserves.add(member("warship-1"));
+        reserves.add(member("freighter-1", true));
+        reserves.add(member("tanker-1", true));
+
+        CombatEngineAPI engine = engine();
+
+        assertEquals(1, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a",
+                        CoopAllyDeployFilter.Mode.COMBAT),
+                "one warship in, two civilian hulls left at home");
+        assertEquals(List.of("warship-1"), spawnedMemberIds);
+    }
+
+    @Test
+    void theCivilianFilterDoesNotCostDeploymentsOnLaterCalls() {
+        noteMirror("guest-a", "warship-1", "freighter-1");
+        reserves.add(member("warship-1"));
+        reserves.add(member("freighter-1", true));
+
+        CombatEngineAPI engine = engine();
+
+        assertEquals(1, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a",
+                CoopAllyDeployFilter.Mode.COMBAT));
+        assertEquals(0, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a",
+                        CoopAllyDeployFilter.Mode.COMBAT),
+                "a hull the filter took is latched, so the once-a-second retry spawns nothing");
+        assertEquals(List.of("warship-1"), spawnedMemberIds);
+    }
+
+    @Test
+    void theAllModeRestoresTheWholeFleetMinusMothballedHulls() {
+        noteMirror("guest-a", "warship-1", "freighter-1", "mothballed-1");
+        reserves.add(member("warship-1"));
+        reserves.add(member("freighter-1", true));
+        reserves.add(member("mothballed-1", false, true));
+
+        CombatEngineAPI engine = engine();
+
+        assertEquals(2, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a",
+                CoopAllyDeployFilter.Mode.ALL),
+                "all sends the freighter too, but never a mothballed hull");
+        assertEquals(List.of("warship-1", "freighter-1"), spawnedMemberIds);
+    }
+
+    @Test
+    void theCampaignMirrorIsFilteredTheSameWayAsTheReserves() {
+        // Same rule when the member objects come from the campaign scan instead of the reserves.
+        CampaignFleetAPI mirror = fleet("guest-a",
+                List.of(member("warship-1"), member("freighter-1", true)));
+        CoopBattleBridge.notePartnerMirrorFleet("guest-a", mirror);
+        locationFleets.add(mirror);
+        installSector();
+
+        CombatEngineAPI engine = engine();
+
+        assertEquals(1, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a",
+                CoopAllyDeployFilter.Mode.COMBAT));
+        assertEquals(List.of("warship-1"), spawnedMemberIds);
+    }
+
     // ---- fixtures -------------------------------------------------------------------------------
 
     /** Records one mirror fleet's membership the way the pump does, and returns the fleet proxy. */
@@ -269,12 +333,22 @@ class CoopBattleBridgeMirrorDeployTest {
     }
 
     private static FleetMemberAPI member(String id) {
+        return member(id, false, false);
+    }
+
+    /** A member proxy; {@code civilian} is the hull class the deploy filter looks at. */
+    private static FleetMemberAPI member(String id, boolean civilian) {
+        return member(id, civilian, false);
+    }
+
+    private static FleetMemberAPI member(String id, boolean civilian, boolean mothballed) {
         return (FleetMemberAPI) Proxy.newProxyInstance(
                 CoopBattleBridgeMirrorDeployTest.class.getClassLoader(),
                 new Class<?>[]{FleetMemberAPI.class},
                 (proxy, method, args) -> switch (method.getName()) {
                     case "getId" -> id;
-                    case "isMothballed" -> false;
+                    case "isMothballed" -> mothballed;
+                    case "isCivilian" -> civilian;
                     case "toString" -> "member:" + id;
                     case "hashCode" -> System.identityHashCode(proxy);
                     case "equals" -> proxy == args[0];
