@@ -184,8 +184,8 @@ public final class CoopLiveCombatClient {
             }
             noteEmptyArena(engine, nowMillis);
             // The seat is decided on the authority's side; if it never arrived, say so once with
-            // the number that explains it (initialPilotNetId=0) instead of silently showing an arena
-            // the player cannot control.
+            // the seat the session actually holds instead of silently showing an arena the player
+            // cannot control.
             noteNoSeatOnce(nowMillis);
 
             // 2. Apply latest authoritative ship states
@@ -403,10 +403,11 @@ public final class CoopLiveCombatClient {
     }
 
     /**
-     * One line per arena when no pilot seat ever arrived. {@code initialPilotNetId=0} in the INIT is
-     * the authority saying "I have no hull of yours in my engine"; the arena still opens (so the
-     * battle is watchable), and without this line the only symptom is a ship that will not answer
-     * the keyboard.
+     * One line per arena when no pilot seat ever arrived. A seat of zero in the INIT is the authority
+     * saying "I have no hull of yours in my engine"; the arena still opens (so the battle is
+     * watchable), and without this line the only symptom is a ship that will not answer the
+     * keyboard. The seat printed is the one the session holds now, not the first INIT's: a late
+     * seat that never reached a spawnable hull has to read as what it is.
      */
     private void noteNoSeatOnce(long nowMillis) {
         if (noSeatLogged || !arenaInitialized) {
@@ -430,7 +431,7 @@ public final class CoopLiveCombatClient {
         }
         noSeatLogged = true;
         CoopLog.info(CoopLiveCombatClient.class, "Coop live combat client: observer - no seat"
-                + " (initialPilotNetId=0, battle=" + session.battleId()
+                + " (seat=" + seat + " at the time of this line, battle=" + session.battleId()
                 + ", age=" + (age < 0L ? "unknown" : age + " ms") + ");"
                 + " the authority never assigned a ship of this player's mirror fleet");
     }

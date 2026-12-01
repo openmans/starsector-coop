@@ -138,6 +138,12 @@ public final class CoopLiveCombatAuthority {
 
     private final IdentityHashMap<ShipAPI, Integer> shipToNetId = new IdentityHashMap<>();
     private final Map<Integer, ShipAPI> netIdToShip = new HashMap<>();
+    /**
+     * Every {@code COMBAT_SPAWN} this battle has already sent, by netId. A spawn goes out exactly
+     * once, so a client that only got its seat after the arena had been streaming never sees those
+     * hulls unless they are replayed to it (see {@link #resendKnownSpawns(String, String)}).
+     */
+    private final Map<Integer, ShipSpawn> spawnByNetId = new LinkedHashMap<>();
     private final Map<Integer, Boolean> shipAliveLatch = new HashMap<>();
     private final Map<Integer, byte[][]> armorCache = new HashMap<>();
     /**
@@ -314,6 +320,7 @@ public final class CoopLiveCombatAuthority {
         lastSentBeamsNonEmpty = false;
         shipToNetId.clear();
         netIdToShip.clear();
+        spawnByNetId.clear();
         shipAliveLatch.clear();
         armorCache.clear();
         ownedShipNetIdsByPlayer.clear();
@@ -464,7 +471,7 @@ public final class CoopLiveCombatAuthority {
 
             Vector2f loc = ship.getLocation();
             Vector2f vel = ship.getVelocity();
-            spawns.add(new ShipSpawn(
+            ShipSpawn spawn = new ShipSpawn(
                     battleId, netId, ship.getOwner(), ownerPlayerId, memberId,
                     hullId, variantId, shipName, vents, caps,
                     weapons, hullMods, sMods, wings,
@@ -473,7 +480,11 @@ public final class CoopLiveCombatAuthority {
                     vel != null ? vel.x : 0f, vel != null ? vel.y : 0f,
                     ship.getHitpoints(), ship.getMaxHitpoints(),
                     ship.getCurrentCR(),
-                    ship.isFighter(), isModule, parentNetId));
+                    ship.isFighter(), isModule, parentNetId);
+            spawns.add(spawn);
+            // Kept for the late-seat replay: the frame above is the only time this hull is announced
+            // to the wire, and a client seated later must still receive it.
+            spawnByNetId.put(netId, spawn);
         }
         if (!discoveryDiagnosticsLogged) {
             discoveryDiagnosticsLogged = true;
@@ -728,7 +739,38 @@ public final class CoopLiveCombatAuthority {
                     "Coop live combat: sent a late COMBAT_INIT to "
                             + (observer ? "observer " : "pilot ") + client
                             + " (seat netId=" + seatNetId + (observer ? ", observer" : "") + ") battle=" + battleId);
+            // This client had no arena while the battle's hulls were announced, and a COMBAT_SPAWN is
+            // never repeated: replay them now, or it flies a battle missing every ship that spawned
+            // before its seat existed. Right after the INIT on the same reliable channel, so the
+            // client has the arena before the ships arrive.
+            resendKnownSpawns(client, battleId);
         }
+    }
+
+    /**
+     * Replays every {@code COMBAT_SPAWN} this battle has already sent. A spawn frame is sent exactly
+     * once, so a client that was only seated after the arena had started streaming never sees those
+     * hulls - that is how 13 of 35 ships, the pilot's own among them, stayed missing from a battle
+     * that looked alive on the authority's side. Idempotent on the client, which drops a netId it
+     * already knows before touching the engine (see {@code CoopLiveCombatClient.spawnShipFromNet}).
+     */
+    private void resendKnownSpawns(String client, String battleId) {
+        int sent = 0;
+        for (ShipSpawn sp : new ArrayList<>(spawnByNetId.values())) {
+            if (!battleId.equals(sp.battleId())) {
+                continue;
+            }
+            String body = CoopCombatNetCodec.encodeSpawn(sp);
+            if (isSoleClient(client)) {
+                transport.sendTcp(CoopMessages.Type.COMBAT_SPAWN, body);
+            } else {
+                transport.sendTcp(client, CoopMessages.Type.COMBAT_SPAWN, body);
+            }
+            sent++;
+        }
+        CoopLog.info(CoopLiveCombatAuthority.class,
+                "Coop live combat: re-sent " + sent + " COMBAT_SPAWN to " + client
+                        + " after its COMBAT_INIT battle=" + battleId);
     }
 
     private int seatNetIdOf(String playerId) {
@@ -1140,6 +1182,7 @@ public final class CoopLiveCombatAuthority {
         if (gone != null) {
             shipToNetId.remove(gone);
         }
+        spawnByNetId.remove(netId);
         shipAliveLatch.remove(netId);
         armorCache.remove(netId);
         for (Set<Integer> owned : ownedShipNetIdsByPlayer.values()) {
