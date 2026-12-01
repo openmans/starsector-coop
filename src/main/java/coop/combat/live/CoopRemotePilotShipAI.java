@@ -52,6 +52,8 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
     private long lastShieldLogAtMillis;
     private int lastSelectedGroup = -1;
     private int lastAppliedAutofireMask = -1;
+    /** The trigger's autofire override: see {@link CoopManualFireOverride}. */
+    private final CoopManualFireOverride manualFire = new CoopManualFireOverride();
     private long attachedAtMillis;
     private boolean fallbackTriggered;
     /** One-shot: the hull has been handed to vanilla AI after a long silence. */
@@ -118,6 +120,9 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
         long graceAnchor = Math.max(lastInputAt > 0L ? lastInputAt : attachedAtMillis, resumeAnchorMillis);
         long timeout = lastInputAt > 0L ? INPUT_TIMEOUT_MILLIS : 8_000L;
         if (now - graceAnchor > timeout) {
+            // A trigger that was held when the link died must not leave the group disarmed: the hull
+            // is about to coast or go back to the vanilla AI, and autofire has to be its own again.
+            releaseTrigger();
             // Coast first, hand off later. Dropping the hull to vanilla AI the moment a packet is a
             // few seconds late is what made a pilot lose the ship for good: the AI object is removed
             // by resetDefaultAI() and cannot put itself back, so the hull kept flying itself - and
@@ -243,9 +248,21 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
             lastSelectedGroup = input.selectedGroup();
             ship.giveCommand(ShipCommand.SELECT_GROUP, null, input.selectedGroup());
         }
+        // The trigger decides first, on the autofire state the mask sync has not touched yet: the
+        // group it takes has to be remembered as "was autofiring" for the release to give it back.
+        boolean triggerHeld = (mask & (CoopCombatNetCodec.CMD_FIRE
+                | CoopCombatNetCodec.CMD_USE_SELECTED)) != 0;
+        int triggerGroup = triggerGroupIndex(input.selectedGroup(), groupCount);
+        CoopManualFireOverride.Step step = planTrigger(groups, triggerHeld, triggerGroup);
+        applyTurnOff(groups, step);
+        // Then the client's autofire switches. They never touch a group the trigger owns: a mask that
+        // is one frame stale must not disarm a held trigger.
         if (groupCount > 0 && input.autofireMask() != lastAppliedAutofireMask) {
             lastAppliedAutofireMask = input.autofireMask();
             for (int i = 0; i < Math.min(groupCount, 7); i++) {
+                if (manualFire.owns(i)) {
+                    continue;
+                }
                 WeaponGroupAPI g = groups.get(i);
                 if (g == null) {
                     continue;
@@ -258,15 +275,102 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
                 }
             }
         }
+        // ... and last the group the trigger gave back, so a stale mask cannot beat the restore.
+        applyTurnOn(groups, step);
 
         // Primary fire
         if ((mask & CoopCombatNetCodec.CMD_FIRE) != 0) {
-            int grp = input.selectedGroup() >= 0 && input.selectedGroup() < groupCount
-                    ? input.selectedGroup() : 0;
-            ship.giveCommand(ShipCommand.FIRE, ship.getMouseTarget(), grp);
+            ship.giveCommand(ShipCommand.FIRE, ship.getMouseTarget(), Math.max(0, triggerGroup));
         }
         if ((mask & CoopCombatNetCodec.CMD_USE_SELECTED) != 0) {
             ship.giveCommand(ShipCommand.USE_SELECTED_GROUP, ship.getMouseTarget(), 0);
+        }
+    }
+
+    /** Gives the trigger's group its autofire back (if it had any) and forgets the trigger. */
+    private void releaseTrigger() {
+        try {
+            applyTurnOn(ship.getWeaponGroupsCopy(), manualFire.release());
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopRemotePilotShipAI.class,
+                    "Coop remote pilot could not release the trigger on ship netId=" + shipNetId, ex);
+        }
+    }
+
+    /**
+     * Which weapon group the trigger fires. The client names the group the player selected; a hull
+     * with no groups has none, and a stale index (a group removed by a refit mid-battle) falls back
+     * to the first, exactly like vanilla's "0 or the selected group".
+     */
+    static int triggerGroupIndex(int selectedGroup, int groupCount) {
+        if (groupCount <= 0) {
+            return -1;
+        }
+        return selectedGroup >= 0 && selectedGroup < groupCount ? selectedGroup : 0;
+    }
+
+    /**
+     * One frame of the trigger: takes its group out of autofire while it is held, so the group
+     * advances down {@code WeaponGroup.advance}'s manual branch (the only one that honours the fire
+     * flag) and aims at the pilot's mouse point.
+     */
+    private CoopManualFireOverride.Step planTrigger(List<WeaponGroupAPI> groups, boolean triggerHeld,
+                                                    int triggerGroup) {
+        try {
+            WeaponGroupAPI group = groups != null && triggerGroup >= 0 && triggerGroup < groups.size()
+                    ? groups.get(triggerGroup) : null;
+            if (triggerHeld && group != null && ship.getSelectedGroupAPI() == null) {
+                // Ship.fire() only advances the SELECTED group, so a hull with nothing selected fires
+                // nothing at all no matter what the trigger says. Vanilla always has a group selected
+                // on the player's ship; this hull is an AI ship and may not.
+                ship.giveCommand(ShipCommand.SELECT_GROUP, null, triggerGroup);
+            }
+            return manualFire.tick(triggerHeld, triggerGroup, group != null && group.isAutofiring());
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopRemotePilotShipAI.class,
+                    "Coop remote pilot could not apply the trigger on ship netId=" + shipNetId, ex);
+            return CoopManualFireOverride.Step.NONE;
+        }
+    }
+
+    /** Frees the trigger's group. Said once per engage: it is the line that proves fire can reach a weapon. */
+    private void applyTurnOff(List<WeaponGroupAPI> groups, CoopManualFireOverride.Step step) {
+        if (step == null || groups == null || step.groupToTurnOff() < 0
+                || step.groupToTurnOff() >= groups.size()) {
+            return;
+        }
+        try {
+            WeaponGroupAPI g = groups.get(step.groupToTurnOff());
+            if (g != null && g.isAutofiring()) {
+                g.toggleOff();
+                CoopLog.info(CoopRemotePilotShipAI.class, "Coop remote pilot trigger: firing group "
+                        + step.groupToTurnOff() + " manually on ship netId=" + shipNetId
+                        + " (its autofire is off while the trigger is held)");
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopRemotePilotShipAI.class,
+                    "Coop remote pilot could not free weapon group " + step.groupToTurnOff(), ex);
+        }
+    }
+
+    /** Gives a group its autofire back. */
+    private void applyTurnOn(List<WeaponGroupAPI> groups, CoopManualFireOverride.Step step) {
+        if (step == null || groups == null || step.groupToTurnOn() < 0
+                || step.groupToTurnOn() >= groups.size()) {
+            return;
+        }
+        try {
+            WeaponGroupAPI g = groups.get(step.groupToTurnOn());
+            if (g != null && !g.isAutofiring()) {
+                g.toggleOn();
+                // The mask the client keeps sending is the authority's stream echoing our own
+                // toggle; the next change has to be applied, not compared against a stale copy.
+                lastAppliedAutofireMask = -1;
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopRemotePilotShipAI.class,
+                    "Coop remote pilot could not restore autofire of weapon group "
+                            + step.groupToTurnOn(), ex);
         }
     }
 

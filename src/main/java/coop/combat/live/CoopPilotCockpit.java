@@ -1,0 +1,86 @@
+package coop.combat.live;
+
+import com.fs.starfarer.api.combat.ShipCommand;
+import coop.ui.CoopUiLang;
+
+/**
+ * The client's cockpit decisions, kept out of the engine so they can be pinned by tests.
+ *
+ * <p>A puppet arena's hulls are built here, not deployed: they are fresh {@code FleetMember}s made
+ * from a streamed variant, with no crew and no campaign history. Vanilla's
+ * {@code FleetMember.instantiateForCombat} locks the controls of exactly such a hull
+ * ({@code !canBeDeployedForCombat()} — zero crew), and {@code CombatState.giveCommand} then drops
+ * every key the player presses and prints "the ship is not ready for battle, controls are locked".
+ * The flag is sticky: {@code Ship.controlsLocked()} returns it without recomputing, so it never
+ * clears itself. The pilot's own hull therefore has to be unlocked explicitly, or the arena is a
+ * cockpit that shows a locked message instead of a battle.
+ *
+ * <p>Unlocking alone would let the local hull fire its own copies of weapons the authority already
+ * fires (the streamed shots arrive as visuals), so the cockpit also keeps the level hold-fire flag
+ * on every puppet and blocks the two weapon commands for the hull the player flies. That split —
+ * "the keys work, the guns are the authority's" — is what this class decides.
+ */
+public final class CoopPilotCockpit {
+
+    private CoopPilotCockpit() {
+    }
+
+    /**
+     * Whether {@code netId} is the hull this client flies. A seat of zero means "no ship of ours in
+     * this arena" (the observer and the not-yet-seated cases), and must never be mistaken for a
+     * hull: netIds start at 1, so zero would otherwise match nothing anyway — the guard is here so
+     * the rule reads as one.
+     */
+    static boolean isPilotHull(int seatNetId, int netId) {
+        return seatNetId > 0 && seatNetId == netId;
+    }
+
+    /**
+     * Whether a puppet still needs the {@code HOLD_FIRE} command this frame.
+     *
+     * <p>{@code Ship.advance} implements {@code HOLD_FIRE} as a <em>toggle</em>
+     * ({@code holdFire = !holdFire}), so the old "send it to every ship every frame" suppression
+     * flipped the flag at frame rate: half of all frames let a puppet's autofire through, and the
+     * flag never settled. Only a live hull that is not already holding fire needs the command, which
+     * makes the suppression level-triggered again.
+     */
+    static boolean needsHoldFireCommand(boolean alive, boolean hulk, boolean holdFireAlready) {
+        return alive && !hulk && !holdFireAlready;
+    }
+
+    /**
+     * The two commands through which vanilla turns a mouse press into a local shot. The client's
+     * weapons are the authority's business, so these are blocked on the flown hull every frame;
+     * the rest of the keyboard (turn, thrust, strafe, vent, systems) stays alive, which is the
+     * difference between "my ship answers me" and "controls locked".
+     */
+    static ShipCommand[] localWeaponCommands() {
+        return new ShipCommand[]{ShipCommand.FIRE, ShipCommand.USE_SELECTED_GROUP};
+    }
+
+    /** What the HUD calls a pilot's hull when the seat names one that has not streamed in yet. */
+    static String noShipLabel() {
+        return CoopUiLang.tr("ship not here yet", "корабль ещё не пришёл");
+    }
+
+    /**
+     * The one line the arena HUD shows a pilot. It names the ship, states plainly that command
+     * points and fleet orders do not exist on this side (the arena has no fleet to command: every
+     * hull is a projection of the authority's battle), and names the two keys that do something.
+     *
+     * <p>Without that clause the player reads the vanilla command bar — 0 deployment points, no
+     * objectives — as "I have 0 command points", which is true and meaningless here, and is exactly
+     * the report this line answers.
+     */
+    static String pilotStatusLine(String shipLabel, String pauseSuffix) {
+        String name = shipLabel == null || shipLabel.isBlank() ? noShipLabel() : shipLabel;
+        String suffix = pauseSuffix == null ? "" : pauseSuffix;
+        return CoopUiLang.tr(
+                "LIVE CO-OP | Ship: " + name
+                        + " | No command points here - the host commands this battle"
+                        + " | [F8] Switch ship | [Space] Pause" + suffix,
+                "КООП БОЙ | Корабль: " + name
+                        + " | Очков командования здесь нет — боем командует хост"
+                        + " | [F8] Сменить корабль | [Space] Пауза" + suffix);
+    }
+}

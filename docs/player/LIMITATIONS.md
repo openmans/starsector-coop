@@ -115,12 +115,18 @@ officers, not yours.
 
 **Joining a partner's battle in real time makes you a pilot, not a commander.** You fly your own
 ship inside their battle; the arena has no deployment screen and no reinforcements to spend, because
-the fight is theirs to command. Command points are not zero: the arena's placeholder fleet takes your
-own character as its commander, so the engine reads command points from your character (the five-point
-baseline) instead of nothing - there is simply no deployment to spend them on. Your other ships are
-flown by the AI on the fighting side, and deploying reinforcements is the fighting player's call. In
-the arena, **Shift follows the cursor** as it does in vanilla, and the **right mouse button** raises
-the shield.
+the fight is theirs to command. The hull you fly is a projection of the ship the fighting side has in
+its engine, built here from the streamed variant rather than deployed from a fleet, so the mod opens
+its controls explicitly: without that, vanilla treats the projection as "not ready for battle" and
+answers every key with *controls locked*. Your other ships are flown by the AI on the fighting side,
+and deploying reinforcements is the fighting player's call.
+
+In the arena, **Shift follows the cursor** and the **right mouse button** raises the shield, as in
+vanilla. **The left mouse button fires the selected weapon group at the cursor**, including a group
+that is on autofire: while the trigger is held that group is flown manually, and it gets its autofire
+back when you release. The arena's tactical bar and its command points belong to the placeholder fleet
+that only exists to open the engine — there is no fleet here to give orders to, and the in-battle HUD
+line says so rather than leaving the number to read as a bug.
 
 **You can watch the battle as an observer.** Choose the AI-ally option in the join prompt: your
 fleet fights under the fighting side's AI, and you enter the same arena with no seat of your own -

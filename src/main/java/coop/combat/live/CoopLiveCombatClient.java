@@ -69,6 +69,12 @@ public final class CoopLiveCombatClient {
     private static final long INPUT_INTERVAL_MILLIS = 16L; // ~60 Hz live input stream
     private static final String PUPPET_IMMUNITY_ID = "coop_live_puppet_immunity";
     private static final String HUD_STATUS_KEY = "coop_live_combat_status";
+    /**
+     * Floor for a projected hull's CR at instantiation. Vanilla's default deployment threshold is 10%
+     * ({@code noDeployCRPercent}); a hull that instantiates below it is penalised as a ship fielded
+     * far under strength. The authority's real CR overwrites this immediately after the spawn.
+     */
+    private static final float MIN_DEPLOYABLE_CR = 0.1f;
     /** Observer camera: zoomed out enough to read the whole fight without a pilot ship to follow. */
     private static final float OBSERVER_VIEW_MULT = 0.6f;
     /** Observer camera on a focused hull: vanilla zoom, so the ship reads like a cockpit view. */
@@ -149,6 +155,8 @@ public final class CoopLiveCombatClient {
     /** Ghost culls this battle: proves in a log that vanished ships are removed, not just hidden. */
     private int removedShipCount;
     private int reportedRemovedShipCount;
+    /** One line per battle when the piloted hull's arena lock is lifted (the 0.4.1 lock report). */
+    private boolean unlockLogged;
 
     public CoopLiveCombatClient(CoopLiveCombatSession session,
                                 CoopLiveCombatAuthority.Transport transport,
@@ -250,11 +258,18 @@ public final class CoopLiveCombatClient {
                 // ourselves: the wide shot by default, or one of the observer's own hulls when the
                 // focus key picked one.
                 applyObserverCamera(engine, events);
-            } else if (piloted != null && engine.getPlayerShip() != piloted) {
-                try {
-                    engine.setPlayerShipExternal(piloted);
-                } catch (RuntimeException | LinkageError ignored) {
+            } else if (piloted != null) {
+                if (engine.getPlayerShip() != piloted) {
+                    try {
+                        engine.setPlayerShipExternal(piloted);
+                    } catch (RuntimeException | LinkageError ignored) {
+                    }
                 }
+                // The hull is a projection, not a deployment: vanilla locks a crew-less FleetMember's
+                // controls at instantiation and CombatState then answers every key with "the ship is
+                // not ready for battle, controls are locked". Unlocking and blocking only the weapon
+                // commands leaves a working cockpit whose shots stay the authority's business.
+                keepPilotCockpit(piloted);
             }
             suppressLocalAutonomy();
 
@@ -310,6 +325,7 @@ public final class CoopLiveCombatClient {
         noSeatLogged = false;
         firstSpawnLogged = false;
         noSpawnWarned = false;
+        unlockLogged = false;
         nextInputAtMillis = 0L;
         lastStateTickSeq = -1;
         lastMissileTickSeq = -1;
@@ -558,7 +574,12 @@ public final class CoopLiveCombatClient {
             interpTargets.put(sp.netId(), t);
 
             if (sp.netId() == session.pilotedShipNetId()) {
+                // The seat is ours: open the cockpit before the engine installs the hull as the
+                // player's ship, so CombatState never sees it locked (or it would swap our puppet AI
+                // for a real combat AI).
+                keepPilotCockpit(spawned);
                 engine.setPlayerShipExternal(spawned);
+                keepPilotCockpit(spawned);
                 inputCapture.resetForShipSwitch(spawned);
             }
         } catch (RuntimeException | LinkageError ex) {
@@ -623,10 +644,38 @@ public final class CoopLiveCombatClient {
         }
 
         FleetMemberAPI member = Global.getFactory().createFleetMember(FleetMemberType.SHIP, variant);
+        prepareProjectionMember(member, sp.cr());
         if (!sp.shipName().isEmpty()) {
             member.setShipName(sp.shipName());
         }
         return member;
+    }
+
+    /**
+     * Gives a projected hull the two things vanilla's {@code canBeDeployedForCombat()} checks, so the
+     * engine instantiates it as a flyable ship instead of locking it.
+     *
+     * <p>A member made by {@code createFleetMember} has an empty crew composition, and
+     * {@code FleetMember.instantiateForCombat} locks the controls of a member that fails the
+     * deployment check ({@code noDeployCrewPercent} is 5%, so crew 0 fails). {@code Ship.controlsLocked}
+     * is sticky, and {@code CombatState.giveCommand} answers every key with "the ship is not ready for
+     * battle, controls are locked" — the live-battle report. The real crew and CR belong to the
+     * authority and arrive with the stream; these values only have to survive instantiation.
+     */
+    static void prepareProjectionMember(FleetMemberAPI member, float streamedCr) {
+        if (member == null) {
+            return;
+        }
+        try {
+            member.getCrewComposition().setCrew(Math.max(1f, member.getMinCrew()));
+        } catch (RuntimeException | LinkageError ignored) {
+            // A member whose crew cannot be set is still unlocked by keepPilotCockpit().
+        }
+        try {
+            member.getRepairTracker().setCR(Math.max(MIN_DEPLOYABLE_CR, Math.min(1f, streamedCr)));
+        } catch (RuntimeException | LinkageError ignored) {
+            // Same: the streamed CR is written over this right after the ship exists.
+        }
     }
 
     private static void configurePuppetShip(ShipAPI ship, ShipSpawn sp) {
@@ -921,7 +970,9 @@ public final class CoopLiveCombatClient {
                 ShipAPI next = shipsByNetId.get(ev.argInt1());
                 if (next != null) {
                     try {
+                        keepPilotCockpit(next);
                         engine.setPlayerShipExternal(next);
+                        keepPilotCockpit(next);
                         inputCapture.resetForShipSwitch(next);
                     } catch (RuntimeException | LinkageError ignored) {
                     }
@@ -1000,10 +1051,63 @@ public final class CoopLiveCombatClient {
 
     private void suppressLocalAutonomy() {
         for (ShipAPI ship : shipsByNetId.values()) {
-            if (ship != null && ship.isAlive() && !ship.isHulk()) {
-                // Prevent client's local weapons from firing duplicate un-synced local shots
-                ship.giveCommand(ShipCommand.HOLD_FIRE, null, 0);
+            if (ship == null) {
+                continue;
             }
+            try {
+                if (!CoopPilotCockpit.needsHoldFireCommand(
+                        ship.isAlive(), ship.isHulk(), ship.isHoldFire())) {
+                    continue;
+                }
+                // Prevent client's local weapons from firing duplicate un-synced local shots.
+                // HOLD_FIRE is a toggle in Ship.advance, so this is issued only when the flag is
+                // down: issuing it every frame flipped the flag every frame and let autofire
+                // through on half of them.
+                ship.giveCommand(ShipCommand.HOLD_FIRE, null, 0);
+            } catch (RuntimeException | LinkageError ignored) {
+                // A hull the engine refuses to question is one frame of a puppet's autonomy, not a
+                // reason to stop suppressing the rest of the arena.
+            }
+        }
+    }
+
+    /**
+     * Makes the hull the player actually flies answer the keyboard. Two things have to be undone
+     * here, and only on that hull:
+     *
+     * <ul>
+     *   <li><b>The lock.</b> The puppet was instantiated from a bare {@code FleetMember} with no
+     *       crew, so {@code canBeDeployedForCombat()} was false and the engine set
+     *       {@code controlsLocked}. Vanilla's {@code CombatState.giveCommand} answers every key with
+     *       "the ship is not ready for battle, controls are locked" and drops the command, which is
+     *       exactly the report from the live battle. The flag never clears itself (it is sticky),
+     *       and no CR threshold would unlock it (this install's {@code noDeployCRPercent} is 0).</li>
+     *   <li><b>The guns.</b> With the controls unlocked, vanilla would also let this hull spawn its
+     *       own copies of every shot - on top of the ones the authority streams - so the two weapon
+     *       commands are blocked every frame. {@code blockedCommands} is cleared by
+     *       {@code Ship.advance} each frame, hence "every frame".</li>
+     * </ul>
+     *
+     * Turn, thrust, strafe, vent, shield, systems and the F8 switch keep working: the input that
+     * matters is streamed to the authority, and this only stops the local hull from duplicating it.
+     */
+    private void keepPilotCockpit(ShipAPI ship) {
+        try {
+            if (ship.controlsLocked()) {
+                ship.setControlsLocked(false);
+                if (!unlockLogged) {
+                    unlockLogged = true;
+                    CoopLog.info(CoopLiveCombatClient.class,
+                            "Coop puppet arena: unlocked controls of the piloted hull"
+                                    + " (vanilla locks a crew-less fleet member as 'not ready for battle')");
+                }
+            }
+            for (ShipCommand blocked : CoopPilotCockpit.localWeaponCommands()) {
+                ship.blockCommandForOneFrame(blocked);
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopLiveCombatClient.class,
+                    "Coop could not open the cockpit of the piloted hull", ex);
         }
     }
 
@@ -1015,18 +1119,19 @@ public final class CoopLiveCombatClient {
                         observerStatusLine(), false);
                 return;
             }
+            // A pilot with no hull yet is not an observer - saying so was the other half of the
+            // "I am watching my own battle" confusion. The status line states the mode, the ship,
+            // and (plainly) that command points do not exist on this side of a co-op battle.
             String shipLabel = piloted != null && piloted.getName() != null && !piloted.getName().isBlank()
-                    ? piloted.getName() : CoopUiLang.tr("Observer", "Наблюдатель");
-            String status = CoopUiLang.tr(
-                    "LIVE CO-OP | Ship: " + shipLabel + " | [F8] Switch ship | [Space] Pause",
-                    "КООП БОЙ | Корабль: " + shipLabel + " | [F8] Сменить корабль | [Space] Пауза");
+                    ? piloted.getName() : "";
+            String pauseSuffix = "";
             if (engine.isPaused() && !session.pausedByName().isEmpty()) {
-                status += CoopUiLang.tr(" (Paused by " + session.pausedByName() + ")",
+                pauseSuffix = CoopUiLang.tr(" (Paused by " + session.pausedByName() + ")",
                         " (Пауза: " + session.pausedByName() + ")");
             }
             engine.maintainStatusForPlayerShip(HUD_STATUS_KEY, null,
                     CoopUiLang.tr("Co-op Live Combat", "Кооперативный бой"),
-                    status, false);
+                    CoopPilotCockpit.pilotStatusLine(shipLabel, pauseSuffix), false);
         } catch (RuntimeException | LinkageError ignored) {
         }
     }
