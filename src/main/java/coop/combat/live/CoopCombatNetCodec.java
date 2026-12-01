@@ -513,7 +513,9 @@ public final class CoopCombatNetCodec {
             buf.putFloat(s.hardFlux());
             buf.putShort(clampShort(Math.round(s.overloadRem() * 100f)));
             buf.putShort(packAngle16(s.shieldFacing()));
-            buf.putShort(packAngle16(s.shieldArc()));
+            // An arc is a magnitude, not a bearing: 360 must survive the wire. packAngle16
+            // normalises into [0, 360), so a fully deployed 360-degree shield was arriving as 0.
+            buf.putShort(packArc16(s.shieldArc()));
             buf.put((byte) (s.systemStateOrdinal() & 0xFF));
             buf.put((byte) clampByte(Math.round(s.systemEffect() * 255f)));
             buf.putShort(clampShort(s.systemAmmo()));
@@ -574,7 +576,7 @@ public final class CoopCombatNetCodec {
                 float hardFlux = buf.getFloat();
                 float overloadRem = Math.max(0f, buf.getShort() / 100f);
                 float shieldFacing = unpackAngle16(buf.getShort());
-                float shieldArc = unpackAngle16(buf.getShort());
+                float shieldArc = unpackArc16(buf.getShort());
                 int sysState = buf.get() & 0xFF;
                 float sysEffect = (buf.get() & 0xFF) / 255f;
                 int sysAmmo = buf.getShort();
@@ -919,6 +921,23 @@ public final class CoopCombatNetCodec {
     private static short packAngle16(float deg) {
         float norm = ((deg % 360f) + 360f) % 360f;
         return (short) Math.round((norm / 360f) * 65535f);
+    }
+
+    /**
+     * A shield arc is a magnitude in degrees ({@code 0..360}), not a bearing, so it must not be
+     * normalised: {@link #packAngle16} maps 360 to 0 (a bearing of "due east"), and a puppet told
+     * that its fully deployed 360-degree shield covers 0 degrees draws no shield at all — the
+     * "the shield disappears the moment it finishes unfolding" report. Every vanilla hull with a
+     * 360-degree shield hit it (paragon, omen, apogee, astral, cobra, gargoyle, shrouded_eye), and
+     * any modded hull that widens one past 359 does too.
+     */
+    static short packArc16(float deg) {
+        float clamped = Math.max(0f, Math.min(360f, deg));
+        return (short) Math.round((clamped / 360f) * 65535f);
+    }
+
+    static float unpackArc16(short packed) {
+        return ((packed & 0xFFFF) / 65535f) * 360f;
     }
 
     private static float unpackAngle16(short packed) {

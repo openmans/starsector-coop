@@ -50,6 +50,7 @@ import org.lwjgl.input.Keyboard;
 import org.lwjgl.util.vector.Vector2f;
 
 import java.awt.Color;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -138,6 +139,11 @@ public final class CoopLiveCombatClient {
     private final Map<Integer, ShipAPI> shipsByNetId = new HashMap<>();
     private final Map<Integer, ShipInterpTarget> interpTargets = new HashMap<>();
     private final Map<Integer, DamagingProjectileAPI> projectilesById = new HashMap<>();
+    /**
+     * Projectiles stopped on the surface they are about to cross, waiting for the authority's hit
+     * packet (see {@link CoopProjectileImpact}). Visual only: the client's shots carry no damage.
+     */
+    private final CoopProjectileImpact.Holds projectileHolds = new CoopProjectileImpact.Holds();
     /** Engine of the frame in progress; the state-flag backstop needs it without a frame argument. */
     private transient CombatEngineAPI currentEngine;
     /** NetIds already shown dying, so a repeated DEAD/HULK sample cannot re-explode a wreck. */
@@ -236,6 +242,10 @@ public final class CoopLiveCombatClient {
                     applyMissiles(mBatch);
                 }
             }
+            // 5b. A shot that has reached a shield/hull stops there: the hit packet is one round
+            // trip behind, and until it lands the projectile is pure visual with no collision at
+            // all, so without this it is drawn flying through the ship before it disappears.
+            holdProjectilesAtPredictedImpact(dt, nowMillis);
 
             // 6. Update synchronized beams
             BeamStateBatch bBatch;
@@ -379,6 +389,7 @@ public final class CoopLiveCombatClient {
         observerFocusNetId = CoopObserverFocus.OVERVIEW;
         prevObserverFocusKeyDown = false;
         projectilesById.clear();
+        projectileHolds.clear();
         deathVisualApplied.clear();
         currentEngine = null;
         removedShipCount = 0;
@@ -789,7 +800,12 @@ public final class CoopLiveCombatClient {
                         shield.toggleOn();
                     }
                     shield.forceFacing(s.shieldFacing());
-                    shield.setActiveArc(s.shieldArc());
+                    // The arc is what the engine draws from: `(arc + 10) * unfoldFraction`, nothing
+                    // at all when that is <= 0. A streamed 0 (the frame before the authority's own
+                    // unfold starts, or a click still in flight) must not collapse the puppet, and
+                    // a 360-degree shield must stay 360 - see CoopShieldPresentation.
+                    shield.setActiveArc(CoopShieldPresentation.arcToApply(
+                            s.shieldArc(), shield.getActiveArc(), shield.getArc()));
                 } else if (shield.isOn()) {
                     shield.toggleOff();
                 }
@@ -828,6 +844,22 @@ public final class CoopLiveCombatClient {
                     sys.setAmmo(Math.max(0, Math.min(sys.getMaxAmmo(), s.systemAmmo())));
                 }
                 sys.setCooldownRemaining(s.systemCooldown());
+            }
+            // A hull that carries BOTH a system and a phase cloak (afflictor and friends) picks the
+            // system above, so its cloak was never driven: setPhased() put the hull on the phase
+            // layer, but the cloak itself sat at effect level 0 and drew nothing. Drive it from the
+            // phase flag so the phase visual matches the authority's copy.
+            ShipSystemAPI phaseCloak = ship.getPhaseCloak();
+            if (phaseCloak != null && phaseCloak != sys) {
+                boolean phased = (flags & CoopCombatNetCodec.FLAG_PHASED) != 0;
+                try {
+                    phaseCloak.forceState(phased
+                                    ? ShipSystemAPI.SystemState.ACTIVE
+                                    : ShipSystemAPI.SystemState.IDLE,
+                            phased ? 1f : 0f);
+                } catch (RuntimeException ignored) {
+                    // A cloak that refuses the write is still on the right layer via setPhased.
+                }
             }
 
             // Turret facing, ammo, disabled state & autofire groups
@@ -950,6 +982,9 @@ public final class CoopLiveCombatClient {
 
     private void applyProjHits(CombatEngineAPI engine, ProjectileHitBatch batch) {
         for (ProjectileHit h : batch.hits()) {
+            // The authority has spoken: whatever the shot was stopped on, this is its end. Drop the
+            // hold before the entity so a released graze can never resurrect a removed projectile.
+            projectileHolds.forget(h.projId());
             DamagingProjectileAPI dp = projectilesById.remove(h.projId());
             if (dp != null) {
                 try {
@@ -978,10 +1013,133 @@ public final class CoopLiveCombatClient {
         }
     }
 
+    /**
+     * Stops a streamed shot on the surface it is about to cross, so the client never draws it
+     * flying through a shield or a hull while the authority's hit packet is still in flight.
+     *
+     * <p>The client's projectiles are visual objects: spawned at the streamed spawn point, moved by
+     * the engine, {@code CollisionClass.NONE}, zero damage. The only thing that ever removes one is
+     * the {@code ProjectileHit} packet, which is one round trip behind the moment the shot visually
+     * arrives — so on every hit the shot kept going through the target and vanished behind it.
+     * Predict the crossing against the surfaces the player can see (a raised shield's bubble within
+     * its arc, otherwise the hull's collision circle), pin the shot there and zero its velocity.
+     *
+     * <p>Deliberately reversible: {@link CoopProjectileImpact#HOLD_MILLIS} without a hit packet
+     * releases the shot with the velocity it had, so a wrong guess costs a short pause rather than a
+     * shot that vanishes in mid-air. Only ships the projectile can actually damage are considered
+     * ({@code getOwner() != projectile owner}), because vanilla projectiles pass through their own
+     * side and stopping them on a friendly shield would be a new artefact.
+     */
+    private void holdProjectilesAtPredictedImpact(float dt, long nowMillis) {
+        if (projectilesById.isEmpty()) {
+            return;
+        }
+        float step = Math.max(0.001f, Math.min(0.05f, dt));
+        // Surfaces depend only on the projectile's owner, so they are gathered once per owner per
+        // frame: the engine's accessors hand out copies, and a per-projectile sweep would allocate
+        // one Vector2f per ship per shot at 60 Hz.
+        Map<Integer, List<CoopProjectileImpact.Blocker>> blockersByOwner = new HashMap<>();
+        for (Map.Entry<Integer, DamagingProjectileAPI> e : projectilesById.entrySet()) {
+            DamagingProjectileAPI dp = e.getValue();
+            if (dp == null) {
+                continue;
+            }
+            int projId = e.getKey();
+            CoopProjectileImpact.Held held = projectileHolds.get(projId);
+            if (held != null) {
+                if (projectileHolds.expired(projId, nowMillis)) {
+                    projectileHolds.release(projId);
+                    try {
+                        dp.getVelocity().set(held.vx(), held.vy());
+                    } catch (RuntimeException | LinkageError ignored) {
+                        // The engine already took the entity; its packet will remove it.
+                    }
+                    continue;
+                }
+                // Keep it pinned: the engine advanced it this frame, and a missile sample would
+                // otherwise tear it back off the surface it stopped on.
+                try {
+                    dp.getLocation().set(held.x(), held.y());
+                    dp.getVelocity().set(0f, 0f);
+                } catch (RuntimeException | LinkageError ignored) {
+                }
+                continue;
+            }
+            try {
+                Vector2f loc = dp.getLocation();
+                Vector2f vel = dp.getVelocity();
+                if (loc == null || vel == null) {
+                    continue;
+                }
+                int owner = dp.getOwner();
+                List<CoopProjectileImpact.Blocker> blockers = blockersByOwner.get(owner);
+                if (blockers == null) {
+                    blockers = blockersForOwner(owner);
+                    blockersByOwner.put(owner, blockers);
+                }
+                float x0 = loc.x;
+                float y0 = loc.y;
+                float x1 = x0 + vel.x * step;
+                float y1 = y0 + vel.y * step;
+                CoopProjectileImpact.Impact impact = CoopProjectileImpact.first(x0, y0, x1, y1, blockers);
+                if (impact == null) {
+                    continue;
+                }
+                float vx = vel.x;
+                float vy = vel.y;
+                loc.set(impact.x(), impact.y());
+                vel.set(0f, 0f);
+                projectileHolds.hold(projId, impact.x(), impact.y(), vx, vy, nowMillis);
+            } catch (RuntimeException | LinkageError ignored) {
+                // A projectile the engine refuses to move is still removed by its own packet.
+            }
+        }
+    }
+
+    /**
+     * Every surface a shot owned by {@code owner} can hit this frame: armed shield bubbles (with
+     * their arc window) and hull circles. Own-side hulls are left out: vanilla projectiles pass
+     * through their own fleet, so stopping a shot on a friendly shield would be a new artefact.
+     */
+    private List<CoopProjectileImpact.Blocker> blockersForOwner(int owner) {
+        List<CoopProjectileImpact.Blocker> blockers = new ArrayList<>();
+        for (ShipAPI ship : shipsByNetId.values()) {
+            if (ship == null || ship.getOwner() == owner || !ship.isAlive() || ship.isHulk()) {
+                continue;
+            }
+            try {
+                ShieldAPI shield = ship.getShield();
+                if (shield != null && shield.getType() != ShieldAPI.ShieldType.NONE
+                        && shield.isOn() && shield.getActiveArc() > 0f) {
+                    Vector2f c = shield.getLocation();
+                    if (c != null) {
+                        blockers.add(new CoopProjectileImpact.Blocker(c.x, c.y,
+                                Math.max(1f, shield.getRadius()),
+                                shield.getFacing(), shield.getActiveArc()));
+                    }
+                }
+                Vector2f c = ship.getLocation();
+                if (c != null) {
+                    blockers.add(CoopProjectileImpact.Blocker.circle(c.x, c.y,
+                            Math.max(1f, ship.getCollisionRadius())));
+                }
+            } catch (RuntimeException | LinkageError ignored) {
+                // A hull that cannot be read this frame is simply not a blocker this frame.
+            }
+        }
+        return blockers;
+    }
+
     private void applyMissiles(MissileStateBatch batch) {
         for (MissileSample ms : batch.missiles()) {
             DamagingProjectileAPI dp = projectilesById.get(ms.projId());
             if (dp == null) {
+                continue;
+            }
+            if (projectileHolds.isHeld(ms.projId())) {
+                // Stopped on a surface it is about to cross: the streamed position is where the
+                // authority still had it flying, and writing it here would tear it back off the
+                // shield and let it fly through again.
                 continue;
             }
             dp.getLocation().set(ms.x(), ms.y());
