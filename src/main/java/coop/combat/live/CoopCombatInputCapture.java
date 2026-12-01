@@ -17,8 +17,20 @@ import java.util.List;
 /**
  * Captures real-time local piloting inputs on the joining partner's combat client (LWJGL keyboard,
  * mouse buttons, world-space mouse aim via {@link ViewportAPI}, weapon group selection, autofire
- * toggles, ship-switch key {@code F8}/{@code ]}/{@code [}, synchronized combat pause {@code Space},
- * and the vanilla Shift follow-the-cursor modifier).
+ * toggles, ship-switch key {@code X} — with {@code F8}/{@code ]}/{@code [} kept as aliases —,
+ * synchronized combat pause {@code Space}, and the vanilla Shift follow-the-cursor modifier).
+ *
+ * <p><b>{@code X} is the ship-switch key, and that was the 0.4.3 report.</b> The player said "the
+ * default button is X" and nothing happened: {@code X} was captured as a second decelerate key, so
+ * the press only slowed the hull while the authority never heard a switch request. {@code S} keeps
+ * decelerate; {@code X} now means "next own hull", and the aliases keep the old habit working.
+ * {@link CoopShipSwitchKey} owns the mapping.
+ *
+ * <p><b>A switch press must not depend on one input path.</b> The press is taken from three places,
+ * in order: the pre-core hook ({@code processInputPreCoreControls}, the pass that provably sees the
+ * frame's real events — that is how the RMB shield claim works), the frame's event list, and the
+ * LWJGL polling edge. The first one wins, the latches are kept current either way, so one physical
+ * press is one request no matter which path noticed it.
  *
  * <p><b>The right mouse button is claimed twice, and that was the 0.4.2 shield report.</b> The
  * player's hull in a puppet arena is the engine's player ship, so vanilla's {@code CombatState}
@@ -42,6 +54,8 @@ public final class CoopCombatInputCapture {
 
     /** One line a second at most: a click is a player action, not a frame event. */
     private static final long SHIELD_CLICK_LOG_INTERVAL_MILLIS = 1_000L;
+    /** Same throttle for the switch key: a held key is not a stream of requests. */
+    private static final long SWITCH_PRESS_LOG_INTERVAL_MILLIS = 1_000L;
 
     private int inputSeq;
     private int selectedGroup;
@@ -52,7 +66,14 @@ public final class CoopCombatInputCapture {
     /** Set by {@link #preCoreInput} when it took an RMB press away from vanilla this frame. */
     private boolean rmbClickFromPreCore;
     private long lastShieldClickLogAtMillis;
+    private long lastSwitchPressLogAtMillis;
+    /** A switch press the pre-core pass saw; consumed by the next {@link #capture}. */
+    private int queuedSwitchDelta;
+    private int queuedSwitchKey;
+    /** Which switch key the polled edges just fired on, for the one log line. */
+    private int polledSwitchKey;
     private boolean prevRmbDown;
+    private boolean prevXDown;
     private boolean prevF8Down;
     private boolean prevBracketNextDown;
     private boolean prevBracketPrevDown;
@@ -66,7 +87,12 @@ public final class CoopCombatInputCapture {
         shieldIntent.reset(false);
         rmbClickFromPreCore = false;
         lastShieldClickLogAtMillis = 0L;
+        lastSwitchPressLogAtMillis = 0L;
+        queuedSwitchDelta = 0;
+        queuedSwitchKey = 0;
+        polledSwitchKey = 0;
         prevRmbDown = false;
+        prevXDown = false;
         prevF8Down = false;
         prevBracketNextDown = false;
         prevBracketPrevDown = false;
@@ -117,15 +143,26 @@ public final class CoopCombatInputCapture {
     /**
      * Runs before vanilla's core controls (the engine's combat map calls every plugin's
      * {@code processInputPreCoreControls} ahead of {@code CombatState.controlPlayerShip}) and
-     * consumes the RMB press that means "shield" here.
+     * consumes the RMB press that means "shield" here. It is also where the switch key is read: this
+     * pass sees the frame's real key events before Starsector's own controls can act on (and consume)
+     * them, which is why the observer camera and the pilot's ship switch both take their press from
+     * here first.
      *
-     * <p>Without it vanilla toggles the puppet's shield on the same press the capture reads, and the
-     * two flips cancel: the authority is told "down" exactly when the player asked for "up".
+     * <p>Without the shield half vanilla toggles the puppet's shield on the same press the capture
+     * reads, and the two flips cancel: the authority is told "down" exactly when the player asked for
+     * "up".
      *
      * @return true when an RMB press was taken (so the caller can log the claim once)
      */
     public boolean preCoreInput(ShipAPI pilotedShip, List<InputEventAPI> events, boolean inCommandUi) {
-        if (events == null || events.isEmpty() || pilotedShip == null) {
+        if (events == null || events.isEmpty()) {
+            return false;
+        }
+        // Switch keys first, and for every mode: a pilot asks the authority for another hull, an
+        // observer steps its camera. This pass is the one place the frame's real key events are
+        // guaranteed to be seen before Starsector acts on them, so it is the primary source.
+        noteSwitchKeyPresses(events);
+        if (pilotedShip == null) {
             return false;
         }
         ShieldAPI shield = null;
@@ -163,8 +200,19 @@ public final class CoopCombatInputCapture {
         boolean inCommandUi = ui != null && (ui.isShowingCommandUI() || ui.isShowingDeploymentDialog());
 
         int switchDelta = 0;
+        int switchKey = 0;
+        String switchSource = "";
         boolean pausePressed = false;
         boolean rmbClicked = false;
+
+        // One physical press, one request: the pre-core pass wins, then the frame's events, then the
+        // polling edge. Every path updates its own latch, so the same press cannot be counted twice.
+        int queuedSwitch = takeSwitchKeyPress();
+        if (queuedSwitch != 0) {
+            switchDelta = queuedSwitch;
+            switchKey = queuedSwitchKey;
+            switchSource = "pre-core pass";
+        }
 
         if (events != null) {
             for (InputEventAPI ev : events) {
@@ -173,10 +221,13 @@ public final class CoopCombatInputCapture {
                 }
                 if (ev.isKeyDownEvent()) {
                     int key = ev.getEventValue();
-                    if (key == Keyboard.KEY_F8 || key == Keyboard.KEY_RBRACKET) {
-                        switchDelta = 1;
-                    } else if (key == Keyboard.KEY_LBRACKET) {
-                        switchDelta = -1;
+                    int switchForKey = CoopShipSwitchKey.deltaForKey(key);
+                    if (switchForKey != 0) {
+                        if (switchDelta == 0) {
+                            switchDelta = switchForKey;
+                            switchKey = key;
+                            switchSource = "key event";
+                        }
                     } else if (key == Keyboard.KEY_SPACE) {
                         pausePressed = true;
                     } else if (!inCommandUi) {
@@ -202,23 +253,14 @@ public final class CoopCombatInputCapture {
         boolean rmbEdge = rmbNow && !prevRmbDown;
         prevRmbDown = rmbNow;
 
-        boolean f8Now = safeKeyDown(Keyboard.KEY_F8);
-        if (f8Now && !prevF8Down && switchDelta == 0) {
-            switchDelta = 1;
+        // Latches are always kept current, even when another path already took this press, so the
+        // edge fires once. X is first because it is the default key the player reaches for.
+        int polledSwitch = pollSwitchKeys();
+        if (polledSwitch != 0 && switchDelta == 0) {
+            switchDelta = polledSwitch;
+            switchKey = polledSwitchKey;
+            switchSource = "held key";
         }
-        prevF8Down = f8Now;
-
-        boolean brNext = safeKeyDown(Keyboard.KEY_RBRACKET);
-        if (brNext && !prevBracketNextDown && switchDelta == 0) {
-            switchDelta = 1;
-        }
-        prevBracketNextDown = brNext;
-
-        boolean brPrev = safeKeyDown(Keyboard.KEY_LBRACKET);
-        if (brPrev && !prevBracketPrevDown && switchDelta == 0) {
-            switchDelta = -1;
-        }
-        prevBracketPrevDown = brPrev;
 
         boolean spaceNow = safeKeyDown(Keyboard.KEY_SPACE);
         if (spaceNow && !prevSpaceDown) {
@@ -250,9 +292,8 @@ public final class CoopCombatInputCapture {
             if (safeKeyDown(Keyboard.KEY_S) || safeKeyDown(Keyboard.KEY_DOWN)) {
                 mask |= CoopCombatNetCodec.CMD_BACK;
             }
-            if (safeKeyDown(Keyboard.KEY_X)) {
-                mask |= CoopCombatNetCodec.CMD_DECEL;
-            }
+            // X is NOT decelerate any more: it is the ship-switch key (see CoopShipSwitchKey), and
+            // binding it twice meant the player's switch press only ever braked his hull.
             if (safeKeyDown(Keyboard.KEY_A) || safeKeyDown(Keyboard.KEY_LEFT)) {
                 mask |= strafeHeld ? CoopCombatNetCodec.CMD_STRAFE_LEFT : CoopCombatNetCodec.CMD_TURN_LEFT;
             }
@@ -317,10 +358,122 @@ public final class CoopCombatInputCapture {
             }
         }
 
+        if (switchDelta != 0) {
+            // One line per press: the next live report has to say whether the key reached the mod at
+            // all, before anyone blames the authority.
+            logSwitchPress(switchKey, switchDelta, shipNetId, switchSource, nowMillis);
+        }
+
         inputSeq++;
         PilotInput input = new PilotInput(battleId, inputSeq, shipNetId, mask,
                 worldX, worldY, selectedGroup, autofireMask);
         return new CaptureResult(input, switchDelta, pausePressed);
+    }
+
+    /**
+     * One line a second per press: which key asked, which way, and from which pass it was read.
+     * The 0.4.3 report ("I press X and nothing happens") had no log line anywhere on this path, so
+     * the only evidence was the absence of a switch on the other side.
+     */
+    private void logSwitchPress(int key, int delta, int shipNetId, String source, long nowMillis) {
+        if (nowMillis - lastSwitchPressLogAtMillis < SWITCH_PRESS_LOG_INTERVAL_MILLIS) {
+            return;
+        }
+        lastSwitchPressLogAtMillis = nowMillis;
+        CoopLog.info(CoopCombatInputCapture.class, "Coop pilot switch: ["
+                + CoopShipSwitchKey.nameOf(key) + "] asks the authority for the "
+                + CoopShipSwitchKey.describe(delta) + " own ship (delta=" + delta
+                + ", seat netId=" + shipNetId + ", seen in the " + source + ")");
+    }
+
+    /**
+     * Queues a switch press the pre-core pass saw. The queue is what makes the key independent of
+     * the frame's event list: {@code processInputPreCoreControls} is called with the real events
+     * before Starsector's own controls consume them, and that pass also runs for an observer (whose
+     * camera steps with the same key).
+     */
+    private void noteSwitchKeyPresses(List<InputEventAPI> events) {
+        for (InputEventAPI ev : events) {
+            if (ev == null) {
+                continue;
+            }
+            int key;
+            try {
+                if (ev.isConsumed() || !ev.isKeyDownEvent()) {
+                    continue;
+                }
+                key = ev.getEventValue();
+            } catch (RuntimeException | LinkageError ignored) {
+                continue; // an event we cannot read is not a press
+            }
+            int delta = CoopShipSwitchKey.deltaForKey(key);
+            if (delta == 0) {
+                continue;
+            }
+            // A human presses one switch key at a time; the last one this frame is the request.
+            queuedSwitchDelta = delta;
+            queuedSwitchKey = key;
+        }
+    }
+
+    /**
+     * The press the pre-core pass queued, as ±1, or 0 when there is none. Consuming it here is what
+     * keeps one press from also being counted by the event loop and the polling edge.
+     *
+     * <p>No timestamp is involved on purpose: {@code processInputPreCoreControls} and the frame's
+     * {@code advance} belong to the same frame, so the queue holds at most the press of the frame in
+     * progress. A press made while the battle is paused waits for the first frame after it, which is
+     * what the player asked for.
+     */
+    public int takeSwitchKeyPress() {
+        int delta = queuedSwitchDelta;
+        if (delta == 0) {
+            return 0;
+        }
+        queuedSwitchDelta = 0;
+        return delta > 0 ? CoopShipSwitchKey.NEXT : CoopShipSwitchKey.PREVIOUS;
+    }
+
+    /** The key behind the last press, for the log line that names it. */
+    public int lastSwitchKey() {
+        return queuedSwitchKey;
+    }
+
+    /**
+     * Polling edges for all four switch keys, one delta per frame. The latches advance every call
+     * whether or not the delta is used, so a press is never counted twice and a held key never
+     * repeats.
+     */
+    private int pollSwitchKeys() {
+        int delta = 0;
+        boolean x = safeKeyDown(Keyboard.KEY_X);
+        if (x && !prevXDown) {
+            delta = CoopShipSwitchKey.NEXT;
+            polledSwitchKey = Keyboard.KEY_X;
+        }
+        prevXDown = x;
+
+        boolean f8 = safeKeyDown(Keyboard.KEY_F8);
+        if (f8 && !prevF8Down && delta == 0) {
+            delta = CoopShipSwitchKey.NEXT;
+            polledSwitchKey = Keyboard.KEY_F8;
+        }
+        prevF8Down = f8;
+
+        boolean next = safeKeyDown(Keyboard.KEY_RBRACKET);
+        if (next && !prevBracketNextDown && delta == 0) {
+            delta = CoopShipSwitchKey.NEXT;
+            polledSwitchKey = Keyboard.KEY_RBRACKET;
+        }
+        prevBracketNextDown = next;
+
+        boolean previous = safeKeyDown(Keyboard.KEY_LBRACKET);
+        if (previous && !prevBracketPrevDown && delta == 0) {
+            delta = CoopShipSwitchKey.PREVIOUS;
+            polledSwitchKey = Keyboard.KEY_LBRACKET;
+        }
+        prevBracketPrevDown = previous;
+        return delta;
     }
 
     /**

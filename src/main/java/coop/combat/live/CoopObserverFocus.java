@@ -30,6 +30,13 @@ final class CoopObserverFocus {
      * with {@link CoopCombatNetCodec.ShipSpawn#ownerPlayerId()}, so a client that finds its own id
      * there follows exactly its fleet. When no spawn carries it (a 1:1 authority leaves the field
      * empty), the fallback is team 0, which is where every mirror fleet joins the host's battle.
+     *
+     * <p>A third tier exists because the first two can both come up empty in a real arena: an
+     * observer whose mirror hulls were never matched carries no owner tag, and a battle can stream
+     * only the other side's ships (a wrecking yard, a fight the ally arrived late to). With nothing
+     * of its own and nothing on team 0 the camera would be stuck on the wide shot forever, so the
+     * last resort is every hull in the arena: the observer asked to look around, and the wide shot
+     * is already "everything". The tiers are exclusive — a non-empty own fleet is never widened.
      */
     static int[] ownNetIds(String localPlayerId, Map<Integer, String> ownerByNetId,
                            Map<Integer, Integer> teamByNetId) {
@@ -50,7 +57,23 @@ final class CoopObserverFocus {
                 }
             }
         }
+        if (mine.isEmpty()) {
+            addAllNetIds(mine, ownerByNetId);
+            addAllNetIds(mine, teamByNetId);
+        }
         return toArray(mine);
+    }
+
+    /** Every known hull, whoever owns it: the observer's last-resort fleet. */
+    private static void addAllNetIds(TreeSet<Integer> into, Map<Integer, ?> byNetId) {
+        if (byNetId == null) {
+            return;
+        }
+        for (Integer netId : byNetId.keySet()) {
+            if (netId != null && netId > OVERVIEW) {
+                into.add(netId);
+            }
+        }
     }
 
     /**
@@ -118,6 +141,35 @@ final class CoopObserverFocus {
      */
     static int focusAfterLoss(int lostNetId, int[] order) {
         return nextFocusNetId(lostNetId, order);
+    }
+
+    /**
+     * One press of a switch key: {@code +1} walks forward exactly like {@link #nextFocusNetId},
+     * {@code -1} walks back, so the observer can undo an overshoot instead of going all the way
+     * round. Backwards from the overview lands on the last hull (the widest shot steps into the
+     * fleet), and backwards from the first hull returns to the overview.
+     */
+    static int stepFocusNetId(int currentNetId, int[] order, int delta) {
+        if (order == null || order.length == 0) {
+            return OVERVIEW;
+        }
+        if (delta >= 0) {
+            return nextFocusNetId(currentNetId, order);
+        }
+        int at = indexOf(currentNetId, order);
+        if (at < 0) {
+            return order[order.length - 1];
+        }
+        return at == 0 ? OVERVIEW : order[at - 1];
+    }
+
+    /**
+     * The step one press of {@code key} means for the camera. The mapping is shared with the pilot's
+     * ship switch ({@link CoopShipSwitchKey}) on purpose: the same three keys do the same thing in
+     * both modes, and a player who learned one has learned the other.
+     */
+    static int deltaForKey(int key) {
+        return CoopShipSwitchKey.deltaForKey(key);
     }
 
     /**

@@ -37,6 +37,7 @@ import org.lwjgl.util.vector.Vector2f;
 import java.awt.Color;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -1019,49 +1020,180 @@ public final class CoopLiveCombatAuthority {
      * Moves ONE client's seat to the next alive hull it owns. {@code requestedBy} is the client that
      * pressed the switch key; blank keeps the pre-R5 meaning of "the partner". A ship that belongs
      * to another client is never a candidate.
+     *
+     * <p>Three things used to make this a silent no-op, and all three are addressed here:
+     * <ul>
+     *   <li><b>No owned hull was ever matched</b> (the mirror fleet deployed without member ids, so
+     *       {@code ownedShipNetIdsByPlayer} stayed empty). The request now falls back to the allied
+     *       hulls of the same side — never the host's own ship and never a hull another client
+     *       flies — so "take another allied ship" works even then.</li>
+     *   <li><b>One own hull.</b> A cycle of one is the same ship, so the ring is widened with the
+     *       allied hulls instead of doing nothing.</li>
+     *   <li><b>Every refusal was silent.</b> Each outcome now says which hull was asked for, which
+     *       hull was given, and why nothing moved.</li>
+     * </ul>
      */
     private void handlePilotSwitch(String battleId, String requestedBy, int deltaOrTarget, int mode) {
         String playerId = requestedBy == null || requestedBy.isBlank()
                 ? session.partnerPlayerId() : requestedBy.trim();
         // An observer has no cockpit to switch away from; a stray request is not a seat change.
         if (session.isObserverPlayer(playerId)) {
+            CoopLog.info(CoopLiveCombatAuthority.class, "Coop live combat: pilot switch refused for"
+                    + " observer " + playerId + " - an observer's fleet is flown by the AI");
             return;
         }
         Set<String> clients = session.clients();
         if (!clients.isEmpty() && !clients.contains(playerId)) {
+            CoopLog.info(CoopLiveCombatAuthority.class, "Coop live combat: pilot switch refused for "
+                    + (playerId.isEmpty() ? "an unnamed sender" : playerId)
+                    + " - not a client of this battle (" + clients + ")");
             return;
         }
-        List<Integer> alive = new ArrayList<>();
-        Set<Integer> owned = ownedShipNetIdsByPlayer.get(playerId);
-        if (owned != null) {
-            for (int nid : owned) {
-                ShipAPI s = netIdToShip.get(nid);
-                if (s != null && s.isAlive() && !s.isHulk() && !s.isFighter()) {
-                    alive.add(nid);
+
+        List<Integer> own = aliveOwnHulls(playerId);
+        List<Integer> ring = new ArrayList<>(own);
+        boolean allied = false;
+        if (ring.size() < 2) {
+            for (int netId : alliedHulls(playerId)) {
+                if (!ring.contains(netId)) {
+                    ring.add(netId);
+                    allied = true;
                 }
             }
+            Collections.sort(ring);
         }
-        if (alive.isEmpty()) {
+        if (ring.isEmpty()) {
+            CoopLog.info(CoopLiveCombatAuthority.class, "Coop live combat: pilot switch requested by "
+                    + playerLabel(playerId) + " but there is no hull to move to (own=" + own
+                    + ", no allied hull on this side either)");
             return;
         }
+
         int currentNetId = seatNetIdOf(playerId);
-        int idx = alive.indexOf(currentNetId);
-        int nextIdx;
+        int idx = ring.indexOf(currentNetId);
         // mode 1 = the client pressed a switch key (value is a delta); mode 0 = absolute netId.
         // Guessing from the value collided with netId 1, which is handed out first in every battle.
         boolean delta = mode == 1;
+        int nextIdx;
         if (delta && (deltaOrTarget == 1 || deltaOrTarget == -1)) {
-            nextIdx = idx < 0 ? 0 : Math.floorMod(idx + deltaOrTarget, alive.size());
-        } else if (!delta && alive.contains(deltaOrTarget)) {
-            nextIdx = alive.indexOf(deltaOrTarget);
+            nextIdx = idx < 0
+                    ? (deltaOrTarget > 0 ? 0 : ring.size() - 1)
+                    : Math.floorMod(idx + deltaOrTarget, ring.size());
+        } else if (!delta && ring.contains(deltaOrTarget)) {
+            nextIdx = ring.indexOf(deltaOrTarget);
         } else {
             nextIdx = 0;
         }
-        int nextNetId = alive.get(nextIdx);
+        int nextNetId = ring.get(nextIdx);
+        if (nextNetId == currentNetId && currentNetId > 0) {
+            // A ring of one (or a request that lands back on the current hull): say so instead of
+            // re-announcing the same seat, which used to look like a switch that did nothing.
+            CoopLog.info(CoopLiveCombatAuthority.class, "Coop live combat: pilot switch for "
+                    + playerLabel(playerId) + " found no other hull to move to (the only candidate"
+                    + " is netId=" + currentNetId + ", own=" + own.size()
+                    + ", ring=" + ring.size() + ")");
+            return;
+        }
         ShipAPI nextShip = netIdToShip.get(nextNetId);
-        if (nextShip != null) {
-            attachRemotePilot(playerId, nextShip, nextNetId);
-            sendPilotSwitch(battleId, playerId, nextNetId, nextShip.getName());
+        if (nextShip == null) {
+            CoopLog.info(CoopLiveCombatAuthority.class, "Coop live combat: pilot switch for "
+                    + playerLabel(playerId) + " picked netId=" + nextNetId
+                    + " but that hull is no longer in the engine");
+            return;
+        }
+        attachRemotePilot(playerId, nextShip, nextNetId);
+        if (seatNetIdOf(playerId) != nextNetId) {
+            // attachRemotePilot refuses the host's own hull and an observer; say so instead of
+            // letting the client wait for a switch that will never come.
+            CoopLog.info(CoopLiveCombatAuthority.class, "Coop live combat: pilot switch for "
+                    + playerLabel(playerId) + " to netId=" + nextNetId + " (" + safeShipName(nextShip)
+                    + ") was refused - the authority did not hand that hull over"
+                    + " (the host is flying it, or the client is an observer)");
+            return;
+        }
+        CoopLog.info(CoopLiveCombatAuthority.class, "Coop live combat: pilot switch " + playerLabel(playerId)
+                + " netId=" + currentNetId + " -> " + nextNetId + " (" + safeShipName(nextShip) + ")"
+                + (allied ? " from the allied hulls of this side" : "")
+                + " of " + ring.size() + " candidate hull(s)"
+                + (delta ? " on delta=" + deltaOrTarget : " on absolute netId=" + deltaOrTarget));
+        sendPilotSwitch(battleId, playerId, nextNetId, nextShip.getName());
+    }
+
+    /** {@code playerId} for a log line, without printing an empty string as nothing. */
+    private static String playerLabel(String playerId) {
+        return playerId == null || playerId.isEmpty() ? "an unnamed client" : playerId;
+    }
+
+    /** The hulls one client owns that are still fighting, ascending so the cycle is deterministic. */
+    private List<Integer> aliveOwnHulls(String playerId) {
+        Set<Integer> candidates = new LinkedHashSet<>();
+        Set<Integer> mine = ownedShipNetIdsByPlayer.get(playerId);
+        if (mine != null) {
+            candidates.addAll(mine);
+        }
+        // The session keeps the same set from the discovery path; unioning both means a hull recorded
+        // by either side is never invisible to a switch.
+        candidates.addAll(session.ownedShipNetIds(playerId));
+        List<Integer> alive = new ArrayList<>();
+        for (int netId : candidates) {
+            ShipAPI ship = netIdToShip.get(netId);
+            if (isFlying(ship)) {
+                alive.add(netId);
+            }
+        }
+        Collections.sort(alive);
+        return alive;
+    }
+
+    /**
+     * The allied hulls a client may take when its own fleet cannot give it a second ship: same side
+     * as the mirror fleets (team 0), never a fighter, never a hull another client is seated in, and
+     * never the hull the host itself is flying.
+     */
+    private List<Integer> alliedHulls(String playerId) {
+        Set<Integer> taken = new LinkedHashSet<>();
+        for (PilotSeat seat : seatsByPlayer.values()) {
+            if (seat.playerId != null && !seat.playerId.equals(playerId)) {
+                taken.add(seat.netId);
+            }
+        }
+        // Another client's fleet is not "allied hulls": a mirror hull of the other pilot is still
+        // that pilot's ship, seated or not, and handing it over would take a fleet from its owner.
+        for (Map.Entry<String, Set<Integer>> entry : ownedShipNetIdsByPlayer.entrySet()) {
+            if (entry.getKey() != null && !entry.getKey().equals(playerId) && entry.getValue() != null) {
+                taken.addAll(entry.getValue());
+            }
+        }
+        ShipAPI localShip = localPlayerShip();
+        Integer localNetId = localShip == null ? null : shipToNetId.get(localShip);
+        List<Integer> out = new ArrayList<>();
+        for (Map.Entry<Integer, ShipAPI> entry : new ArrayList<>(netIdToShip.entrySet())) {
+            int netId = entry.getKey() == null ? 0 : entry.getKey();
+            ShipAPI ship = entry.getValue();
+            if (netId <= 0 || !isFlying(ship) || safeOwner(ship) != 0 || safeIsFighter(ship)) {
+                continue;
+            }
+            if (taken.contains(netId)) {
+                continue;
+            }
+            if (localNetId != null && localNetId == netId) {
+                continue;
+            }
+            out.add(netId);
+        }
+        Collections.sort(out);
+        return out;
+    }
+
+    /** Alive, not a wreck, not a fighter: a hull somebody can actually fly. */
+    private static boolean isFlying(ShipAPI ship) {
+        if (ship == null) {
+            return false;
+        }
+        try {
+            return ship.isAlive() && !ship.isHulk() && !ship.isFighter();
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
         }
     }
 

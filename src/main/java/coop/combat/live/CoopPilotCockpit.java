@@ -87,9 +87,9 @@ public final class CoopPilotCockpit {
         return CoopUiLang.tr(
                 "LIVE CO-OP | Ship: " + name
                         + " | No command points here - the host commands this battle"
-                        + " | [F8] Switch ship | [Space] Pause" + suffix,
+                        + " | [X] Switch ship ([F8] works too) | [Space] Pause" + suffix,
                 "КООП БОЙ | Корабль: " + name
                         + " | Очков командования здесь нет — боем командует хост"
-                        + " | [F8] Сменить корабль | [Space] Пауза" + suffix);
+                        + " | [X] Сменить корабль (можно [F8]) | [Space] Пауза" + suffix);
     }
 }
