@@ -177,6 +177,14 @@
 	# all|important|minimal | applies: immediately | Phase 20.6
 	"coop.feedVerbosity":"all",
 
+	# Which of your partner's mirrored hulls go into a battle with you. combat (default) deploys the
+	# warships and leaves the civilian hulls - freighters, tankers, the Atlas/Prometheus class - in
+	# their campaign fleet; all deploys the whole fleet minus mothballed hulls, which is what earlier
+	# builds did. Local to this install: nothing about it is sent to your partner, and it is read when
+	# the ally fleet is deployed, so a change shows up in the next battle.
+	# combat|all | applies: immediately | Ally battle
+	"coop.allyDeployShips":"combat",
+
 	# Colour used for your partner's presence marker. Empty is the built-in cyan preset; accepts
 	# named presets (cyan, green, gold, orange, magenta, white, blue, red) or hex #RRGGBB.
 	# text | applies: immediately | Phase 8

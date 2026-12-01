@@ -261,6 +261,15 @@ public final class CoopOptionsRegistry {
     public static final String HUD_DISABLE = "coop.hud.disable";
     public static final String HUD_CORNER = "coop.hudCorner";
     public static final String FEED_VERBOSITY = "coop.feedVerbosity";
+    /**
+     * Which of the partner's mirrored hulls go into a battle with you: {@code combat} (default)
+     * deploys the warships and leaves the {@code FleetMemberAPI.isCivilian()} hulls - freighters,
+     * tankers, the Atlas/Prometheus class - in their campaign fleet, {@code all} sends the whole
+     * fleet minus mothballed hulls, which is what the ally-join path did before this option. Local
+     * to this install and read on each deployment, so nothing about it is synced. See
+     * {@code coop.combat.CoopAllyDeployFilter}.
+     */
+    public static final String ALLY_DEPLOY_SHIPS = "coop.allyDeployShips";
     public static final String PARTNER_COLOR = "coop.partnerColor";
     public static final String MARK_KEY = "coop.markKey";
 
@@ -400,6 +409,13 @@ public final class CoopOptionsRegistry {
                 List.of("all", "important", "minimal"), "Phase 20.6", "immediately", ApplyBoundary.IMMEDIATE,
                 "How much of the coop event feed is shown: all, important (battles/credits/chat),"
                         + " or minimal (critical warnings/disconnects only)."));
+        options.add(enumOption(ALLY_DEPLOY_SHIPS, Tier.CLIENT, "combat", List.of("combat", "all"),
+                "Ally battle", "immediately", ApplyBoundary.IMMEDIATE,
+                "Which of your partner's mirrored hulls go into a battle with you: combat (default)"
+                        + " deploys the warships and leaves the civilian hulls - freighters, tankers,"
+                        + " the Atlas/Prometheus class - in their campaign fleet, all deploys the"
+                        + " whole fleet minus mothballed hulls. Local to this install: read when the"
+                        + " ally fleet is deployed, so a change shows up in the next battle."));
         options.add(stringOption(PARTNER_COLOR, Tier.CLIENT, "", true, "Phase 8", "immediately", ApplyBoundary.IMMEDIATE,
                 "Optional partner marker colour: cyan, green, amber, magenta, blue, orange, red,"
                         + " white, or #RRGGBB hex (empty = player faction default)."));

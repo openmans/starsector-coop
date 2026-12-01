@@ -324,7 +324,8 @@ class CoopOptionsViewTest {
         Set<String> keys = new HashSet<>(CoopOptionsView.resetKeys());
 
         assertEquals(Set.of(CoopOptionsRegistry.HUD_DISABLE, CoopOptionsRegistry.HUD_CORNER,
-                CoopOptionsRegistry.FEED_VERBOSITY, CoopOptionsRegistry.PARTNER_COLOR,
+                CoopOptionsRegistry.FEED_VERBOSITY, CoopOptionsRegistry.ALLY_DEPLOY_SHIPS,
+                CoopOptionsRegistry.PARTNER_COLOR,
                 CoopOptionsRegistry.MARK_KEY, CoopOptionsRegistry.CHAT_KEY), keys);
         for (CoopOptionsRegistry.Option option
                 : CoopOptionsRegistry.byTier(CoopOptionsRegistry.Tier.LAUNCH)) {

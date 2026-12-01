@@ -13,6 +13,7 @@ import com.fs.starfarer.api.combat.CombatEngineAPI;
 import com.fs.starfarer.api.combat.ShipAPI;
 import com.fs.starfarer.api.fleet.FleetGoal;
 import com.fs.starfarer.api.fleet.FleetMemberAPI;
+import coop.config.CoopOptionsRegistry;
 import coop.fleet.CoopFleetSnapshot;
 import coop.fleet.CoopFleetSnapshotFactory;
 import coop.fleet.CoopMirrorTags;
@@ -333,11 +334,13 @@ public final class CoopBattleBridge {
     public static void clearPartnerMirrorFleet() {
         partnerMirrorMemberIdsByPlayer = java.util.Map.of();
         deployedMirrorMemberIds = java.util.Set.of();
+        skippedMirrorMemberIds = java.util.Set.of();
     }
 
     /** Forgets which mirror hulls this process has already spawned; a new battle deploys afresh. */
     public static void resetMirrorDeployLatch() {
         deployedMirrorMemberIds = java.util.Set.of();
+        skippedMirrorMemberIds = java.util.Set.of();
     }
 
     /** Forgets one player's mirror membership, e.g. when that guest leaves the session mid-battle. */
@@ -502,6 +505,16 @@ public final class CoopBattleBridge {
     private static volatile java.util.Set<String> deployedMirrorMemberIds = java.util.Set.of();
 
     /**
+     * Mirror member ids this battle has deliberately left in the partner's campaign fleet, i.e.
+     * civilian hulls (freighters, tankers) when {@code coop.allyDeployShips=combat}. They are not
+     * spawned and never will be in this battle, so the deploy loop must not count them as work to
+     * do: without this latch every retry would walk the same freighter again and log about it.
+     * Cleared with {@link #deployedMirrorMemberIds} when the battle ends, so the next battle reads
+     * the option afresh.
+     */
+    private static volatile java.util.Set<String> skippedMirrorMemberIds = java.util.Set.of();
+
+    /**
      * The id a {@link com.fs.starfarer.api.combat.ShipAPI} was spawned from.
      *
      * <p>{@code getFleetMemberId()} is the direct answer and the one the stream carries, but it is
@@ -632,13 +645,32 @@ public final class CoopBattleBridge {
      * fleets are what the old hot-deploy used and still covers a mirror whose members were never
      * added to the reserves.
      *
+     * <p>Not every member is spawned: a mothballed hull is skipped, and so is a civilian one
+     * (freighter, tanker, {@link FleetMemberAPI#isCivilian()}) unless
+     * {@code coop.allyDeployShips=all}. A skipped hull stays in the partner's campaign fleet, is
+     * latched so this loop never revisits it in this battle, and is reported in one INFO line when
+     * it is filtered.
+     *
      * @return how many ships were actually spawned (0 when nothing was missing or nothing could be
      *         spawned); logs one INFO line with the count when it deployed something
      */
     public static int deployPartnerMirrorIfMissing(CombatEngineAPI engine, String playerId) {
+        return deployPartnerMirrorIfMissing(engine, playerId, CoopAllyDeployFilter.configuredMode());
+    }
+
+    /**
+     * {@link #deployPartnerMirrorIfMissing(CombatEngineAPI, String)} with the deployment mode handed
+     * in: {@link CoopAllyDeployFilter.Mode#COMBAT} keeps the partner's civilian hulls (freighters,
+     * tankers) in their campaign fleet, {@link CoopAllyDeployFilter.Mode#ALL} deploys the whole
+     * fleet. Package-private so the tests can drive both modes without a settings stack.
+     */
+    static int deployPartnerMirrorIfMissing(CombatEngineAPI engine, String playerId,
+                                            CoopAllyDeployFilter.Mode mode) {
         if (engine == null) {
             return 0;
         }
+        CoopAllyDeployFilter.Mode effectiveMode =
+                mode == null ? CoopAllyDeployFilter.Mode.COMBAT : mode;
         java.util.Set<String> missing = missingPartnerMirrorMemberIds(engine, playerId);
         if (missing.isEmpty()) {
             return 0;
@@ -646,6 +678,11 @@ public final class CoopBattleBridge {
         // Never spawn the same member twice in one battle, even if the engine cannot name the hull
         // back to us on the next pass.
         missing.removeAll(deployedMirrorMemberIds);
+        // Hulls this battle has already decided to leave in the campaign (civilian in COMBAT mode).
+        // They stay "missing" by the strict definition, so the pump's retry keeps seeing work to do
+        // and calls back once a second; this set is what turns each of those calls into a no-op
+        // instead of a respawn and a repeated log line.
+        missing.removeAll(skippedMirrorMemberIds);
         if (missing.isEmpty()) {
             return 0;
         }
@@ -668,11 +705,22 @@ public final class CoopBattleBridge {
                 // default geometry
             }
             float spawnY = -(mapHeight * 0.42f);
+            int civiliansLeft = 0;
             for (FleetMemberAPI member : candidates.values()) {
                 if (deployed >= MAX_MIRROR_DEPLOY_PER_CALL) {
                     break;
                 }
                 if (safeMothballed(member)) {
+                    continue;
+                }
+                if (CoopAllyDeployFilter.keepsCivilianHulls(effectiveMode)
+                        && CoopAllyDeployFilter.isCivilian(member)) {
+                    // A freighter or tanker: the partner still owns it, it just does not fly into
+                    // someone else's battle. Count only the hulls the latch actually took, so a
+                    // member whose id cannot be read cannot turn this into a per-second log line.
+                    if (markSkipped(memberIdOf(member))) {
+                        civiliansLeft++;
+                    }
                     continue;
                 }
                 float spawnX = (deployed - 2) * 320f;
@@ -687,6 +735,12 @@ public final class CoopBattleBridge {
                     markDeployed(memberIdOf(member));
                     deployed++;
                 }
+            }
+            if (civiliansLeft > 0) {
+                CoopLog.info(CoopBattleBridge.class, "Coop live combat: left " + civiliansLeft
+                        + " civilian ship(s) of " + describePlayer(playerId) + "'s mirror in the"
+                        + " campaign (" + CoopOptionsRegistry.ALLY_DEPLOY_SHIPS + "="
+                        + effectiveMode.optionValue() + ")");
             }
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopBattleBridge.class,
@@ -717,6 +771,25 @@ public final class CoopBattleBridge {
         if (next.add(memberId)) {
             deployedMirrorMemberIds = java.util.Collections.unmodifiableSet(next);
         }
+    }
+
+    /**
+     * Remembers one mirror hull this battle is leaving in the campaign, copy-on-write like
+     * {@link #markDeployed(String)}.
+     *
+     * @return true when the hull was not latched before, i.e. this call is what put it out of the
+     *         deploy loop - the caller counts those to log the filter result exactly once per hull
+     */
+    private static boolean markSkipped(String memberId) {
+        if (memberId == null || memberId.isBlank()) {
+            return false;
+        }
+        java.util.Set<String> next = new LinkedHashSet<>(skippedMirrorMemberIds);
+        if (!next.add(memberId)) {
+            return false;
+        }
+        skippedMirrorMemberIds = java.util.Collections.unmodifiableSet(next);
+        return true;
     }
 
     private static boolean safeMothballed(FleetMemberAPI member) {
