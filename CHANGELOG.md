@@ -1,6 +1,25 @@
 # Changelog
 
-## Unreleased — a chat that stays out of the way, a PING button that clicks
+## 0.4.0 — an ally that brings only its warships, a camera that follows yours
+
+**Ally fleet composition.** When a partner joins a battle as an AI ally, only their warships deploy:
+freighters, tankers and other civilian hulls stay in their campaign fleet instead of drifting into the
+line of fire as free kills. The old behaviour is one option away — `coop.allyDeployShips` (`combat`
+by default, `all` for the whole fleet) on the options page. The rule lives in `CoopAllyDeployFilter`,
+and the "joined your battle (N ships)" line counts the ships that actually deploy.
+
+**Observer camera.** Watching a partner's battle no longer means a camera glued to the centre of mass.
+F8 (or `]`) cycles through your own hulls: the camera follows the chosen ship, the HUD names it and its
+place in the cycle, and one press past the last hull returns to the overview. A hull that dies hands the
+camera to the next one instead of staying on a wreck.
+
+**Live-combat ship sync.** A battle that sent its spawns before the guest had a seat used to lose them:
+the second `COMBAT_INIT` of the same battle (the moment the authority seats the guest) wiped the queued
+`COMBAT_SPAWN` frames, so ships that were already streaming never appeared — 13 of 35 in the battle that
+reported it, the pilot's own hull among them. A repeated INIT for the same battle now keeps the queues,
+never takes back a seat, and the authority replays every spawn the battle has already announced to the
+guest it just seated. The diagnostic line that printed a hard-coded `initialPilotNetId=0` now prints the
+real seat.
 
 **Chat.** Collapsed, the co-op chat window is no longer drawn at all — no title bar, no unread count,
 no panel. F8 is the whole entry point: it opens the expanded window, Esc or F8 collapses it back to
