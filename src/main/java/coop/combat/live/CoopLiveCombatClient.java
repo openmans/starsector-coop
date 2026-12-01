@@ -45,6 +45,7 @@ import coop.combat.live.CoopCombatNetCodec.SlotWeapon;
 import coop.net.CoopMessages;
 import coop.ui.CoopUiLang;
 import coop.util.CoopLog;
+import org.lwjgl.input.Keyboard;
 import org.lwjgl.util.vector.Vector2f;
 
 import java.awt.Color;
@@ -70,6 +71,8 @@ public final class CoopLiveCombatClient {
     private static final String HUD_STATUS_KEY = "coop_live_combat_status";
     /** Observer camera: zoomed out enough to read the whole fight without a pilot ship to follow. */
     private static final float OBSERVER_VIEW_MULT = 0.6f;
+    /** Observer camera on a focused hull: vanilla zoom, so the ship reads like a cockpit view. */
+    private static final float OBSERVER_FOCUS_VIEW_MULT = 1f;
 
     private static final class ShipInterpTarget {
         float x, y, vx, vy, facing, angVel;
@@ -132,6 +135,17 @@ public final class CoopLiveCombatClient {
     private transient CombatEngineAPI currentEngine;
     /** NetIds already shown dying, so a repeated DEAD/HULK sample cannot re-explode a wreck. */
     private final Set<Integer> deathVisualApplied = new HashSet<>();
+    /**
+     * Ownership of every streamed hull, straight from {@code ShipSpawn}: the observer camera follows
+     * the player's own ships and nothing else. Kept for the whole battle (a netId is never reused),
+     * so a hull that dies still answers "whose was it" instead of flipping the fallback on.
+     */
+    private final Map<Integer, String> ownerPlayerIdByNetId = new HashMap<>();
+    private final Map<Integer, Integer> teamByNetId = new HashMap<>();
+    /** Observer camera: the own hull it follows; {@link CoopObserverFocus#OVERVIEW} = wide shot. */
+    private int observerFocusNetId = CoopObserverFocus.OVERVIEW;
+    /** Edge latch for the observer's focus key, polled as a backstop for events the game ate. */
+    private boolean prevObserverFocusKeyDown;
     /** Ghost culls this battle: proves in a log that vanished ships are removed, not just hidden. */
     private int removedShipCount;
     private int reportedRemovedShipCount;
@@ -233,9 +247,9 @@ public final class CoopLiveCombatClient {
             ShipAPI piloted = observer ? null : shipsByNetId.get(session.pilotedShipNetId());
             if (observer) {
                 // No pilot seat exists, so vanilla has no ship to follow. Drive the viewport
-                // ourselves and keep it on the centre of the fight: an observer watches, and the
-                // whole arena stays readable.
-                applyObserverCamera(engine);
+                // ourselves: the wide shot by default, or one of the observer's own hulls when the
+                // focus key picked one.
+                applyObserverCamera(engine, events);
             } else if (piloted != null && engine.getPlayerShip() != piloted) {
                 try {
                     engine.setPlayerShipExternal(piloted);
@@ -302,6 +316,10 @@ public final class CoopLiveCombatClient {
         lastBeamTickSeq = -1;
         shipsByNetId.clear();
         interpTargets.clear();
+        ownerPlayerIdByNetId.clear();
+        teamByNetId.clear();
+        observerFocusNetId = CoopObserverFocus.OVERVIEW;
+        prevObserverFocusKeyDown = false;
         projectilesById.clear();
         deathVisualApplied.clear();
         currentEngine = null;
@@ -347,8 +365,10 @@ public final class CoopLiveCombatClient {
             String notice;
             if (session.isObserverClient()) {
                 notice = coop.ui.CoopUiLang.tr(
-                        "Observer: you are watching the battle. Your fleet is fighting under AI command.",
-                        "Наблюдатель: ты смотришь бой. Твоим флотом командует ИИ.");
+                        "Observer: you are watching the battle. Your fleet is fighting under AI command."
+                                + " [F8] switches the camera between your ships.",
+                        "Наблюдатель: ты смотришь бой. Твоим флотом командует ИИ."
+                                + " [F8] переключает камеру между твоими кораблями.");
             } else {
                 notice = coop.ui.CoopUiLang.tr(
                         "Live co-op battle: you fly your own ship. There are no command points here -"
@@ -518,6 +538,8 @@ public final class CoopLiveCombatClient {
             }
             configurePuppetShip(spawned, sp);
             shipsByNetId.put(sp.netId(), spawned);
+            ownerPlayerIdByNetId.put(sp.netId(), sp.ownerPlayerId());
+            teamByNetId.put(sp.netId(), sp.owner());
             if (!firstSpawnLogged) {
                 firstSpawnLogged = true;
                 CoopLog.info(CoopLiveCombatClient.class, "Coop puppet arena: first streamed ship netId="
@@ -987,12 +1009,9 @@ public final class CoopLiveCombatClient {
     private void renderHudStatus(CombatEngineAPI engine, ShipAPI piloted) {
         try {
             if (session.isObserverClient()) {
-                String watching = CoopUiLang.tr(
-                        "Observer: watching the battle",
-                        "Наблюдатель: ты смотришь бой");
                 engine.maintainStatusForPlayerShip(HUD_STATUS_KEY, null,
                         CoopUiLang.tr("Co-op Live Combat", "Кооперативный бой"),
-                        watching, false);
+                        observerStatusLine(), false);
                 return;
             }
             String shipLabel = piloted != null && piloted.getName() != null && !piloted.getName().isBlank()
@@ -1013,10 +1032,14 @@ public final class CoopLiveCombatClient {
 
     /**
      * Observer camera: vanilla follows {@code getPlayerShip()}, which is null here, so the viewport
-     * is put under external control and centred on the middle of the streamed ships every frame. With
-     * no ships yet the map centre is used, so the arena does not open looking at a corner.
+     * is put under external control. With no hull focused the centre is the middle of the streamed
+     * ships; with one it is that hull, followed frame by frame, so the observer watches the fight
+     * from the side of a ship it owns without steering it.
      */
-    private void applyObserverCamera(CombatEngineAPI engine) {
+    private void applyObserverCamera(CombatEngineAPI engine, List<InputEventAPI> events) {
+        // Focus first, so the HUD line and the camera agree even on a frame whose viewport refuses
+        // external control.
+        updateObserverFocus(events);
         try {
             ViewportAPI vp = engine.getViewport();
             if (vp == null) {
@@ -1024,42 +1047,164 @@ public final class CoopLiveCombatClient {
             }
             vp.setExternalControl(true);
             vp.setEverythingNearViewport(true);
-            vp.setCenter(centerOf(shipsByNetId.values(),
+            vp.setCenter(CoopObserverFocus.focusPoint(focusedLocation(), shipsByNetId.values(),
                     engine.getMapWidth() * 0.5f, engine.getMapHeight() * 0.5f));
-            vp.setViewMult(OBSERVER_VIEW_MULT);
+            vp.setViewMult(observerFocusNetId == CoopObserverFocus.OVERVIEW
+                    ? OBSERVER_VIEW_MULT : OBSERVER_FOCUS_VIEW_MULT);
         } catch (RuntimeException | LinkageError ignored) {
             // A viewport that refuses external control only costs the observer the follow camera.
         }
     }
 
     /**
-     * Middle of the live puppet ships, falling back to the map centre when nothing has streamed in
-     * yet. Package-private and pure so the observer camera can be checked without an engine.
+     * The observer's focus state, kept in one place:
+     * <ul>
+     *   <li>{@code F8} (or {@code ]} — an observer has both free, since nothing it presses is sent)
+     *       steps to the next own hull, and one step past the last hull is the overview again;</li>
+     *   <li>a focused hull that died or left the arena hands the camera to the next own hull, or to
+     *       the overview when none is left: the observer never sits on a wreck.</li>
+     * </ul>
+     * Nothing here is networked — an observer's fleet is flown by the authority's AI.
      */
-    static Vector2f centerOf(Collection<ShipAPI> ships, float fallbackX, float fallbackY) {
-        if (ships == null) {
-            return new Vector2f(fallbackX, fallbackY);
+    private void updateObserverFocus(List<InputEventAPI> events) {
+        int[] liveOwn = liveOwnNetIds();
+
+        int before = observerFocusNetId;
+        if (before != CoopObserverFocus.OVERVIEW && CoopObserverFocus.indexOf(before, liveOwn) < 0) {
+            observerFocusNetId = CoopObserverFocus.focusAfterLoss(before, liveOwn);
+            CoopLog.info(CoopLiveCombatClient.class, "Coop observer focus: hull netId=" + before
+                    + " is gone, camera moved to " + describeObserverFocus(observerFocusNetId)
+                    + " (" + liveOwn.length + " own hull(s) left)");
         }
-        float sumX = 0f;
-        float sumY = 0f;
-        int count = 0;
-        for (ShipAPI ship : ships) {
-            if (ship == null) {
-                continue;
-            }
-            try {
-                if (!ship.isAlive() || ship.isHulk() || ship.getLocation() == null) {
+
+        if (observerFocusKeyPressed(events)) {
+            observerFocusNetId = CoopObserverFocus.nextFocusNetId(observerFocusNetId, liveOwn);
+            CoopLog.info(CoopLiveCombatClient.class, "Coop observer focus: [F8] -> "
+                    + describeObserverFocus(observerFocusNetId)
+                    + " (" + liveOwn.length + " own hull(s) alive)");
+        }
+    }
+
+    /** One edge per press of the observer's focus key. */
+    private boolean observerFocusKeyPressed(List<InputEventAPI> events) {
+        boolean pressed = false;
+        if (events != null) {
+            for (InputEventAPI ev : events) {
+                if (ev == null) {
                     continue;
                 }
-                sumX += ship.getLocation().x;
-                sumY += ship.getLocation().y;
-                count++;
-            } catch (RuntimeException | LinkageError ignored) {
-                // A proxy or a ship mid-removal is not a reason to lose the camera.
+                try {
+                    if (!ev.isConsumed() && ev.isKeyDownEvent()
+                            && (ev.getEventValue() == Keyboard.KEY_F8
+                            || ev.getEventValue() == Keyboard.KEY_RBRACKET)) {
+                        pressed = true;
+                    }
+                } catch (RuntimeException | LinkageError ignored) {
+                    // An event we cannot read is not a press.
+                }
             }
         }
-        return count == 0 ? new Vector2f(fallbackX, fallbackY)
-                : new Vector2f(sumX / count, sumY / count);
+        // Polled backstop for a press Starsector consumed before our plugin saw the event.
+        boolean now = observerKeyDown(Keyboard.KEY_F8) || observerKeyDown(Keyboard.KEY_RBRACKET);
+        if (now && !prevObserverFocusKeyDown) {
+            pressed = true;
+        }
+        prevObserverFocusKeyDown = now;
+        return pressed;
+    }
+
+    private static boolean observerKeyDown(int key) {
+        try {
+            return Keyboard.isCreated() && Keyboard.isKeyDown(key);
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    /** Own hulls still in the arena, ascending: the order the focus cycle walks. */
+    private int[] liveOwnNetIds() {
+        int[] own = CoopObserverFocus.ownNetIds(
+                session.localPlayerId(), ownerPlayerIdByNetId, teamByNetId);
+        return CoopObserverFocus.liveOrder(own, netId -> isLivePuppet(shipsByNetId.get(netId)));
+    }
+
+    /** The focused hull's current location, or null when the focus is the overview or the hull is gone. */
+    private Vector2f focusedLocation() {
+        if (observerFocusNetId == CoopObserverFocus.OVERVIEW) {
+            return null;
+        }
+        ShipAPI ship = shipsByNetId.get(observerFocusNetId);
+        if (!isLivePuppet(ship)) {
+            return null;
+        }
+        try {
+            return new Vector2f(ship.getLocation());
+        } catch (RuntimeException | LinkageError ex) {
+            return null;
+        }
+    }
+
+    private static boolean isLivePuppet(ShipAPI ship) {
+        if (ship == null) {
+            return false;
+        }
+        try {
+            return ship.isAlive() && !ship.isHulk() && ship.getLocation() != null;
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    /**
+     * The observer's HUD line: the wide shot, or the hull the camera is on and its place in the
+     * cycle ("2/3"), so a key press always shows what it did.
+     */
+    private String observerStatusLine() {
+        if (observerFocusNetId == CoopObserverFocus.OVERVIEW) {
+            return CoopUiLang.tr(
+                    "Observer: watching the battle | [F8] Next own ship",
+                    "Наблюдатель: ты смотришь бой | [F8] Следующий свой корабль");
+        }
+        String name = shipNameOf(observerFocusNetId);
+        if (name.isEmpty()) {
+            name = "#" + observerFocusNetId;
+        }
+        int[] liveOwn = liveOwnNetIds();
+        int at = CoopObserverFocus.indexOf(observerFocusNetId, liveOwn);
+        String place = at < 0 ? "" : " (" + (at + 1) + "/" + liveOwn.length + ")";
+        return CoopUiLang.tr(
+                "Observer: camera on " + name + place + " | [F8] Next own ship",
+                "Наблюдатель: камера на «" + name + "»" + place + " | [F8] Следующий свой корабль");
+    }
+
+    private String shipNameOf(int netId) {
+        ShipAPI ship = shipsByNetId.get(netId);
+        if (ship == null) {
+            return "";
+        }
+        try {
+            String name = ship.getName();
+            return name == null ? "" : name.trim();
+        } catch (RuntimeException | LinkageError ex) {
+            return "";
+        }
+    }
+
+    private String describeObserverFocus(int netId) {
+        if (netId == CoopObserverFocus.OVERVIEW) {
+            return "overview";
+        }
+        String name = shipNameOf(netId);
+        return "netId=" + netId + (name.isEmpty() ? "" : " \"" + name + "\"");
+    }
+
+    /**
+     * Middle of the live puppet ships, falling back to the map centre when nothing has streamed in
+     * yet. The rule itself lives in {@link CoopObserverFocus} so the observer camera stays testable
+     * without an engine; this stays as the client's own seam.
+     */
+    static Vector2f centerOf(Collection<ShipAPI> ships, float fallbackX, float fallbackY) {
+        return CoopObserverFocus.centerOf(ships, fallbackX, fallbackY);
     }
 
     private static float lerpAngle(float from, float to, float t) {
