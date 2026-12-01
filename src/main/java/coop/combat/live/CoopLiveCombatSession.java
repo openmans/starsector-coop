@@ -325,9 +325,21 @@ public final class CoopLiveCombatSession {
         if (init == null || init.battleId().isEmpty()) {
             return;
         }
-        clearQueuesLocked();
+        // The authority sends a second INIT for the same battle when the first one went out before
+        // it had a hull of ours: that is a seat upgrade, not a new fight. Everything the client
+        // buffered in between - the COMBAT_SPAWN of every ship already in the arena - belongs to the
+        // arena about to open, and the authority never repeats a spawn. Clearing the queues here is
+        // how 13 of 35 ships (the pilot's own among them) vanished from a battle that looked alive
+        // on the other side. Only a genuinely new battle may wipe them.
+        boolean sameBattle = role == Role.CLIENT && isSameBattleInit(this.battleId, init.battleId());
+        // An arena that is already running must not be re-armed by a repeat INIT: the pump consumes
+        // the launch latch every frame and would start a second battle on top of the live one.
+        boolean arenaAlreadyRunning = sameBattle && clientArenaActive;
+        if (!sameBattle) {
+            clearQueuesLocked();
+        }
         this.role = Role.CLIENT;
-        this.battleId = init.battleId();
+        this.battleId = init.battleId().trim();
         // A client has no clients of its own: the only remote participant is the authority, which
         // stays in partnerPlayerId. Leaving a stale authority-side roster here would make
         // clients() lie after a role flip in the same pump.
@@ -338,42 +350,67 @@ public final class CoopLiveCombatSession {
         // foreign PILOT_SWITCH apart from our own. An authority that sent no id leaves it empty,
         // and every event is then implicitly ours - the pre-R5 behaviour.
         this.localPlayerId = init.partnerPlayerId();
-        this.pendingClientInit = init;
         this.activeClientInit = init;
-        this.pilotedShipNetId = init.initialPilotNetId();
-        this.observerClientMode = init.observer();
-        // A seat of zero means the authority has no hull of ours in its engine. Opening the arena
-        // anyway hands the player a dummy flagship that is not combat-ready and refuses to be
-        // flown - the 2026-11-29 "ship is not ready for battle, and it will not let me steer"
-        // report. Wait for the late INIT that names a real seat instead; the authority sends one as
-        // soon as it can seat us, and if it never does the wait expires with a feed line rather
-        // than a broken battle.
-        //
-        // An OBSERVER is the one expected seat-less arena: there is no ship of ours to steer on
-        // purpose, and the whole point is watching the fight from a camera.
-        if (init.observer()) {
-            this.clientArenaLaunchRequested = true;
-            this.seatWaitSinceMillis = 0L;
-        } else if (init.initialPilotNetId() > 0) {
-            this.clientArenaLaunchRequested = true;
-            this.seatWaitSinceMillis = 0L;
-        } else {
-            this.clientArenaLaunchRequested = false;
-            if (this.seatWaitSinceMillis == 0L) {
-                this.seatWaitSinceMillis = System.currentTimeMillis();
-            }
+        // A repeat INIT that carries no seat (a retry of the seat-less first frame) must not take
+        // back the seat we already fly: only a real seat moves the seat.
+        int incomingSeat = init.initialPilotNetId();
+        if (incomingSeat > 0 || !sameBattle) {
+            this.pilotedShipNetId = incomingSeat;
         }
-        this.clientArenaActive = false;
-        this.remotePaused = false;
-        this.pausedByName = "";
+        this.observerClientMode = init.observer();
+        if (!arenaAlreadyRunning) {
+            this.pendingClientInit = init;
+            // A seat of zero means the authority has no hull of ours in its engine. Opening the arena
+            // anyway hands the player a dummy flagship that is not combat-ready and refuses to be
+            // flown - the 2026-11-29 "ship is not ready for battle, and it will not let me steer"
+            // report. Wait for the late INIT that names a real seat instead; the authority sends one
+            // as soon as it can seat us, and if it never does the wait expires with a feed line
+            // rather than a broken battle.
+            //
+            // An OBSERVER is the one expected seat-less arena: there is no ship of ours to steer on
+            // purpose, and the whole point is watching the fight from a camera.
+            if (init.observer() || this.pilotedShipNetId > 0) {
+                this.clientArenaLaunchRequested = true;
+                this.seatWaitSinceMillis = 0L;
+            } else {
+                this.clientArenaLaunchRequested = false;
+                if (this.seatWaitSinceMillis == 0L) {
+                    this.seatWaitSinceMillis = System.currentTimeMillis();
+                }
+            }
+            this.clientArenaActive = false;
+        }
+        if (!sameBattle) {
+            this.remotePaused = false;
+            this.pausedByName = "";
+        }
         // The seat number is the first thing to read in a log where the guest stayed an observer:
         // 0 means the authority had no hull of ours in its engine when it opened the arena.
         CoopLog.info(CoopLiveCombatSession.class, "COMBAT_INIT initialPilotNetId="
                 + init.initialPilotNetId() + " battle=" + init.battleId()
                 + " localPlayerId=" + (this.localPlayerId.isEmpty() ? "<unnamed>" : this.localPlayerId)
                 + " authority=" + (this.partnerPlayerId.isEmpty() ? "<unnamed>" : this.partnerPlayerId)
+                + (sameBattle ? " (seat upgrade: kept " + inboundSpawns.size() + " buffered spawn(s), "
+                        + inboundStates.size() + " state batch(es), seat=" + this.pilotedShipNetId + ")"
+                        : "")
                 + (init.observer() ? " (observer: the arena opens with no seat)"
-                : init.initialPilotNetId() > 0 ? "" : " (no seat: the arena will open as an observer)"));
+                : this.pilotedShipNetId > 0 ? "" : " (no seat: the arena will open as an observer)"));
+    }
+
+    /**
+     * True only when {@code incoming} names the battle this session is already in. A repeated INIT
+     * for that battle is a seat upgrade (the authority found a hull of ours after the seat-less
+     * first frame), and it must leave the buffered spawns and events alone: they are the ships of
+     * the arena it is about to open. An unknown current battle, an empty id, or a different id is
+     * a new battle and may clear them.
+     */
+    static boolean isSameBattleInit(String current, String incoming) {
+        if (current == null || incoming == null) {
+            return false;
+        }
+        String a = current.trim();
+        String b = incoming.trim();
+        return !a.isEmpty() && a.equals(b);
     }
 
     public synchronized CombatInit consumePendingClientLaunch() {
