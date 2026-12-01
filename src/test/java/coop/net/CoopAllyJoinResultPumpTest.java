@@ -145,6 +145,54 @@ class CoopAllyJoinResultPumpTest {
     }
 
     @Test
+    void aOneShipJoinIsAnsweredOneAndDeploysOnlyThatHull() {
+        // The complaint: the guest asked for one ship and the whole fleet arrived. The reply now
+        // carries the choice, the answer names 1, and the authority frame spawns exactly that hull.
+        CoopNetPump pump = pump(hostWithGuests(1));
+        installSector(battle());
+        Mirror mirror = mirror("guest-a", 800f, "a-1", "a-2", "a-3");
+        locationFleets.add(mirror.proxy);
+
+        pump.handleAllyJoinReply(replyFrom("guest-a", OFFER,
+                CoopAllyReinforceCoordinator.JoinChoice.JOIN_AI,
+                coop.combat.CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY, "a-2"));
+
+        CoopAllyReinforceCoordinator.JoinResult result = onlyResult();
+        assertEquals(CoopAllyReinforceCoordinator.JoinOutcome.JOINED, result.outcome());
+        assertEquals("1", result.detail(), "one ship means one, not the fleet's size");
+        assertEquals(coop.combat.CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY,
+                CoopBattleBridge.deployScopeFor("guest-a"));
+
+        DeployEngine engine = new DeployEngine();
+        assertEquals(1, pump.ensurePartnerMirrorsSpawned(engine.proxy, 1_000L));
+        assertEquals(List.of("a-2"), engine.spawned,
+                "the guest's flagship hull, and nothing else");
+        assertEquals(0, pump.ensurePartnerMirrorsSpawned(engine.proxy, 2_000L),
+                "the rest of the fleet must not trickle in on the retry");
+        assertEquals(List.of("a-2"), engine.spawned);
+    }
+
+    @Test
+    void anOldPeerReplyStillDeploysTheWholeFleet() {
+        CoopNetPump pump = pump(hostWithGuests(1));
+        installSector(battle());
+        Mirror mirror = mirror("guest-a", 800f, "a-1", "a-2");
+        locationFleets.add(mirror.proxy);
+
+        // The three-argument reply is the pre-0.4.5 wire shape: no scope field at all.
+        pump.handleAllyJoinReply(replyFrom("guest-a", OFFER,
+                CoopAllyReinforceCoordinator.JoinChoice.JOIN_AI));
+
+        assertEquals("2", onlyResult().detail(), "unchanged behaviour: the whole deployable fleet");
+        assertEquals(coop.combat.CoopAllyDeployFilter.ShipScope.WHOLE_FLEET,
+                CoopBattleBridge.deployScopeFor("guest-a"));
+
+        DeployEngine engine = new DeployEngine();
+        assertEquals(2, pump.ensurePartnerMirrorsSpawned(engine.proxy, 1_000L));
+        assertEquals(List.of("a-1", "a-2"), engine.spawned);
+    }
+
+    @Test
     void aDeclineIsAnsweredToo() {
         CoopNetPump pump = pump(hostWithGuests(1));
         installSector(battle());
@@ -288,6 +336,17 @@ class CoopAllyJoinResultPumpTest {
                 .withSenderId(playerId);
     }
 
+    private static CoopMessages.Message replyFrom(String playerId, String offerId,
+                                                  CoopAllyReinforceCoordinator.JoinChoice choice,
+                                                  coop.combat.CoopAllyDeployFilter.ShipScope scope,
+                                                  String flagshipHullId) {
+        return CoopMessages.allyJoinReply("session-a", 1L, 1000L,
+                        CoopAllyReinforceCoordinator.encodeReply(
+                                new CoopAllyReinforceCoordinator.JoinReply(
+                                        offerId, playerId, choice, scope, flagshipHullId)))
+                .withSenderId(playerId);
+    }
+
     private static CoopMessages.Message resultMessage(CoopAllyReinforceCoordinator.JoinResult result,
                                                       String senderId) {
         return CoopMessages.allyJoinResult("session-a", 2L, 1100L,
@@ -410,6 +469,7 @@ class CoopAllyJoinResultPumpTest {
                     new Class<?>[]{FleetMemberAPI.class},
                     (proxy, method, args) -> switch (method.getName()) {
                         case "getId" -> memberId;
+                        case "getHullId" -> memberId;
                         case "isMothballed" -> false;
                         case "hashCode" -> System.identityHashCode(proxy);
                         case "equals" -> proxy == args[0];

@@ -67,4 +67,42 @@ class CoopAllyJoinDialogTextTest {
         assertTrue(lines.get(2).contains("Arthur") && lines.get(2).contains("Host"));
         assertTrue(lines.get(2).contains("ally"), lines.get(2));
     }
+
+    // ---- 0.4.5: how many ships ----------------------------------------------------------------
+
+    @Test
+    void theShipCountChoiceDefaultsToTheFlagshipOnly() {
+        assertEquals(coop.combat.CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY,
+                CoopAllyJoinDialogPlugin.DEFAULT_SCOPE,
+                "the complaint was a guest who meant one ship and got the whole fleet");
+    }
+
+    @Test
+    void theTwoShipCountOptionsAreVisibleAndTellThePlayerWhatEachSends() {
+        CoopUiLang.setRussian(true);
+        String flagship = CoopAllyJoinDialogPlugin.scopeOptionLabel(
+                coop.combat.CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY,
+                CoopAllyJoinDialogPlugin.DEFAULT_SCOPE);
+        String wholeFleet = CoopAllyJoinDialogPlugin.scopeOptionLabel(
+                coop.combat.CoopAllyDeployFilter.ShipScope.WHOLE_FLEET,
+                CoopAllyJoinDialogPlugin.DEFAULT_SCOPE);
+
+        assertTrue(flagship.startsWith("[X] "), "the default is visibly selected: " + flagship);
+        assertTrue(flagship.contains("флагман"), flagship);
+        assertTrue(wholeFleet.startsWith("[ ] "), "the other option is visibly not selected: " + wholeFleet);
+        assertTrue(wholeFleet.contains("флот"), wholeFleet);
+    }
+
+    @Test
+    void selectingTheWholeFleetMovesTheMarker() {
+        CoopUiLang.setRussian(false);
+        String flagship = CoopAllyJoinDialogPlugin.scopeOptionLabel(
+                coop.combat.CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY,
+                coop.combat.CoopAllyDeployFilter.ShipScope.WHOLE_FLEET);
+
+        assertTrue(flagship.startsWith("[ ] "), flagship);
+        assertTrue(CoopAllyJoinDialogPlugin.scopeOptionLabel(
+                coop.combat.CoopAllyDeployFilter.ShipScope.WHOLE_FLEET,
+                coop.combat.CoopAllyDeployFilter.ShipScope.WHOLE_FLEET).startsWith("[X] "));
+    }
 }

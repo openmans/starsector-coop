@@ -241,6 +241,123 @@ class CoopBattleBridgeMirrorDeployTest {
         assertEquals(List.of("warship-1"), spawnedMemberIds);
     }
 
+    // ---- 0.4.5: the guest chose one ship ---------------------------------------------------------
+
+    @Test
+    void oneShipScopeDeploysExactlyOneHullAndTheRetryCannotPromoteTheNext() {
+        // The guest asked for its flagship only; the rest of the fleet must not trickle in on the
+        // once-a-second retry that still sees those hulls as "missing".
+        noteMirror("guest-a", "w-1", "w-2", "w-3");
+        reserves.add(member("w-1"));
+        reserves.add(member("w-2"));
+        reserves.add(member("w-3"));
+
+        CombatEngineAPI engine = engine();
+
+        assertEquals(1, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a",
+                        CoopAllyDeployFilter.Mode.COMBAT,
+                        CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY, "w-2"),
+                "the guest named w-2 as its flagship: exactly that one hull");
+        assertEquals(List.of("w-2"), spawnedMemberIds);
+
+        assertEquals(0, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a",
+                        CoopAllyDeployFilter.Mode.COMBAT,
+                        CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY, "w-2"),
+                "the rest of the fleet is deliberately left behind, not deployed one per second");
+        assertEquals(List.of("w-2"), spawnedMemberIds);
+    }
+
+    @Test
+    void oneShipScopeWithoutAFlagshipSuppliesTheFirstWarship() {
+        noteMirror("guest-a", "freighter-1", "w-1", "w-2");
+        reserves.add(member("freighter-1", true));
+        reserves.add(member("w-1"));
+        reserves.add(member("w-2"));
+
+        CombatEngineAPI engine = engine();
+
+        assertEquals(1, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a",
+                        CoopAllyDeployFilter.Mode.COMBAT,
+                        CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY, ""));
+        assertEquals(List.of("w-1"), spawnedMemberIds,
+                "no hint and no flagship flag: the first hull that may fight, never the freighter");
+    }
+
+    @Test
+    void aHintNamingACivilianHullStillSendsAWarship() {
+        noteMirror("guest-a", "freighter-1", "w-1");
+        reserves.add(member("freighter-1", true));
+        reserves.add(member("w-1"));
+
+        CombatEngineAPI engine = engine();
+
+        assertEquals(1, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a",
+                        CoopAllyDeployFilter.Mode.COMBAT,
+                        CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY, "freighter-1"));
+        assertEquals(List.of("w-1"), spawnedMemberIds,
+                "a stale or wrong hint must not put a freighter into the line");
+    }
+
+    @Test
+    void aMothballedFlagshipIsNeverTheOneShip() {
+        noteMirror("guest-a", "flagship-mothballed", "w-1");
+        reserves.add(member("flagship-mothballed", false, true, true));
+        reserves.add(member("w-1"));
+
+        CombatEngineAPI engine = engine();
+
+        assertEquals(1, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a",
+                        CoopAllyDeployFilter.Mode.COMBAT,
+                        CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY, "flagship-mothballed"));
+        assertEquals(List.of("w-1"), spawnedMemberIds,
+                "a mothballed hull cannot be deployed even when it is the named flagship");
+    }
+
+    @Test
+    void wholeFleetScopeStillDeploysEveryoneDeployable() {
+        noteMirror("guest-a", "w-1", "w-2");
+        reserves.add(member("w-1"));
+        reserves.add(member("w-2"));
+
+        CombatEngineAPI engine = engine();
+
+        assertEquals(2, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a",
+                        CoopAllyDeployFilter.Mode.COMBAT,
+                        CoopAllyDeployFilter.ShipScope.WHOLE_FLEET, ""));
+        assertEquals(List.of("w-1", "w-2"), spawnedMemberIds);
+    }
+
+    @Test
+    void theDeployRequestLatchIsReadByTheProductionEntryPoint() {
+        noteMirror("guest-a", "w-1", "w-2");
+        reserves.add(member("w-1"));
+        reserves.add(member("w-2"));
+        CoopBattleBridge.notePartnerDeployRequest("guest-a",
+                CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY, "w-1");
+
+        CombatEngineAPI engine = engine();
+
+        assertEquals(CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY,
+                CoopBattleBridge.deployScopeFor("guest-a"));
+        assertEquals("w-1", CoopBattleBridge.deployFlagshipHullFor("guest-a"));
+        assertEquals(1, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a"));
+        assertEquals(List.of("w-1"), spawnedMemberIds);
+    }
+
+    @Test
+    void aClearForgetsTheDeployRequestWithTheMirror() {
+        noteMirror("guest-a", "w-1");
+        CoopBattleBridge.notePartnerDeployRequest("guest-a",
+                CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY, "w-1");
+
+        CoopBattleBridge.clearPartnerMirrorFleet("guest-a");
+
+        assertEquals(CoopAllyDeployFilter.ShipScope.WHOLE_FLEET,
+                CoopBattleBridge.deployScopeFor("guest-a"),
+                "a departed guest's one-ship request must not outlive its mirror");
+        assertEquals("", CoopBattleBridge.deployFlagshipHullFor("guest-a"));
+    }
+
     // ---- fixtures -------------------------------------------------------------------------------
 
     /** Records one mirror fleet's membership the way the pump does, and returns the fleet proxy. */
@@ -333,15 +450,20 @@ class CoopBattleBridgeMirrorDeployTest {
     }
 
     private static FleetMemberAPI member(String id) {
-        return member(id, false, false);
+        return member(id, false, false, false);
     }
 
     /** A member proxy; {@code civilian} is the hull class the deploy filter looks at. */
     private static FleetMemberAPI member(String id, boolean civilian) {
-        return member(id, civilian, false);
+        return member(id, civilian, false, false);
     }
 
     private static FleetMemberAPI member(String id, boolean civilian, boolean mothballed) {
+        return member(id, civilian, mothballed, false);
+    }
+
+    private static FleetMemberAPI member(String id, boolean civilian, boolean mothballed,
+                                         boolean flagship) {
         return (FleetMemberAPI) Proxy.newProxyInstance(
                 CoopBattleBridgeMirrorDeployTest.class.getClassLoader(),
                 new Class<?>[]{FleetMemberAPI.class},
@@ -349,6 +471,7 @@ class CoopBattleBridgeMirrorDeployTest {
                     case "getId" -> id;
                     case "isMothballed" -> mothballed;
                     case "isCivilian" -> civilian;
+                    case "isFlagship" -> flagship;
                     case "toString" -> "member:" + id;
                     case "hashCode" -> System.identityHashCode(proxy);
                     case "equals" -> proxy == args[0];

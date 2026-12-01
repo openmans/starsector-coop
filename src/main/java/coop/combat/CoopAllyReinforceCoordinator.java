@@ -29,6 +29,11 @@ import java.util.Objects;
  *       an arena observer.</li>
  *   <li>{@link JoinChoice#DECLINE} — stay out of this battle.</li>
  * </ul>
+ *
+ * <p>Since 0.4.5 the reply also carries a {@link CoopAllyDeployFilter.ShipScope}: the invitation
+ * asks "only the flagship" (the default — one hull, the one the guest is flying) or "the whole
+ * combat fleet". The choice is a trailing wire field, so a reply from an older peer decodes to
+ * {@code WHOLE_FLEET}, exactly the behaviour it had.
  */
 public final class CoopAllyReinforceCoordinator {
 
@@ -79,11 +84,28 @@ public final class CoopAllyReinforceCoordinator {
         }
     }
 
-    public record JoinReply(String offerId, String partnerPlayerId, JoinChoice choice) {
+    /**
+     * A reply to an invitation.
+     *
+     * <p>{@code scope} and {@code flagshipHullId} are trailing wire fields added for "only the
+     * flagship" (0.4.5). An old peer's three-field body still decodes — it simply carries the
+     * historical {@link CoopAllyDeployFilter.ShipScope#WHOLE_FLEET} and no flagship — so a mixed
+     * session never fails to parse a reply and never silently changes the old behaviour.
+     */
+    public record JoinReply(String offerId, String partnerPlayerId, JoinChoice choice,
+                            CoopAllyDeployFilter.ShipScope scope, String flagshipHullId) {
         public JoinReply {
             offerId = clean(offerId);
             partnerPlayerId = clean(partnerPlayerId);
             Objects.requireNonNull(choice, "choice");
+            scope = scope == null ? CoopAllyDeployFilter.ShipScope.WHOLE_FLEET : scope;
+            flagshipHullId = clean(flagshipHullId);
+        }
+
+        /** The pre-0.4.5 shape: no ship-count choice, i.e. the whole fleet. */
+        public JoinReply(String offerId, String partnerPlayerId, JoinChoice choice) {
+            this(offerId, partnerPlayerId, choice,
+                    CoopAllyDeployFilter.ShipScope.WHOLE_FLEET, "");
         }
     }
 
@@ -335,7 +357,9 @@ public final class CoopAllyReinforceCoordinator {
         Objects.requireNonNull(reply, "reply");
         return CoopDelimited.field(reply.offerId()) + "|"
                 + CoopDelimited.field(reply.partnerPlayerId()) + "|"
-                + reply.choice().name();
+                + reply.choice().name() + "|"
+                + reply.scope().name() + "|"
+                + CoopDelimited.field(reply.flagshipHullId());
     }
 
     public static JoinReply decodeReply(String body) {
@@ -356,7 +380,13 @@ public final class CoopAllyReinforceCoordinator {
                 case "JOIN_TACTICAL" -> JoinChoice.JOIN_AI;
                 default -> JoinChoice.valueOf(rawChoice);
             };
-            return new JoinReply(f.get(0), f.get(1), choice);
+            // Pre-0.4.5 replies stop at the choice: absent scope means "no preference was expressed",
+            // which is the whole-fleet behaviour they had. The flagship hull is a best-effort hint
+            // used only when the scope is FLAGSHIP_ONLY.
+            CoopAllyDeployFilter.ShipScope scope = f.size() >= 4
+                    ? CoopAllyDeployFilter.ShipScope.of(f.get(3)) : CoopAllyDeployFilter.ShipScope.WHOLE_FLEET;
+            String flagshipHullId = f.size() >= 5 ? f.get(4) : "";
+            return new JoinReply(f.get(0), f.get(1), choice, scope, flagshipHullId);
         } catch (IllegalArgumentException ex) {
             return null;
         }

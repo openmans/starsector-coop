@@ -7,37 +7,65 @@ import com.fs.starfarer.api.campaign.TextPanelAPI;
 import com.fs.starfarer.api.campaign.rules.MemoryAPI;
 import com.fs.starfarer.api.combat.EngagementResultAPI;
 import com.fs.starfarer.api.util.Misc;
+import coop.combat.CoopAllyDeployFilter.ShipScope;
 import coop.combat.CoopAllyReinforceCoordinator.JoinChoice;
 import coop.combat.CoopAllyReinforceCoordinator.JoinOffer;
 
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.function.Consumer;
+import java.util.function.BiConsumer;
 
 /**
  * Interactive partner reinforcement prompt opened when a partner engages a hostile fleet within
- * {@code coop.allyJoinRange} (up to 3,000+ su). Lets the player choose between:
+ * {@code coop.allyJoinRange} (up to 3,000+ su). The player answers two questions:
+ *
  * <ul>
- *   <li>Direct ship piloting (live combat, host-authoritative ships)</li>
- *   <li>AI ally + observer arena (the fleet joins under AI officers; the player watches the battle)</li>
- *   <li>Decline (stay out of this battle)</li>
+ *   <li><b>How many ships.</b> {@link ShipScope#FLAGSHIP_ONLY} (the default) sends the one hull the
+ *       player is flying — the answer for someone who meant to bring a single ship into a friend's
+ *       battle, which is exactly the case the old prompt could not express. {@link
+ *       ShipScope#WHOLE_FLEET} keeps the pre-0.4.5 behaviour of the whole combat fleet.</li>
+ *   <li><b>How to join.</b> Direct ship piloting (live combat), an AI ally + observer arena, or
+ *       decline.</li>
  * </ul>
+ *
+ * <p>The two ship-count options behave as radio buttons (the option panel has no checkbox): the
+ * selected one carries {@code [X]}, the other {@code [ ]}, and selecting either rewrites both
+ * labels without closing the dialog.
  */
 public final class CoopAllyJoinDialogPlugin implements InteractionDialogPlugin, CoopDismissableDialog {
 
+    /** The shipped default: one ship, because the fleet was never what the guest meant to risk. */
+    public static final ShipScope DEFAULT_SCOPE = ShipScope.FLAGSHIP_ONLY;
+
+    /** The two radio-style ship-count options, as option data. */
+    enum ScopeOption {
+        FLAGSHIP_ONLY(ShipScope.FLAGSHIP_ONLY),
+        WHOLE_FLEET(ShipScope.WHOLE_FLEET);
+
+        final ShipScope scope;
+
+        ScopeOption(ShipScope scope) {
+            this.scope = scope;
+        }
+    }
+
     private final JoinOffer offer;
-    private final Consumer<JoinChoice> onDecision;
+    private final BiConsumer<JoinChoice, ShipScope> onDecision;
     /** The invited player's own name, so the prompt can say which side they are joining. */
     private final String localPlayerName;
     private InteractionDialogAPI dialog;
+    private OptionPanelAPI options;
+    private ShipScope scope = DEFAULT_SCOPE;
     private boolean decided;
 
-    public CoopAllyJoinDialogPlugin(JoinOffer offer, Consumer<JoinChoice> onDecision) {
+    public CoopAllyJoinDialogPlugin(JoinOffer offer,
+                                    BiConsumer<JoinChoice, ShipScope> onDecision) {
         this(offer, onDecision, "");
     }
 
-    public CoopAllyJoinDialogPlugin(JoinOffer offer, Consumer<JoinChoice> onDecision,
+    public CoopAllyJoinDialogPlugin(JoinOffer offer,
+                                    BiConsumer<JoinChoice, ShipScope> onDecision,
                                     String localPlayerName) {
         this.offer = Objects.requireNonNull(offer, "offer");
         this.onDecision = Objects.requireNonNull(onDecision, "onDecision");
@@ -49,6 +77,7 @@ public final class CoopAllyJoinDialogPlugin implements InteractionDialogPlugin, 
         this.dialog = dialog;
         TextPanelAPI text = dialog.getTextPanel();
         OptionPanelAPI opts = dialog.getOptionPanel();
+        this.options = opts;
         text.clear();
         opts.clearOptions();
 
@@ -59,27 +88,71 @@ public final class CoopAllyJoinDialogPlugin implements InteractionDialogPlugin, 
         text.addPara(lines.get(1), Misc.getHighlightColor(), sideHighlights(offer, localPlayerName));
         text.addPara(lines.get(2), Misc.getHighlightColor(), sideHighlights(offer, localPlayerName));
         text.addPara(lines.get(3), Misc.getGrayColor());
-        text.addPara(CoopUiLang.tr("Choose how your fleet should participate in this battle:",
-                "Выберите, как ваш флот примет участие в этом бою:"), Misc.getGrayColor());
+        text.addPara(CoopUiLang.tr("How many of your ships should go into this battle?",
+                "Сколько ваших кораблей отправить в этот бой?"), Misc.getGrayColor());
         text.addPara(CoopUiLang.tr(
-                "Live piloting puts you in one ship: your other ships are flown by the AI on the"
-                        + " fighting side. The AI-ally option sends your whole fleet and lets you"
-                        + " watch the battle as an observer.",
-                "Живое пилотирование — это один ваш корабль: остальными управляет ИИ на стороне"
-                        + " боя. Вариант с ИИ-союзником отправляет весь ваш флот, а вы смотрите бой"
-                        + " наблюдателем."), Misc.getGrayColor());
+                "Only the flagship sends the one ship you are flying right now. The whole combat"
+                        + " fleet sends every warship; civilian hulls (freighters, tankers) stay in"
+                        + " the campaign either way. Then pick how you join the fight.",
+                "«Только флагман» — один корабль, на котором вы летите сейчас. «Весь боевой флот» —"
+                        + " все боевые корабли; гражданские (грузовики, танкеры) в любом случае"
+                        + " остаются в кампании. Затем выберите, как вы присоединитесь к бою."),
+                Misc.getGrayColor());
 
-        opts.addOption(CoopUiLang.tr(
-                "Fly one ship with your partner — live piloting (your fleet stays AI)",
-                "Летать одним кораблём вместе с напарником — живое пилотирование"
-                        + " (флотом управляет ИИ)"), JoinChoice.JOIN_LIVE_COMBAT);
-        opts.addOption(CoopUiLang.tr(
-                "Send your fleet as an AI ally and watch the battle as an observer",
-                "Отправить флот как ИИ-союзника и смотреть бой наблюдателем"), JoinChoice.JOIN_AI);
+        opts.addOption(scopeOptionLabel(ShipScope.FLAGSHIP_ONLY, scope), ScopeOption.FLAGSHIP_ONLY);
+        opts.addOption(scopeOptionLabel(ShipScope.WHOLE_FLEET, scope), ScopeOption.WHOLE_FLEET);
+        opts.addOption(joinOptionLabel(JoinChoice.JOIN_LIVE_COMBAT), JoinChoice.JOIN_LIVE_COMBAT);
+        opts.addOption(joinOptionLabel(JoinChoice.JOIN_AI), JoinChoice.JOIN_AI);
         opts.addOption(CoopUiLang.tr("Decline (stay out of this battle)",
                 "Отказаться (не участвовать в бою)"), JoinChoice.DECLINE);
+        refreshOptionLabels();
     }
 
+    /**
+     * One ship-count option's label. {@code [X]} marks the current selection; the wording says
+     * exactly what is sent, so nobody has to infer it from the join option below.
+     */
+    static String scopeOptionLabel(ShipScope optionScope, ShipScope selected) {
+        String marker = optionScope == selected ? "[X] " : "[ ] ";
+        String body = optionScope == ShipScope.FLAGSHIP_ONLY
+                ? CoopUiLang.tr("Only the flagship — one ship, the one I fly",
+                        "Только флагман — один корабль, на котором я летаю")
+                : CoopUiLang.tr("Whole combat fleet — every warship",
+                        "Весь боевой флот — все боевые корабли");
+        return marker + body;
+    }
+
+    /** The join option's wording, which follows the ship-count selection. */
+    static String joinOptionLabel(JoinChoice choice) {
+        return switch (choice) {
+            case JOIN_LIVE_COMBAT -> CoopUiLang.tr(
+                    "Join and fly one of them yourself — live piloting",
+                    "Присоединиться и лично пилотировать один из них — живой бой");
+            case JOIN_AI -> CoopUiLang.tr(
+                    "Send them as an AI ally and watch the battle as an observer",
+                    "Отправить их как ИИ-союзника и смотреть бой наблюдателем");
+            case DECLINE -> CoopUiLang.tr("Decline (stay out of this battle)",
+                    "Отказаться (не участвовать в бою)");
+        };
+    }
+
+    /** Rewrites the radio labels after a selection; never fatal (a closed panel is not an error). */
+    private void refreshOptionLabels() {
+        if (options == null) {
+            return;
+        }
+        try {
+            options.setOptionText(scopeOptionLabel(ShipScope.FLAGSHIP_ONLY, scope),
+                    ScopeOption.FLAGSHIP_ONLY);
+            options.setOptionText(scopeOptionLabel(ShipScope.WHOLE_FLEET, scope),
+                    ScopeOption.WHOLE_FLEET);
+            options.setOptionText(joinOptionLabel(JoinChoice.JOIN_LIVE_COMBAT),
+                    JoinChoice.JOIN_LIVE_COMBAT);
+            options.setOptionText(joinOptionLabel(JoinChoice.JOIN_AI), JoinChoice.JOIN_AI);
+        } catch (RuntimeException | LinkageError ignored) {
+            // The panel is cosmetic; the selection itself is already recorded.
+        }
+    }
 
     /** The prompt's fixed lines: heading, the fight, the sides, the distance. */
     static List<String> invitationLines(JoinOffer offer, String localPlayerName) {
@@ -104,6 +177,11 @@ public final class CoopAllyJoinDialogPlugin implements InteractionDialogPlugin, 
 
     @Override
     public void optionSelected(String optionText, Object optionData) {
+        if (optionData instanceof ScopeOption selection) {
+            scope = selection.scope;
+            refreshOptionLabels();
+            return;
+        }
         if (decided) {
             return;
         }
@@ -112,7 +190,7 @@ public final class CoopAllyJoinDialogPlugin implements InteractionDialogPlugin, 
         if (dialog != null) {
             dialog.dismiss();
         }
-        onDecision.accept(choice);
+        onDecision.accept(choice, scope);
     }
 
     @Override

@@ -5077,6 +5077,26 @@ public class CoopNetPump implements EveryFrameScript {
     }
 
     /**
+     * The hull id of the ship this player is flying right now, or "" outside a campaign. Sent with a
+     * one-ship join so the host can pick the same hull out of the mirror; only ever a hint, and
+     * never allowed to fail the reply.
+     */
+    private static String localFlagshipHullId() {
+        try {
+            com.fs.starfarer.api.campaign.SectorAPI sector =
+                    com.fs.starfarer.api.Global.getSector();
+            com.fs.starfarer.api.campaign.CampaignFleetAPI player =
+                    sector == null ? null : sector.getPlayerFleet();
+            com.fs.starfarer.api.fleet.FleetMemberAPI flagship =
+                    player == null ? null : player.getFlagship();
+            String hullId = flagship == null ? null : flagship.getHullId();
+            return hullId == null ? "" : hullId.trim();
+        } catch (RuntimeException | LinkageError ex) {
+            return "";
+        }
+    }
+
+    /**
      * The {@code coop.playerName} option, through the options store rather than
      * {@code System.getProperty}: that is what lets it be set from the settings file as well as from
      * a {@code -D}, on the same precedence every other coop option follows.
@@ -12277,7 +12297,7 @@ public class CoopNetPump implements EveryFrameScript {
                 return;
             }
             coop.ui.CoopAllyJoinDialogPlugin plugin = new coop.ui.CoopAllyJoinDialogPlugin(
-                    offer, choice -> onLocalAllyJoinDecision(offer, choice),
+                    offer, (choice, scope) -> onLocalAllyJoinDecision(offer, choice, scope),
                     localPlayerName(service.role()));
             allyJoinDialogs.request(plugin);
         } catch (RuntimeException | LinkageError ex) {
@@ -12286,13 +12306,20 @@ public class CoopNetPump implements EveryFrameScript {
     }
 
     private void onLocalAllyJoinDecision(coop.combat.CoopAllyReinforceCoordinator.JoinOffer offer,
-                                         coop.combat.CoopAllyReinforceCoordinator.JoinChoice choice) {
+                                         coop.combat.CoopAllyReinforceCoordinator.JoinChoice choice,
+                                         coop.combat.CoopAllyDeployFilter.ShipScope scope) {
         allyJoinDialogs.close();
         allyReinforce.noteLocalChoice(choice);
         lastAllyJoinOfferId = offer.offerId();
         String localId = sessionState.localPlayerId();
+        // The host cannot see which of the mirror's hulls is the one we are flying, so a one-ship
+        // join names the hull explicitly. It is a hint on the wire: an old host ignores the field,
+        // a new host falls back to the mirror's flagship and then the first deployable ship.
+        String flagshipHullId = scope == coop.combat.CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY
+                ? localFlagshipHullId() : "";
         coop.combat.CoopAllyReinforceCoordinator.JoinReply reply =
-                new coop.combat.CoopAllyReinforceCoordinator.JoinReply(offer.offerId(), localId, choice);
+                new coop.combat.CoopAllyReinforceCoordinator.JoinReply(
+                        offer.offerId(), localId, choice, scope, flagshipHullId);
         String encoded = coop.combat.CoopAllyReinforceCoordinator.encodeReply(reply);
         CoopMessages.Message msg = CoopMessages.allyJoinReply(
                 sessionState.sessionId(), service.nextSeq(), clockMillis.getAsLong(), encoded);
@@ -12301,6 +12328,9 @@ public class CoopNetPump implements EveryFrameScript {
         } else {
             service.send(msg);
         }
+        CoopLog.info(CoopNetPump.class, "Coop ALLY_JOIN_REPLY sending offer=" + offer.offerId()
+                + " choice=" + choice + " scope=" + scope
+                + (flagshipHullId.isEmpty() ? "" : " flagshipHull=" + flagshipHullId));
         switch (choice) {
             case JOIN_LIVE_COMBAT -> coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
                     "Co-op: joining " + offer.fighterName() + "'s battle — live real-time ship piloting will start!",
@@ -12346,6 +12376,16 @@ public class CoopNetPump implements EveryFrameScript {
             // R5-2 M3: the offer ledger is keyed by (replier, offer), so a reply can only retire
             // the invitation addressed to its sender.
             allyReinforce.consumeOutgoingOffer(partnerId, reply.offerId());
+            // 0.4.5: the guest's ship-count choice travels with the reply. Record it before any
+            // authority frame can deploy, so the drop-in loop and the mid-battle path both read the
+            // same request. An old peer's reply decodes to WHOLE_FLEET — the behaviour it had.
+            coop.combat.CoopBattleBridge.notePartnerDeployRequest(
+                    partnerId, reply.scope(), reply.flagshipHullId());
+            CoopLog.info(CoopNetPump.class, "Coop ALLY_JOIN_REPLY offer=" + offerId + " from "
+                    + describeAlly(partnerId) + ": choice=" + reply.choice()
+                    + " scope=" + reply.scope()
+                    + (reply.flagshipHullId().isEmpty() ? ""
+                    : " flagshipHull=" + reply.flagshipHullId()));
             if (!reply.choice().joinsBattle()) {
                 CoopLog.info(CoopNetPump.class, "Coop ALLY_JOIN_REPLY offer=" + offerId + " from "
                         + describeAlly(partnerId) + ": declined; answering DECLINED");
@@ -12412,7 +12452,7 @@ public class CoopNetPump implements EveryFrameScript {
                 liveCombatSession.armObserverForClient(partnerId,
                         sessionState.guestDisplayName(partnerId));
             }
-            int ships = mirrorShipCount(mirror);
+            int ships = mirrorShipCount(mirror, reply.scope(), reply.flagshipHullId());
             // The hulls themselves go in on the first authority combat frame (and every second
             // after, until they are all present) — see ensurePartnerMirrorsSpawned. Nothing here
             // can spawn into an engine that does not exist yet.
@@ -12420,7 +12460,8 @@ public class CoopNetPump implements EveryFrameScript {
                     coop.combat.CoopAllyReinforceCoordinator.JoinOutcome.JOINED,
                     String.valueOf(ships));
             coop.ui.CoopFeed.post("Co-op: " + mirror.getName() + " joined your battle ("
-                            + reply.choice().name() + ", " + ships + " ship(s))!",
+                            + reply.choice().name() + ", " + reply.scope().name() + ", "
+                            + ships + " ship(s))!",
                     null, coop.ui.CoopFeed.Severity.IMPORTANT);
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopNetPump.class, "Failed to handle ALLY_JOIN_REPLY", ex);
@@ -12531,13 +12572,14 @@ public class CoopNetPump implements EveryFrameScript {
     }
 
     /**
-     * Ships that will actually join a battle out of a mirror fleet: mothballed hulls excluded, and
+     * Ships that will actually join a battle out of a mirror fleet: mothballed hulls excluded,
      * civilian ones too unless {@code coop.allyDeployShips=all} — the same rule
      * {@code CoopBattleBridge.deployPartnerMirrorIfMissing} deploys by, so the "joined your battle
-     * (N ships)" line and the ALLY_JOIN_RESULT count name the fleet the partner really gets.
-     * 0 when the roster cannot be read.
+     * (N ships)" line and the ALLY_JOIN_RESULT count name the fleet the partner really gets. A
+     * one-ship request therefore reports 1, not the fleet's size. 0 when the roster cannot be read.
      */
-    private static int mirrorShipCount(CampaignFleetAPI mirror) {
+    private static int mirrorShipCount(CampaignFleetAPI mirror,
+            coop.combat.CoopAllyDeployFilter.ShipScope scope, String flagshipHullId) {
         int count = 0;
         try {
             if (mirror == null || mirror.getFleetData() == null
@@ -12546,12 +12588,14 @@ public class CoopNetPump implements EveryFrameScript {
             }
             coop.combat.CoopAllyDeployFilter.Mode mode =
                     coop.combat.CoopAllyDeployFilter.configuredMode();
+            java.util.List<coop.combat.CoopAllyDeployFilter.Candidate> roster =
+                    new java.util.ArrayList<>();
             for (com.fs.starfarer.api.fleet.FleetMemberAPI member
                     : mirror.getFleetData().getMembersListCopy()) {
-                if (coop.combat.CoopAllyDeployFilter.shouldDeploy(member, mode)) {
-                    count++;
-                }
+                roster.add(coop.combat.CoopAllyDeployFilter.candidateOf(member));
             }
+            count = coop.combat.CoopAllyDeployFilter
+                    .selectForDeploy(roster, mode, scope, flagshipHullId).size();
         } catch (RuntimeException | LinkageError ignored) {
             // diagnostic/cosmetic only
         }
@@ -12643,6 +12687,13 @@ public class CoopNetPump implements EveryFrameScript {
             if (!reply.choice().joinsBattle()) {
                 return;
             }
+            coop.combat.CoopBattleBridge.notePartnerDeployRequest(
+                    partnerId, reply.scope(), reply.flagshipHullId());
+            CoopLog.info(CoopNetPump.class, "Coop mid-battle ALLY_JOIN_REPLY offer="
+                    + reply.offerId() + " from " + describeAlly(partnerId)
+                    + ": choice=" + reply.choice() + " scope=" + reply.scope()
+                    + (reply.flagshipHullId().isEmpty() ? ""
+                    : " flagshipHull=" + reply.flagshipHullId()));
             String partnerName = sessionState.guestDisplayName(partnerId);
 
             // Mark the mirror fleet BEFORE anything else: the live authority decides "is this ship

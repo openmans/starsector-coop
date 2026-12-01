@@ -147,6 +147,125 @@ class CoopAllyDeployFilterTest {
         assertNotNull(CoopAllyDeployFilter.Mode.COMBAT);
     }
 
+    // ---- the ship-count choice ------------------------------------------------------------------
+
+    @Test
+    void wholeFleetScopeSelectsEveryDeployableHullInRosterOrder() {
+        java.util.List<CoopAllyDeployFilter.Candidate> roster = java.util.List.of(
+                candidate("w-1", false, false, false),
+                candidate("w-2", false, false, false),
+                candidate("c-1", false, false, true));
+
+        assertEquals(java.util.List.of("w-1", "w-2"), CoopAllyDeployFilter.selectForDeploy(
+                        roster, CoopAllyDeployFilter.Mode.COMBAT,
+                        CoopAllyDeployFilter.ShipScope.WHOLE_FLEET, ""),
+                "the whole fleet is every deployable hull, in roster order");
+    }
+
+    @Test
+    void flagshipOnlySelectsExactlyOneHull() {
+        java.util.List<CoopAllyDeployFilter.Candidate> roster = java.util.List.of(
+                candidate("w-1", false, false, false),
+                candidate("w-2", true, false, false),
+                candidate("w-3", false, false, false));
+
+        assertEquals(java.util.List.of("w-2"), CoopAllyDeployFilter.selectForDeploy(
+                        roster, CoopAllyDeployFilter.Mode.COMBAT,
+                        CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY, ""),
+                "one ship: the hull the engine flags as flagship");
+        assertEquals(1, CoopAllyDeployFilter.maxDeployCount(
+                CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY));
+    }
+
+    @Test
+    void theGuestsNamedFlagshipWinsOverTheMirrorsOwnFlag() {
+        java.util.List<CoopAllyDeployFilter.Candidate> roster = java.util.List.of(
+                candidate("w-1", true, false, false),
+                candidate("w-2", false, false, false));
+
+        assertEquals(java.util.List.of("w-2"), CoopAllyDeployFilter.selectForDeploy(
+                        roster, CoopAllyDeployFilter.Mode.COMBAT,
+                        CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY, "w-2"),
+                "the guest told us which hull it is flying; that is the one ship");
+    }
+
+    @Test
+    void aFlagshipHullIdSurvivesTheMirrorRebuildAndStillPicksTheHull() {
+        // The guest can only name a HULL id: the engine member id it knows is not the one the
+        // host's mirror was given.
+        java.util.List<CoopAllyDeployFilter.Candidate> roster = java.util.List.of(
+                new CoopAllyDeployFilter.Candidate("mirror-1", "hammerhead", true, false, false),
+                new CoopAllyDeployFilter.Candidate("mirror-2", "onslaught", false, false, false));
+
+        assertEquals(java.util.List.of("mirror-2"), CoopAllyDeployFilter.selectForDeploy(
+                        roster, CoopAllyDeployFilter.Mode.COMBAT,
+                        CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY, "onslaught"),
+                "the hull id is the one identifier both sides agree on");
+    }
+
+    @Test
+    void flagshipOnlyFallsBackToTheFirstDeployableHull() {
+        java.util.List<CoopAllyDeployFilter.Candidate> roster = java.util.List.of(
+                candidate("mothballed-1", true, true, false),
+                candidate("freighter-1", true, false, true),
+                candidate("w-1", false, false, false),
+                candidate("w-2", false, false, false));
+
+        assertEquals(java.util.List.of("w-1"), CoopAllyDeployFilter.selectForDeploy(
+                        roster, CoopAllyDeployFilter.Mode.COMBAT,
+                        CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY, ""),
+                "no flagship flag: the first hull that may actually fight");
+    }
+
+    @Test
+    void civiliansAndMothballedHullsNeverRideInEvenAsTheOneShip() {
+        java.util.List<CoopAllyDeployFilter.Candidate> roster = java.util.List.of(
+                candidate("mothballed-1", true, true, false),
+                candidate("freighter-1", true, false, true));
+
+        assertEquals(java.util.List.of(), CoopAllyDeployFilter.selectForDeploy(
+                        roster, CoopAllyDeployFilter.Mode.COMBAT,
+                        CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY, "freighter-1"),
+                "a civilian or mothballed hull cannot be promoted to 'the one ship' by a hint");
+        assertEquals(java.util.List.of("freighter-1"), CoopAllyDeployFilter.selectForDeploy(
+                        roster, CoopAllyDeployFilter.Mode.ALL,
+                        CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY, "freighter-1"),
+                "in ALL mode the freighter is deployable, but the mothballed hull still is not");
+    }
+
+    @Test
+    void anEmptyOrNullRosterSelectsNothing() {
+        for (CoopAllyDeployFilter.ShipScope scope : CoopAllyDeployFilter.ShipScope.values()) {
+            assertEquals(java.util.List.of(), CoopAllyDeployFilter.selectForDeploy(
+                    null, CoopAllyDeployFilter.Mode.COMBAT, scope, ""));
+            assertEquals(java.util.List.of(), CoopAllyDeployFilter.selectForDeploy(
+                    java.util.List.of(), CoopAllyDeployFilter.Mode.COMBAT, scope, ""));
+        }
+    }
+
+    @Test
+    void theScopeIsParsedCaseInsensitivelyAndAbsentMeansWholeFleet() {
+        assertEquals(CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY,
+                CoopAllyDeployFilter.ShipScope.of("flagship"));
+        assertEquals(CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY,
+                CoopAllyDeployFilter.ShipScope.of(" FLAGSHIP_ONLY "));
+        assertEquals(CoopAllyDeployFilter.ShipScope.WHOLE_FLEET,
+                CoopAllyDeployFilter.ShipScope.of("fleet"));
+        assertEquals(CoopAllyDeployFilter.ShipScope.WHOLE_FLEET,
+                CoopAllyDeployFilter.ShipScope.of(null),
+                "an old peer sends no scope: behave as before this choice existed");
+        assertEquals(CoopAllyDeployFilter.ShipScope.WHOLE_FLEET,
+                CoopAllyDeployFilter.ShipScope.of("everything"),
+                "an unknown value must not silently shrink a partner's battle");
+        assertEquals(Integer.MAX_VALUE, CoopAllyDeployFilter.maxDeployCount(
+                CoopAllyDeployFilter.ShipScope.WHOLE_FLEET));
+    }
+
+    private static CoopAllyDeployFilter.Candidate candidate(String id, boolean flagship,
+                                                            boolean mothballed, boolean civilian) {
+        return new CoopAllyDeployFilter.Candidate(id, flagship, mothballed, civilian);
+    }
+
     // ---- fixtures -------------------------------------------------------------------------------
 
     private static FleetMemberAPI member(boolean mothballed, boolean civilian) {

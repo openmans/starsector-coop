@@ -84,6 +84,54 @@ class CoopAllyReinforceAndCommTest {
         assertNotNull(reply);
         assertEquals(CoopAllyReinforceCoordinator.JoinChoice.JOIN_AI, reply.choice(),
                 "the old choice must not fail the decode or drop the join");
+        assertEquals(CoopAllyDeployFilter.ShipScope.WHOLE_FLEET, reply.scope(),
+                "a reply with no scope field keeps the pre-0.4.5 whole-fleet behaviour");
+    }
+
+    @Test
+    void theShipCountChoiceAndFlagshipHullRoundTripOnTheWire() {
+        CoopAllyReinforceCoordinator.JoinReply reply =
+                new CoopAllyReinforceCoordinator.JoinReply("offer-7", "guest-1",
+                        CoopAllyReinforceCoordinator.JoinChoice.JOIN_LIVE_COMBAT,
+                        CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY, "onslaught");
+
+        CoopAllyReinforceCoordinator.JoinReply decoded = CoopAllyReinforceCoordinator.decodeReply(
+                CoopAllyReinforceCoordinator.encodeReply(reply));
+
+        assertEquals(reply, decoded);
+        assertEquals("offer-7|guest-1|JOIN_LIVE_COMBAT|FLAGSHIP_ONLY|onslaught",
+                CoopAllyReinforceCoordinator.encodeReply(reply),
+                "the new fields are trailing, so an old peer's three-field parser still works");
+    }
+
+    @Test
+    void anOldThreeFieldReplyDecodesAsTheWholeFleetWithNoFlagshipHint() {
+        CoopAllyReinforceCoordinator.JoinReply reply = CoopAllyReinforceCoordinator.decodeReply(
+                "offer-7|guest-1|JOIN_AI");
+
+        assertNotNull(reply);
+        assertEquals(CoopAllyDeployFilter.ShipScope.WHOLE_FLEET, reply.scope());
+        assertEquals("", reply.flagshipHullId());
+    }
+
+    @Test
+    void anUnknownScopeFieldReadsAsTheWholeFleetRatherThanFailingTheReply() {
+        CoopAllyReinforceCoordinator.JoinReply reply = CoopAllyReinforceCoordinator.decodeReply(
+                "offer-7|guest-1|JOIN_AI|ONE_OF_EVERYTHING|onslaught");
+
+        assertNotNull(reply, "a newer peer's vocabulary must not drop the join");
+        assertEquals(CoopAllyDeployFilter.ShipScope.WHOLE_FLEET, reply.scope());
+        assertEquals("onslaught", reply.flagshipHullId());
+    }
+
+    @Test
+    void theThreeArgumentReplyConstructorStaysTheHistoricalWholeFleet() {
+        CoopAllyReinforceCoordinator.JoinReply reply =
+                new CoopAllyReinforceCoordinator.JoinReply("offer-7", "guest-1",
+                        CoopAllyReinforceCoordinator.JoinChoice.JOIN_AI);
+
+        assertEquals(CoopAllyDeployFilter.ShipScope.WHOLE_FLEET, reply.scope());
+        assertEquals("", reply.flagshipHullId());
     }
 
     /** R5-2 M3: the fan-out that used to stop at the first mirror fleet. */
