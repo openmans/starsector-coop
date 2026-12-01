@@ -93,17 +93,19 @@ public final class CoopGuestSnapshotRestorer {
         }
         int shipsRestored = 0;
         int officersRestored = 0;
-        if (!snapshot.getShips().isEmpty()) {
-            target.clearFleetAndOfficers();
-            for (CoopGuestSnapshot.Ship ship : snapshot.getShips()) {
-                if (ship != null && target.addShip(ship)) {
-                    shipsRestored++;
-                }
+        // Always clear: the snapshot is the guest's entire fleet, and an empty snapshot means the
+        // guest had no ships. Leaving the previous ships in place is how a guest who loaded the
+        // host's save ended up flying the host's fleet after a "successful" restore that restored
+        // nothing.
+        target.clearFleetAndOfficers();
+        for (CoopGuestSnapshot.Ship ship : snapshot.getShips()) {
+            if (ship != null && target.addShip(ship)) {
+                shipsRestored++;
             }
-            for (CoopGuestSnapshot.Officer officer : snapshot.getOfficers()) {
-                if (officer != null && target.addOfficer(officer)) {
-                    officersRestored++;
-                }
+        }
+        for (CoopGuestSnapshot.Officer officer : snapshot.getOfficers()) {
+            if (officer != null && target.addOfficer(officer)) {
+                officersRestored++;
             }
         }
         String loc = snapshot.getLocationId() == null ? "" : snapshot.getLocationId();

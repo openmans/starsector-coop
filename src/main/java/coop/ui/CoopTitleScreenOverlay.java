@@ -725,7 +725,7 @@ public final class CoopTitleScreenOverlay {
         for (int i = 0; i < Math.min(6, members.size()); i++) {
             coop.net.CoopPreGameLobby.Member m = members.get(i);
             String role = m.host() ? t("[host] ", "[хост] ") : t("[guest] ", "[гость] ");
-            String vault = (isHost && !m.host() && CoopTitleScreenBridge.hasPlayerSaveZip(m.name()))
+            String vault = (isHost && !m.host() && CoopTitleScreenBridge.hasPlayerSaveZipFor(m.name()))
                     ? t("  ·  save ✓", "  ·  сейв ✓") : "";
             LabelAPI name = ui.addPara(role + m.name() + vault,
                     m.host() ? CoopUiTheme.TEXT : CoopUiTheme.MUTED, 0f);

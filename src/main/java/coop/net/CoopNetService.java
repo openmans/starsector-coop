@@ -358,6 +358,15 @@ public class CoopNetService {
         boolean verifyPassword(String password);
 
         PreGameDropInPlan prepareJoin(String playerName);
+
+        /**
+         * As above, with the per-install id the client put in its HELLO (empty on older clients).
+         * The id is the vault's second key, so a renamed guest still gets its own save. The default
+         * keeps older responders working.
+         */
+        default PreGameDropInPlan prepareJoin(String playerName, String playerId) {
+            return prepareJoin(playerName);
+        }
     }
 
     private static final int PRE_GAME_MAX_LINKS = 8;
@@ -3432,7 +3441,8 @@ public class CoopNetService {
                         return;
                     }
                     String playerName = msg.optString("name", "").trim();
-                    PreGameDropInPlan plan = responder.prepareJoin(playerName);
+                    String playerId = msg.optString("pid", "").trim();
+                    PreGameDropInPlan plan = responder.prepareJoin(playerName, playerId);
                     link.plan = plan;
                     if (plan != null && plan.saveZip() != null && plan.saveZip().length > 0) {
                         byte[] zip = plan.saveZip();

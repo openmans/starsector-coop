@@ -235,6 +235,32 @@ class CoopGuestSnapshotResolverTest {
         assertEquals("Вася", CoopGuestSnapshotResolver.identifyingName(" Вася "));
     }
 
+    @Test
+    void theHudLabelPrefixDoesNotHideAStoredRecord() {
+        // The host sees the guest on the map as "partner Banan"; that label can also end up as the
+        // configured player name. The record captured under plain "Banan" is still theirs.
+        Map<String, CoopGuestSnapshot> byPlayer = new LinkedHashMap<>();
+        byPlayer.put("id-old", snapshot("id-old", "Banan", CAMPAIGN));
+
+        CoopGuestSnapshotResolver.Match match = CoopGuestSnapshotResolver.resolve(
+                byPlayer, null, "", "partner Banan", CAMPAIGN);
+
+        assertTrue(match.found());
+        assertEquals(CoopGuestSnapshotResolver.MatchedBy.NAME, match.matchedBy());
+        assertEquals("Banan", match.snapshot().getPlayerName());
+    }
+
+    @Test
+    void anEmptyNameNeverMatchesEvenWithThePrefixStripped() {
+        Map<String, CoopGuestSnapshot> byPlayer = new LinkedHashMap<>();
+        byPlayer.put("id-old", snapshot("id-old", "Banan", CAMPAIGN));
+
+        CoopGuestSnapshotResolver.Match match = CoopGuestSnapshotResolver.resolve(
+                byPlayer, null, "", "partner ", CAMPAIGN);
+
+        assertFalse(match.found());
+    }
+
     private static CoopGuestSnapshot snapshot(String playerId, String playerName, String campaignId) {
         CoopGuestSnapshot snapshot = new CoopGuestSnapshot();
         snapshot.setPlayerId(playerId);
