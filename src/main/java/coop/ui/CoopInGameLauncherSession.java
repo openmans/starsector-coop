@@ -5,6 +5,7 @@ import coop.ambient.CoopTitleScreenBridge;
 import coop.config.CoopOptionsRegistry;
 import coop.config.CoopOptionsStore;
 import coop.net.CoopConnectionRole;
+import coop.net.CoopGuestSaveChoice;
 import coop.net.CoopInGameInvite;
 import coop.net.CoopNetStartupConfig;
 import coop.net.CoopPortMapper;
@@ -627,7 +628,22 @@ public final class CoopInGameLauncherSession {
                 System.setProperty(CoopOptionsRegistry.ADOPT_CAMPAIGN_ID, "true");
                 String extractedDir = isLiveGameRuntime()
                         ? CoopTitleScreenBridge.extractPlayerSaveZip(playerName, completedZip) : "";
-                if (!extractedDir.isEmpty()) {
+                pendingLoadSavePath = "";
+                pendingRestoreGuestFromSharedSave = false;
+                if (extractedDir.isEmpty()) {
+                    // Nothing was unpacked, so there is no path to load: left silent, the guest would
+                    // simply Continue into whatever save this install happens to have - a different
+                    // world on one side of a co-op session, with no line anywhere saying why.
+                    CoopLog.error(CoopInGameLauncherSession.class, "Coop could not unpack the save"
+                            + " the host sent (" + completedZip.length + " bytes, ownSave=" + isOwn
+                            + ") into the saves directory; this guest has no shared save to load."
+                            + " Check free disk space and the saves folder, then join again");
+                    setStatus(tr("Could not unpack the host's save - join again or ask the host for the"
+                                    + " file. Nothing was overwritten.",
+                            "Не удалось распаковать сейв хоста - подключитесь снова или попросите файл"
+                                    + " у хоста. Ничего не перезаписано."),
+                            new Color(255, 165, 90));
+                } else {
                     pendingLoadSavePath = extractedDir;
                     // Only restore from host's embedded snapshot when loading host's fallback save,
                     // never when loading the guest's own personal save from host vault!
@@ -750,21 +766,31 @@ public final class CoopInGameLauncherSession {
             byte[][] hostFallbackZip = new byte[1][];
             boolean transferring = preGameLobby.triggerHostStartWithPlayerSaves(guestName -> {
                 byte[] personalZip = CoopTitleScreenBridge.loadPlayerSaveZip(guestName);
-                if (personalZip != null && personalZip.length > 0) {
+                CoopGuestSaveChoice.Choice choice = CoopGuestSaveChoice.choose(
+                        personalZip != null && personalZip.length > 0, !hostSavePath.isEmpty());
+                if (!choice.present()) {
+                    // Honest refusal beats a silent null: this guest joins without a save, and the
+                    // host side of the lobby is the only place that can say why.
+                    CoopLog.info(CoopInGameLauncherSession.class, "Coop sends no save to guest '"
+                            + guestName + "': " + choice.reason());
+                    return null;
+                }
+                if (choice.ownSave()) {
                     return new CoopPreGameLobby.SavePayload(
                             "save_coop_" + CoopTitleScreenBridge.sanitizePlayerVaultKey(guestName),
                             personalZip, true);
                 }
-                if (!hostSavePath.isEmpty()) {
-                    if (hostFallbackZip[0] == null) {
-                        hostFallbackZip[0] = CoopTitleScreenBridge.packageSaveDirectoryAsZip(hostSavePath);
-                    }
-                    if (hostFallbackZip[0] != null && hostFallbackZip[0].length > 0) {
-                        return new CoopPreGameLobby.SavePayload(
-                                CoopTitleScreenBridge.SHARED_SAVE_DIR_NAME, hostFallbackZip[0], false);
-                    }
+                if (hostFallbackZip[0] == null) {
+                    hostFallbackZip[0] = CoopTitleScreenBridge.packageSaveDirectoryAsZip(hostSavePath);
                 }
-                return null;
+                if (hostFallbackZip[0] == null || hostFallbackZip[0].length == 0) {
+                    CoopLog.warn(CoopInGameLauncherSession.class, "Coop could not package the host's save"
+                            + " at " + hostSavePath + " for guest '" + guestName + "'; that guest will"
+                            + " start without a save from this host");
+                    return null;
+                }
+                return new CoopPreGameLobby.SavePayload(
+                        CoopTitleScreenBridge.SHARED_SAVE_DIR_NAME, hostFallbackZip[0], false);
             }, System.currentTimeMillis());
             if (transferring) {
                 pendingLoadSavePath = hostSavePath;

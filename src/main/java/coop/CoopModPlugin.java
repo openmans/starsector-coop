@@ -30,6 +30,7 @@ import coop.net.CoopNetStartupConfig;
 import coop.net.CoopStallNotice;
 import coop.ui.CoopSessionIntelFeed;
 import coop.save.CoopGuestSnapshot;
+import coop.save.CoopGuestSnapshotResolver;
 import coop.save.CoopGuestSnapshotStore;
 import coop.save.CoopCampaignGuard;
 import coop.save.CoopSaveCheckpoint;
@@ -528,57 +529,118 @@ public class CoopModPlugin extends BaseModPlugin {
             return;
         }
         if (sector == null || sector.getPersistentData() == null) {
+            CoopLog.warn(CoopModPlugin.class, "Coop loaded the host's shared save but the sector has no"
+                    + " persistent data, so this guest's own fleet could not be looked up; nothing was"
+                    + " restored and nothing was overwritten");
             return;
         }
         try {
             java.util.Map<String, Object> data = sector.getPersistentData();
-            CoopGuestSnapshot snapshot = null;
-            String localPlayerId = CoopSeedSync.currentLocalPlayerId();
-            Object mapObj = data.get(CoopGuestSnapshotStore.PERSISTENT_MAP_KEY);
-            if (mapObj instanceof java.util.Map<?, ?> byPlayer) {
-                if (localPlayerId != null && !localPlayerId.trim().isEmpty()) {
-                    Object match = byPlayer.get(localPlayerId.trim());
-                    if (match instanceof CoopGuestSnapshot s) {
-                        snapshot = s;
-                    }
-                }
-                if (snapshot == null) {
-                    for (Object v : byPlayer.values()) {
-                        if (v instanceof CoopGuestSnapshot s) {
-                            snapshot = s;
-                            break;
-                        }
-                    }
-                }
+            // Whose fleet is this? The install's id, never the save's: the save was the HOST's until
+            // this guest loaded it, so its coop.localPlayerId is the host's and asking for that key is
+            // how a guest ended up with whichever snapshot the host held (see CoopGuestSnapshotResolver).
+            String installId = coop.session.CoopPlayerIdentity.readStored();
+            String playerName = sharedSaveGuestName();
+            String campaignId = CoopSeedSync.currentCampaignId();
+            CoopGuestSnapshotResolver.Match match =
+                    selectGuestSnapshot(data, installId, playerName, campaignId);
+            if (!match.found()) {
+                CoopLog.warn(CoopModPlugin.class, "Coop loaded the host's shared save but no stored fleet"
+                        + " belongs to this install (" + match.reason() + "); this guest keeps the fleet"
+                        + " the save carries, nothing was overwritten");
+                coop.ui.CoopFeed.post(
+                        coop.ui.CoopUiLang.tr(
+                                "Co-op: the host's save holds no fleet of yours yet, so you start with the"
+                                        + " fleet the save carries. Your own fleet is recorded after your"
+                                        + " first session and restored next time.",
+                                "Кооп: в сейве хоста пока нет вашего флота, поэтому вы начинаете с флота из"
+                                        + " сейва. Ваш флот запишется после первой сессии и восстановится"
+                                        + " в следующий раз."),
+                        com.fs.starfarer.api.util.Misc.getTextColor(),
+                        coop.ui.CoopFeed.Severity.IMPORTANT);
+                return;
             }
-            if (snapshot == null) {
-                Object single = data.get(CoopGuestSnapshotStore.PERSISTENT_KEY);
-                if (single instanceof CoopGuestSnapshot s) {
-                    snapshot = s;
-                }
+            CoopGuestSnapshot snapshot = match.snapshot();
+            // A record found under an older key is migrated to this install's id so the next host save
+            // writes it under the key this build will look for.
+            if (match.legacyKey() && !CoopGuestSnapshotResolver.normalizeId(installId).isEmpty()) {
+                String oldKey = match.key() == null || match.key().isEmpty() ? "<single>" : match.key();
+                CoopGuestSnapshotStore.publish(installId, snapshot);
+                CoopLog.info(CoopModPlugin.class, "Coop migrated a guest fleet snapshot from key '"
+                        + oldKey + "' to this install's player id " + installId.trim()
+                        + " (matched by " + match.matchedBy() + ")");
             }
-            if (snapshot != null) {
-                coop.save.CoopGuestSnapshotRestorer.RestoreReport report =
-                        coop.save.CoopGuestSnapshotRestorer.restore(
-                                snapshot, coop.save.CoopGuestSnapshotRestorer.liveTarget(sector));
-                if (report.applied()) {
-                    CoopLog.info(CoopModPlugin.class, "Coop restored guest fleet from shared host save: ships="
-                            + report.shipsRestored() + " credits=" + Math.round(report.creditsRestored()));
-                    coop.ui.CoopFeed.post(
-                            coop.ui.CoopUiLang.tr(
-                                    "Co-op: loaded host's shared save and restored your fleet ("
-                                            + report.shipsRestored() + " ships, "
-                                            + Math.round(report.creditsRestored()) + " credits).",
-                                    "Кооп: загружен общий сейв хоста, ваш флот и кредиты восстановлены ("
-                                            + report.shipsRestored() + " кор., "
-                                            + Math.round(report.creditsRestored()) + "¢)."),
-                            com.fs.starfarer.api.util.Misc.getPositiveHighlightColor(),
-                            coop.ui.CoopFeed.Severity.IMPORTANT);
-                }
+            coop.save.CoopGuestSnapshotRestorer.RestoreReport report =
+                    coop.save.CoopGuestSnapshotRestorer.restore(
+                            snapshot, coop.save.CoopGuestSnapshotRestorer.liveTarget(sector));
+            if (report.applied()) {
+                CoopLog.info(CoopModPlugin.class, "Coop restored guest fleet from shared host save: ships="
+                        + report.shipsRestored() + " credits=" + Math.round(report.creditsRestored())
+                        + " matchedBy=" + match.matchedBy() + " legacyKey=" + match.legacyKey());
+                coop.ui.CoopFeed.post(
+                        coop.ui.CoopUiLang.tr(
+                                "Co-op: loaded host's shared save and restored your fleet ("
+                                        + report.shipsRestored() + " ships, "
+                                        + Math.round(report.creditsRestored()) + " credits).",
+                                "Кооп: загружен общий сейв хоста, ваш флот и кредиты восстановлены ("
+                                        + report.shipsRestored() + " кор., "
+                                        + Math.round(report.creditsRestored()) + "¢)."),
+                        com.fs.starfarer.api.util.Misc.getPositiveHighlightColor(),
+                        coop.ui.CoopFeed.Severity.IMPORTANT);
+            } else {
+                CoopLog.warn(CoopModPlugin.class, "Coop found this guest's fleet snapshot in the shared"
+                        + " save but could not apply it (no player fleet or no cargo yet); the loaded"
+                        + " fleet was left as it is");
+                coop.ui.CoopFeed.post(
+                        coop.ui.CoopUiLang.tr(
+                                "Co-op: your fleet is in the host's save but could not be applied right"
+                                        + " now; the fleet from the save was left untouched.",
+                                "Кооп: ваш флот есть в сейве хоста, но применить его сейчас не удалось;"
+                                        + " флот из сейва оставлен как есть."),
+                        com.fs.starfarer.api.util.Misc.getTextColor(),
+                        coop.ui.CoopFeed.Severity.IMPORTANT);
             }
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopModPlugin.class, "Coop could not restore guest snapshot from shared save", ex);
         }
+    }
+
+    /**
+     * Which stored snapshot belongs to this install in a loaded save. Package-private and static so
+     * the decision is testable without an engine: the whole 0.4.1 regression lived in the identity
+     * this question was asked with, not in the restore itself.
+     */
+    static CoopGuestSnapshotResolver.Match selectGuestSnapshot(java.util.Map<String, Object> persistentData,
+                                                              String playerId, String playerName,
+                                                              String campaignId) {
+        return CoopGuestSnapshotResolver.resolve(persistentData, playerId, playerName, campaignId);
+    }
+
+    /**
+     * The name a snapshot of <em>this</em> install would have been captured under, used as the
+     * secondary key when a record predates the per-install id.
+     *
+     * <p>{@code coop.playerName} first because that is the exact source the capture uses
+     * ({@code CoopNetPump.localPlayerName}: option, then the character's name, then "User"), and the
+     * title-screen nickname second: a player who typed a name there and never set the option has it
+     * only in the launcher preferences. Both are optional — an empty answer just means the lookup
+     * falls back to the id alone.
+     */
+    static String sharedSaveGuestName() {
+        String name = "";
+        try {
+            name = coop.config.CoopOptionsStore.system().string(CoopOptionsRegistry.PLAYER_NAME);
+        } catch (RuntimeException | LinkageError ignored) {
+            // No settings surface: the preference below is the other source.
+        }
+        if (name == null || name.trim().isEmpty()) {
+            try {
+                name = coop.ambient.CoopTitleScreenBridge.loadPlayerName();
+            } catch (RuntimeException | LinkageError ignored) {
+                // Cosmetic key only.
+            }
+        }
+        return name == null ? "" : name.trim();
     }
 
     static void prepareAmbientWorld(com.fs.starfarer.api.campaign.SectorAPI sector) {
