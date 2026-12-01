@@ -134,8 +134,10 @@ public class CoopBattleStatusCombatPlugin extends BaseEveryFrameCombatPlugin {
      * right mouse button into {@code TOGGLE_SHIELD_OR_PHASE_CLOAK}. In a puppet arena that hull is
      * the engine's player ship, so the same press would flip the local shield <em>and</em> be read
      * by the capture — two inversions, one click, and the authority was told "down" every time the
-     * player asked for "up". This pass lets the live client claim the press first. Nothing else is
-     * touched: no other key, and no RMB outside the cockpit's own rules.
+     * player asked for "up". This pass lets the live client claim the press first. Only the RMB is
+     * consumed; the same pass also <em>reads</em> the weapon-group keys unconsumed, because vanilla
+     * consumes those on the hull before the frame's event list reaches the client (and the hull's
+     * own state, not the event, is what the capture prefers anyway).
      */
     @Override
     public void processInputPreCoreControls(float amount, List<InputEventAPI> events) {

@@ -20,6 +20,20 @@ import java.util.List;
  * toggles, ship-switch key {@code X} — with {@code F8}/{@code ]}/{@code [} kept as aliases —,
  * synchronized combat pause {@code Space}, and the vanilla Shift follow-the-cursor modifier).
  *
+ * <p><b>Weapon groups are read from the hull, not from the events, and that was the 0.4.4
+ * report.</b> The player said "it only ever fires the group that was selected by default, pressing
+ * another number changes nothing, and Ctrl+number does nothing either". The piloted hull here
+ * <em>is</em> {@code engine.getPlayerShip()}, so vanilla's own {@code CombatState.controlPlayerShip}
+ * turns the number keys into {@code SELECT_GROUP} and Ctrl+number into {@code TOGGLE_AUTOFIRE} on
+ * that hull and consumes every one of those events. The capture used to take its
+ * {@code selectedGroup}/{@code autofireMask} only from <em>unconsumed</em> events, so both stayed at
+ * their seat-time values forever and the authority kept firing group 0. The hull's own state is the
+ * truth: it already has vanilla's answer for this frame (ships advance before every-frame plugins),
+ * so {@link #capture} reads {@code getSelectedGroupAPI()} and the groups' autofire flags. The
+ * pre-core pass keeps the raw presses as a backstop for the cases vanilla does not apply them (the
+ * battle is paused, the hull's controls are still locked, a key is unbound) — one press is still one
+ * change, never two.
+ *
  * <p><b>{@code X} is the ship-switch key, and that was the 0.4.3 report.</b> The player said "the
  * default button is X" and nothing happened: {@code X} was captured as a second decelerate key, so
  * the press only slowed the hull while the authority never heard a switch request. {@code S} keeps
@@ -56,11 +70,29 @@ public final class CoopCombatInputCapture {
     private static final long SHIELD_CLICK_LOG_INTERVAL_MILLIS = 1_000L;
     /** Same throttle for the switch key: a held key is not a stream of requests. */
     private static final long SWITCH_PRESS_LOG_INTERVAL_MILLIS = 1_000L;
+    /**
+     * Same idea for the weapon groups: a change is worth a line, a held key is not. The line is
+     * delayed, never dropped — the last state always reaches the log within this window.
+     */
+    private static final long WEAPON_GROUP_LOG_INTERVAL_MILLIS = 250L;
 
     private int inputSeq;
     private int selectedGroup;
     private int autofireMask;
     private boolean autofireInitialized;
+    /** A number key one of the passes saw this frame (0-6), or -1. */
+    private int pendingGroupPress = -1;
+    /** Ctrl+number presses seen this frame, one bit per group. */
+    private int pendingAutofireToggleMask;
+    /** The hull's autofire mask at the end of the previous frame (for "did vanilla take this toggle?"). */
+    private int lastObservedAutofireMask = -1;
+    /** Group count at the previous frame; a change means a re-grouped hull and a new baseline. */
+    private int lastGroupCount;
+    /** What the last log line said, so a change (and only a change) is reported. */
+    private int loggedGroup = -1;
+    private int loggedAutofireMask = -1;
+    private long lastWeaponGroupLogAtMillis;
+
     /** The pilot's shield intent, arbitrated against the authority's stream. */
     private final CoopShieldIntent shieldIntent = new CoopShieldIntent();
     /** Set by {@link #preCoreInput} when it took an RMB press away from vanilla this frame. */
@@ -84,6 +116,13 @@ public final class CoopCombatInputCapture {
         selectedGroup = 0;
         autofireMask = 0;
         autofireInitialized = false;
+        pendingGroupPress = -1;
+        pendingAutofireToggleMask = 0;
+        lastObservedAutofireMask = -1;
+        lastGroupCount = 0;
+        loggedGroup = -1;
+        loggedAutofireMask = -1;
+        lastWeaponGroupLogAtMillis = 0L;
         shieldIntent.reset(false);
         rmbClickFromPreCore = false;
         lastShieldClickLogAtMillis = 0L;
@@ -102,6 +141,10 @@ public final class CoopCombatInputCapture {
     public void resetForShipSwitch(ShipAPI newShip) {
         selectedGroup = 0;
         autofireInitialized = false;
+        pendingGroupPress = -1;
+        pendingAutofireToggleMask = 0;
+        lastObservedAutofireMask = -1;
+        lastGroupCount = 0;
         shieldIntent.reset(false);
         rmbClickFromPreCore = false;
         lastShieldClickLogAtMillis = 0L;
@@ -162,6 +205,11 @@ public final class CoopCombatInputCapture {
         // observer steps its camera. This pass is the one place the frame's real key events are
         // guaranteed to be seen before Starsector acts on them, so it is the primary source.
         noteSwitchKeyPresses(events);
+        // Weapon groups are noted here too, but they are a backstop: vanilla applies the same keys
+        // to the piloted hull (it is the player ship) and consumes them, so the hull's state — read
+        // in capture() — is the primary source. This pass only covers the presses vanilla will not
+        // apply: paused battle, locked controls, a key nothing is bound to.
+        noteWeaponGroupPresses(events, inCommandUi);
         if (pilotedShip == null) {
             return false;
         }
@@ -231,22 +279,23 @@ public final class CoopCombatInputCapture {
                     } else if (key == Keyboard.KEY_SPACE) {
                         pausePressed = true;
                     } else if (!inCommandUi) {
-                        int grp = numberKeyToGroup(key);
-                        if (grp >= 0) {
-                            boolean ctrl = Keyboard.isKeyDown(Keyboard.KEY_LCONTROL)
-                                    || Keyboard.isKeyDown(Keyboard.KEY_RCONTROL);
-                            if (ctrl) {
-                                autofireMask ^= (1 << grp);
-                            } else {
-                                selectedGroup = grp;
-                            }
-                        }
+                        // A second look at the same press: processInputPreCoreControls already saw
+                        // it, and the note is idempotent, so one key-down is still one change even
+                        // when both passes see the event.
+                        noteWeaponGroupPress(key, ctrlDown(ev));
                     }
                 } else if (ev.isRMBDownEvent() && !inCommandUi) {
                     rmbClicked = true;
                 }
             }
         }
+
+        // Weapon groups: the hull's own state first (vanilla has already applied this frame's
+        // digits to it), then this frame's presses as the backstop for the ones vanilla did not
+        // apply. One press, one change — the "did vanilla take it?" test is what keeps a press
+        // from being counted twice.
+        resolveWeaponGroups(pilotedShip, inCommandUi);
+        logWeaponGroupsIfChanged(pilotedShip, shipNetId, nowMillis);
 
         // Edge fallbacks via LWJGL polling in case Starsector consumed the event before our plugin
         boolean rmbNow = !inCommandUi && safeMouseDown(1);
@@ -543,6 +592,239 @@ public final class CoopCombatInputCapture {
         CoopLog.info(CoopCombatInputCapture.class, "Coop pilot RMB: shield " + (nowOn ? "ON" : "OFF")
                 + " requested for " + hull + " netId=" + shipNetId
                 + " (click answers the puppet locally, the authority follows)");
+    }
+
+    /**
+     * Reads this frame's weapon-group state off the piloted hull and merges the presses the
+     * pre-core pass saw.
+     *
+     * <p>The hull is {@code engine.getPlayerShip()} in a puppet arena, so vanilla's
+     * {@code controlPlayerShip} has just turned this frame's number keys into {@code SELECT_GROUP}
+     * and Ctrl+number into {@code TOGGLE_AUTOFIRE} on it — and consumed the events, which is why
+     * reading events alone left the authority on group 0 forever. Ships advance before the
+     * every-frame plugin pass, so the state read here already contains vanilla's answer for this
+     * frame: adopting it is exactly "what the player just did".
+     *
+     * <p>A press is applied on top only when the hull did not already move to it (paused battle,
+     * locked controls, an unbound key). A Ctrl+number is a toggle, so the test is whether the hull's
+     * mask bit changed since the previous frame — if it did, vanilla already made the change and
+     * flipping it again would undo it.
+     */
+    private void resolveWeaponGroups(ShipAPI ship, boolean inCommandUi) {
+        List<WeaponGroupAPI> groups = null;
+        WeaponGroupAPI selected = null;
+        if (!inCommandUi && ship != null) {
+            try {
+                groups = ship.getWeaponGroupsCopy();
+                selected = ship.getSelectedGroupAPI();
+            } catch (RuntimeException | LinkageError ignored) {
+                groups = null;
+                selected = null;
+            }
+        }
+        int count = groups == null ? 0 : groups.size();
+        int observedGroup = groupIndexOf(selected, groups);
+        int observedMask = groups == null ? -1 : autofireMaskOf(groups);
+        int previousMask = lastObservedAutofireMask;
+        boolean groupsChanged = count > 0 && lastGroupCount > 0 && count != lastGroupCount;
+        lastGroupCount = count;
+
+        if (observedGroup >= 0) {
+            selectedGroup = observedGroup;
+        }
+        if (observedMask >= 0 && !groupsChanged) {
+            autofireMask = observedMask;
+        }
+        // A re-grouped hull (a weapon destroyed mid-battle) has a new baseline: the presses of this
+        // frame are dropped rather than compared against a mask that described different groups.
+        if (groupsChanged) {
+            pendingGroupPress = -1;
+            pendingAutofireToggleMask = 0;
+        }
+
+        // A number key: an explicit request, so it wins over a stale hull state.
+        if (pendingGroupPress >= 0) {
+            int grp = pendingGroupPress;
+            pendingGroupPress = -1;
+            if (count == 0 || grp < count) {
+                selectedGroup = grp;
+                if (count > 0 && observedGroup != grp) {
+                    // The hull did not take it itself (paused, locked, unbound): make it show the
+                    // same group the authority is about to fire, so the HUD highlight is truthful.
+                    giveSelectGroup(ship, grp);
+                }
+            }
+        }
+
+        // Ctrl+number: one toggle per press, exactly once.
+        if (pendingAutofireToggleMask != 0) {
+            int toggles = pendingAutofireToggleMask;
+            pendingAutofireToggleMask = 0;
+            for (int i = 0; i < Math.min(count, 7); i++) {
+                int bit = 1 << i;
+                if ((toggles & bit) == 0) {
+                    continue;
+                }
+                boolean vanillaTook = observedMask >= 0 && previousMask >= 0
+                        && ((observedMask ^ previousMask) & bit) != 0;
+                if (vanillaTook) {
+                    continue; // already in autofireMask: adopted from the hull above
+                }
+                autofireMask ^= bit;
+                applyAutofireToPuppet(groups.get(i), (autofireMask & bit) != 0);
+            }
+        }
+
+        lastObservedAutofireMask = observedMask;
+    }
+
+    /** The index of the hull's selected group, or -1 when the hull cannot answer. Testable. */
+    static int groupIndexOf(WeaponGroupAPI selected, List<WeaponGroupAPI> groups) {
+        if (selected == null || groups == null) {
+            return -1;
+        }
+        for (int i = 0; i < Math.min(groups.size(), 7); i++) {
+            if (groups.get(i) == selected) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /** The autofire flags of a hull's weapon groups as a bitmask, 7 bits. Testable. */
+    static int autofireMaskOf(List<WeaponGroupAPI> groups) {
+        if (groups == null) {
+            return -1;
+        }
+        int mask = 0;
+        for (int i = 0; i < Math.min(groups.size(), 7); i++) {
+            WeaponGroupAPI g = groups.get(i);
+            if (g != null && g.isAutofiring()) {
+                mask |= (1 << i);
+            }
+        }
+        return mask;
+    }
+
+    private static void giveSelectGroup(ShipAPI ship, int group) {
+        if (ship == null) {
+            return;
+        }
+        try {
+            ship.giveCommand(com.fs.starfarer.api.combat.ShipCommand.SELECT_GROUP, null, group);
+        } catch (RuntimeException | LinkageError ignored) {
+            // A hull that refuses the command still gets the right group from the authority.
+        }
+    }
+
+    private static void applyAutofireToPuppet(WeaponGroupAPI group, boolean on) {
+        if (group == null) {
+            return;
+        }
+        try {
+            if (on && !group.isAutofiring()) {
+                group.toggleOn();
+            } else if (!on && group.isAutofiring()) {
+                group.toggleOff();
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // Same: the authority's copy is the one that fires.
+        }
+    }
+
+    /**
+     * One line per change (throttled, delayed rather than dropped): the next live report has to
+     * say what the client actually put in the packet, before anyone blames the authority.
+     */
+    private void logWeaponGroupsIfChanged(ShipAPI ship, int shipNetId, long nowMillis) {
+        if (selectedGroup == loggedGroup && autofireMask == loggedAutofireMask) {
+            return;
+        }
+        if (nowMillis - lastWeaponGroupLogAtMillis < WEAPON_GROUP_LOG_INTERVAL_MILLIS) {
+            return; // the change is logged on a later frame; lastLogged is left alone on purpose
+        }
+        lastWeaponGroupLogAtMillis = nowMillis;
+        loggedGroup = selectedGroup;
+        loggedAutofireMask = autofireMask;
+        int count = 0;
+        try {
+            List<WeaponGroupAPI> groups = ship == null ? null : ship.getWeaponGroupsCopy();
+            count = groups == null ? 0 : groups.size();
+        } catch (RuntimeException | LinkageError ignored) {
+            count = 0;
+        }
+        CoopLog.info(CoopCombatInputCapture.class, "Coop pilot weapon groups: seat netId=" + shipNetId
+                + " sends group " + selectedGroup + " of " + count
+                + ", autofire mask " + describeMask(autofireMask)
+                + " (read off the piloted hull after vanilla's own controls; the authority fires"
+                + " that group)");
+    }
+
+    /** {@code 0b0000011} plus the group numbers, so a log line reads without a decoder ring. */
+    static String describeMask(int mask) {
+        StringBuilder bits = new StringBuilder("0b");
+        StringBuilder on = new StringBuilder();
+        for (int i = 6; i >= 0; i--) {
+            bits.append((mask & (1 << i)) != 0 ? '1' : '0');
+        }
+        for (int i = 0; i < 7; i++) {
+            if ((mask & (1 << i)) != 0) {
+                on.append(on.length() == 0 ? "" : ",").append(i);
+            }
+        }
+        return bits + (on.length() == 0 ? " (none)" : " (" + on + ")");
+    }
+
+    /**
+     * Notes a number key press. Both passes call this for the same physical press, so it must be
+     * idempotent: a plain number sets the pending group, a Ctrl+number sets its bit.
+     */
+    private void noteWeaponGroupPress(int key, boolean ctrl) {
+        int grp = numberKeyToGroup(key);
+        if (grp < 0) {
+            return;
+        }
+        if (ctrl) {
+            pendingAutofireToggleMask |= (1 << grp);
+        } else {
+            pendingGroupPress = grp;
+        }
+    }
+
+    /**
+     * The pre-core pass's view of this frame's number keys. It runs before Starsector's core
+     * controls, so it sees them unconsumed — but it does not consume them: vanilla applying them to
+     * the piloted hull is what keeps the local HUD and the selected group in step.
+     */
+    private void noteWeaponGroupPresses(List<InputEventAPI> events, boolean inCommandUi) {
+        if (inCommandUi) {
+            return; // the number keys are fleet orders in the command UI
+        }
+        for (InputEventAPI ev : events) {
+            if (ev == null) {
+                continue;
+            }
+            try {
+                if (ev.isConsumed() || !ev.isKeyDownEvent()) {
+                    continue;
+                }
+                noteWeaponGroupPress(ev.getEventValue(), ctrlDown(ev));
+            } catch (RuntimeException | LinkageError ignored) {
+                // An event we cannot read is not a press.
+            }
+        }
+    }
+
+    /** Ctrl as the event saw it, with the held-key state as a fallback for a bare event. */
+    private static boolean ctrlDown(InputEventAPI ev) {
+        try {
+            if (ev.isCtrlDown()) {
+                return true;
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // Fall through to the polling answer.
+        }
+        return safeKeyDown(Keyboard.KEY_LCONTROL) || safeKeyDown(Keyboard.KEY_RCONTROL);
     }
 
     private static int numberKeyToGroup(int key) {
