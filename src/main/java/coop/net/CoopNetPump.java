@@ -15105,11 +15105,18 @@ public class CoopNetPump implements EveryFrameScript {
             }
             dummyAllies.setLocation(px, py);
             dummyEnemies.setLocation(px, py);
-            // Minimal starter marker ship on each side (immediately removed on frame 1 of initPuppetArena)
+            // Minimal starter marker ship on each side (removed by initPuppetArena, or by the client's
+            // sweep once it has actually deployed). The ally marker MUST be flagged as an ally: a
+            // non-ally flagship of the player's fleet is what vanilla's CombatFleetManager promotes to
+            // the engine's player ship, and in the observer arena that made the camera/HUD read as
+            // "I am stuck to the host commander's flagship" - a hull the player does not fly and must
+            // not see as theirs.
             String markerVariant = Global.getSettings().doesVariantExist("hound_Standard")
                     ? "hound_Standard" : "shuttle_Standard";
             try {
-                dummyAllies.getFleetData().addFleetMember(markerVariant);
+                com.fs.starfarer.api.fleet.FleetMemberAPI allyMarker =
+                        dummyAllies.getFleetData().addFleetMember(markerVariant);
+                coop.combat.live.CoopArenaMarker.neutralise(allyMarker);
                 dummyEnemies.getFleetData().addFleetMember(markerVariant);
             } catch (RuntimeException ignored) {
             }

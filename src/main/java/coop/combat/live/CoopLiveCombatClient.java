@@ -77,10 +77,9 @@ public final class CoopLiveCombatClient {
      * far under strength. The authority's real CR overwrites this immediately after the spawn.
      */
     private static final float MIN_DEPLOYABLE_CR = 0.1f;
-    /** Observer camera: zoomed out enough to read the whole fight without a pilot ship to follow. */
-    private static final float OBSERVER_VIEW_MULT = 0.6f;
-    /** Observer camera on a focused hull: vanilla zoom, so the ship reads like a cockpit view. */
-    private static final float OBSERVER_FOCUS_VIEW_MULT = 1f;
+    // The observer camera's zoom levels and rect arithmetic live in CoopObserverCamera: viewMult is
+    // world units per screen pixel and vanilla derives it from the rect width, so the two have to be
+    // written as one `set(...)` call (see the class comment there).
 
     private static final class ShipInterpTarget {
         float x, y, vx, vy, facing, angVel;
@@ -186,6 +185,23 @@ public final class CoopLiveCombatClient {
     private boolean observerCameraLogged;
     /** Whether the viewport is under the observer camera's external control right now. */
     private boolean observerViewportHeld;
+    /**
+     * The focus the last camera log line described. {@code Integer.MIN_VALUE} = nothing logged yet, so
+     * the first frame reports where the camera went even before the first key press.
+     */
+    private int observerCameraFocusLogged = Integer.MIN_VALUE;
+    /** Set by a focus press, cleared by the frame that shows and logs its camera. */
+    private boolean observerFocusNoticePending;
+    /** A viewport that refuses the camera is worth one WARN per arena, not one per frame. */
+    private boolean observerCameraRefusedWarned;
+    /** One line per arena naming the hull vanilla thinks the observer is flying. */
+    private boolean observerShipBindingLogged;
+    /** Starter/marker hulls the stream does not know, removed once they actually deploy. */
+    private int starterMarkersSwept;
+    /** How long after the arena opens to keep looking for the delayed marker deployment. */
+    private static final long STARTER_MARKER_SWEEP_MILLIS = 15_000L;
+    /** The seat this client last flew, so a switch is reported exactly once (event or spawn path). */
+    private int appliedSeatNetId = -1;
     /** Ghost culls this battle: proves in a log that vanished ships are removed, not just hidden. */
     private int removedShipCount;
     private int reportedRemovedShipCount;
@@ -319,6 +335,9 @@ public final class CoopLiveCombatClient {
                 // not ready for battle, controls are locked". Unlocking and blocking only the weapon
                 // commands leaves a working cockpit whose shots stay the authority's business.
                 keepPilotCockpit(piloted);
+                // A seat change is invisible from the cockpit unless it says so: one notice, one log,
+                // and the log names whether the engine really took the new hull as the player ship.
+                notePilotSeatApplied(engine, piloted);
             }
             suppressLocalAutonomy();
 
@@ -434,6 +453,12 @@ public final class CoopLiveCombatClient {
         lastObserverFocusKey = 0;
         observerCameraLogged = false;
         observerViewportHeld = false;
+        observerCameraFocusLogged = Integer.MIN_VALUE;
+        observerFocusNoticePending = false;
+        observerCameraRefusedWarned = false;
+        observerShipBindingLogged = false;
+        starterMarkersSwept = 0;
+        appliedSeatNetId = -1;
         projectilesById.clear();
         projectileHolds.clear();
         deathVisualApplied.clear();
@@ -1417,6 +1442,7 @@ public final class CoopLiveCombatClient {
                 int previousSeat = session.pilotedShipNetId();
                 session.setPilotedShipNetId(ev.argInt1());
                 ShipAPI next = shipsByNetId.get(ev.argInt1());
+                boolean sameSeat = appliedSeatNetId > 0 && ev.argInt1() == appliedSeatNetId;
                 if (next != null) {
                     try {
                         keepPilotCockpit(next);
@@ -1429,10 +1455,24 @@ public final class CoopLiveCombatClient {
                 // The one line that proves the authority's answer reached the cockpit. A seat whose
                 // hull has not streamed in yet is not a failure: the spawn path seats it when it
                 // arrives, and the input stream already names the new netId.
-                CoopLog.info(CoopLiveCombatClient.class, "Coop pilot switch: the authority moved our"
-                        + " seat netId=" + previousSeat + " -> " + ev.argInt1()
-                        + (next == null ? " (that hull has not streamed in yet)"
-                        : " (" + shipNameOf(ev.argInt1()) + ")"));
+                if (sameSeat) {
+                    // X did reach the authority, and the ring had no other hull: say so, otherwise a
+                    // confirmed "stay in this ship" is indistinguishable from a dead key.
+                    CoopLog.info(CoopLiveCombatClient.class, "Coop pilot switch: the authority kept our"
+                            + " seat at netId=" + ev.argInt1() + " ("
+                            + (next == null ? "hull not streamed" : shipNameOf(ev.argInt1()))
+                            + "); no other hull was offered");
+                    showCombatNotice(engine, CoopUiLang.tr(
+                            "Ship unchanged: " + (next == null ? "#" + ev.argInt1() : shipNameOf(ev.argInt1()))
+                                    + " (no other hull to switch to)",
+                            "Корабль прежний: " + (next == null ? "#" + ev.argInt1() : shipNameOf(ev.argInt1()))
+                                    + " (других своих корпусов нет)"));
+                } else {
+                    CoopLog.info(CoopLiveCombatClient.class, "Coop pilot switch: the authority moved our"
+                            + " seat netId=" + previousSeat + " -> " + ev.argInt1()
+                            + (next == null ? " (that hull has not streamed in yet)"
+                            : " (" + shipNameOf(ev.argInt1()) + ")"));
+                }
             }
             case CoopCombatNetCodec.EVT_PAUSE -> {
                 boolean paused = ev.argInt1() != 0;
@@ -1597,14 +1637,18 @@ public final class CoopLiveCombatClient {
     }
 
     /**
-     * Observer camera: vanilla follows {@code getPlayerShip()}, which is null here, so the viewport
-     * is put under external control. With no hull focused the centre is the middle of the streamed
-     * ships; with one it is that hull, followed frame by frame, so the observer watches the fight
-     * from the side of a ship it owns without steering it.
+     * Observer camera: vanilla follows {@code getPlayerShip()}, which is a seatless shuttle pod here,
+     * so the viewport is put under external control. With no hull focused the centre is the middle of
+     * the live ships; with one it is that hull, followed frame by frame, so the observer watches the
+     * fight from the side of a ship it owns without steering it.
      *
      * <p>This runs for a seat-less arena as well as for an {@code observer=true} one: without a hull
      * to fly there is no vanilla camera to inherit, and leaving the viewport alone was exactly the
      * "the camera does nothing in AI-ally mode" report.
+     *
+     * <p>Every write is a rect through {@link CoopObserverCamera}, and every switch reads the viewport
+     * back and logs both numbers: a camera that "doesn't move" is then either a viewport that refused
+     * the write (logged as NOT accepted, with the values it kept) or a focus that never changed.
      */
     private void applyObserverCamera(CombatEngineAPI engine, List<InputEventAPI> events,
                                      boolean observerMode) {
@@ -1619,21 +1663,170 @@ public final class CoopLiveCombatClient {
             vp.setExternalControl(true);
             observerViewportHeld = true;
             vp.setEverythingNearViewport(true);
-            vp.setCenter(CoopObserverFocus.focusPoint(focusedLocation(), shipsByNetId.values(),
-                    engine.getMapWidth() * 0.5f, engine.getMapHeight() * 0.5f));
-            vp.setViewMult(observerFocusNetId == CoopObserverFocus.OVERVIEW
-                    ? OBSERVER_VIEW_MULT : OBSERVER_FOCUS_VIEW_MULT);
+            noteObserverShipBinding(engine);
+            sweepStarterMarkers(engine);
+            boolean overview = observerFocusNetId == CoopObserverFocus.OVERVIEW;
+            Vector2f centre = CoopObserverFocus.focusPoint(focusedLocation(), shipsByNetId.values(),
+                    engine.getMapWidth() * 0.5f, engine.getMapHeight() * 0.5f);
+            CoopObserverCamera.Applied applied =
+                    CoopObserverCamera.apply(vp, centre, CoopObserverCamera.viewMultFor(overview));
+
+            boolean focusMoved = observerCameraFocusLogged != observerFocusNetId;
+            boolean pressed = observerFocusNoticePending;
+            observerFocusNoticePending = false;
+            if (pressed || focusMoved) {
+                observerCameraFocusLogged = observerFocusNetId;
+                String what = "Coop observer camera: " + describeObserverFocus(observerFocusNetId)
+                        + " " + observerPlaceInCycle() + " -> " + CoopObserverCamera.describe(applied);
+                if (applied != null && !applied.accepted() && !observerCameraRefusedWarned) {
+                    observerCameraRefusedWarned = true;
+                    CoopLog.warn(CoopLiveCombatClient.class, what + " - the viewport did not take"
+                            + " the requested centre/zoom; the camera will keep re-asking every frame");
+                } else {
+                    CoopLog.info(CoopLiveCombatClient.class, what);
+                }
+                if (pressed) {
+                    showCombatNotice(engine, observerCameraNotice());
+                }
+            }
             if (!observerCameraLogged) {
                 observerCameraLogged = true;
                 CoopLog.info(CoopLiveCombatClient.class, "Coop observer camera: the viewport is"
                         + " driven by the co-op client (" + (observerMode ? "observer arena"
                         : "no seat yet: a pilot waiting for its hull")
-                        + ", " + liveOwnNetIds().length + " own hull(s) to follow,"
+                        + "), " + liveOwnNetIds().length + " own hull(s) to follow,"
                         + " [X]/[F8]/[] steps the focus forward, [[] back)");
             }
         } catch (RuntimeException | LinkageError ignored) {
             // A viewport that refuses external control only costs the observer the follow camera.
         }
+    }
+
+    /**
+     * Names the hull vanilla would follow if external control ever lapsed. In the AI-ally arena that
+     * used to be the temporary dummy fleet's flagship (the marker ship added only to open a
+     * {@code CombatEngineAPI}), which read as "I am stuck to the host commander's ship". The launcher
+     * now marks that hull as an ally so vanilla leaves the shuttle-pod player ship in place, and this
+     * line is how the next log proves which of the two happened.
+     */
+    private void noteObserverShipBinding(CombatEngineAPI engine) {
+        if (observerShipBindingLogged) {
+            return;
+        }
+        observerShipBindingLogged = true;
+        try {
+            ShipAPI ship = engine.getPlayerShip();
+            if (ship == null) {
+                CoopLog.info(CoopLiveCombatClient.class,
+                        "Coop observer camera: vanilla player ship is <none>");
+                return;
+            }
+            String name;
+            try {
+                name = ship.getName() == null ? "" : ship.getName();
+            } catch (RuntimeException | LinkageError ex) {
+                name = "";
+            }
+            boolean streamed = shipsByNetId.containsValue(ship);
+            boolean shuttle;
+            try {
+                shuttle = ship.isShuttlePod();
+            } catch (RuntimeException | LinkageError ex) {
+                shuttle = false;
+            }
+            CoopLog.info(CoopLiveCombatClient.class, "Coop observer camera: vanilla player ship is "
+                    + (shuttle ? "a seatless shuttle pod" : "hull \"" + name + "\"")
+                    + (shuttle ? "" : " owner=" + safeOwnerOf(ship))
+                    + (streamed ? " (a streamed co-op hull)" : " (not a streamed co-op hull)")
+                    + "; the observer camera does not follow it");
+        } catch (RuntimeException | LinkageError ignored) {
+        }
+    }
+
+    private static int safeOwnerOf(ShipAPI ship) {
+        try {
+            return ship.getOwner();
+        } catch (RuntimeException | LinkageError ex) {
+            return -1;
+        }
+    }
+
+    /**
+     * Removes the temporary hulls the arena was opened with. {@code initPuppetArena} sweeps on its
+     * first frame, but vanilla deploys the dummy fleets' marker ships a moment later — the shipped log
+     * said "removed 0 marker ship(s)" while the marker was still there, became the engine's player
+     * ship and skewed the wide shot's centre of mass. This sweep runs until the arena is a few seconds
+     * old and only ever removes a non-fighter the stream does not own, so a puppet (or a fighter a
+     * puppet launched) is never touched.
+     */
+    private void sweepStarterMarkers(CombatEngineAPI engine) {
+        if (shipsByNetId.isEmpty()
+                || System.currentTimeMillis() - arenaStartedAtMillis > STARTER_MARKER_SWEEP_MILLIS) {
+            return;
+        }
+        int removed = 0;
+        for (ShipAPI ship : List.copyOf(engine.getShips())) {
+            if (ship == null || shipsByNetId.containsValue(ship)) {
+                continue;
+            }
+            try {
+                if (!ship.isAlive() || ship.isHulk()
+                        || ship.isFighter() || ship.isDrone() || ship.isStationModule()) {
+                    continue;
+                }
+            } catch (RuntimeException | LinkageError ex) {
+                continue;
+            }
+            try {
+                engine.removeEntity(ship);
+                removed++;
+            } catch (RuntimeException | LinkageError ignored) {
+                // A marker the engine refuses to remove is cosmetic; the sweep retries next frame.
+            }
+        }
+        if (removed > 0) {
+            starterMarkersSwept += removed;
+            CoopLog.info(CoopLiveCombatClient.class, "Coop puppet arena: removed " + removed
+                    + " local starter/marker hull(s) the stream does not own (total "
+                    + starterMarkersSwept + "); the observer camera and HUD see only streamed ships");
+        }
+    }
+
+    /** A combat HUD line the observer cannot miss on a key press; the status line is small. */
+    private void showCombatNotice(CombatEngineAPI engine, String text) {
+        if (text == null || text.isEmpty()) {
+            return;
+        }
+        try {
+            CombatUIAPI ui = engine.getCombatUI();
+            if (ui != null) {
+                ui.addMessage(0, new Color(255, 210, 120), text);
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+        }
+    }
+
+    /** Short line for the combat message log: the selected hull and its place in the cycle. */
+    private String observerCameraNotice() {
+        if (observerFocusNetId == CoopObserverFocus.OVERVIEW) {
+            return CoopUiLang.tr("Observer: wide shot", "Наблюдатель: общий план");
+        }
+        String name = shipNameOf(observerFocusNetId);
+        if (name.isEmpty()) {
+            name = "#" + observerFocusNetId;
+        }
+        return CoopUiLang.tr("Observer: camera on " + name + " " + observerPlaceInCycle(),
+                "Наблюдатель: камера на «" + name + "» " + observerPlaceInCycle());
+    }
+
+    /** " (2/7)" for the focused hull, empty when it is not in the cycle any more. */
+    private String observerPlaceInCycle() {
+        if (observerFocusNetId == CoopObserverFocus.OVERVIEW) {
+            return "";
+        }
+        int[] liveOwn = liveOwnNetIds();
+        int at = CoopObserverFocus.indexOf(observerFocusNetId, liveOwn);
+        return at < 0 ? "" : "(" + (at + 1) + "/" + liveOwn.length + ")";
     }
 
     /**
@@ -1652,8 +1845,76 @@ public final class CoopLiveCombatClient {
             if (vp != null) {
                 vp.setExternalControl(false);
             }
+            CoopLog.info(CoopLiveCombatClient.class, "Coop observer camera: handed the viewport back to"
+                    + " vanilla (a pilot seat exists: netId=" + session.pilotedShipNetId() + ")");
         } catch (RuntimeException | LinkageError ignored) {
             // A viewport that refuses to be handed back only costs the first frames of the cockpit.
+        }
+    }
+
+    /**
+     * Reports a seat change once: a HUD line the pilot cannot miss, plus the log line that proves the
+     * engine took the hull. The old cockpit gave no feedback at all, so a switch that landed on a
+     * hull of the same class, or one the engine quietly refused, read exactly like a dead key.
+     */
+    private void notePilotSeatApplied(CombatEngineAPI engine, ShipAPI piloted) {
+        int netId = session.pilotedShipNetId();
+        if (netId == appliedSeatNetId) {
+            return;
+        }
+        int previous = appliedSeatNetId;
+        appliedSeatNetId = netId;
+        String name = shipNameOf(netId);
+        if (name.isEmpty()) {
+            try {
+                name = piloted.getName() == null ? "" : piloted.getName().trim();
+            } catch (RuntimeException | LinkageError ignored) {
+                name = "";
+            }
+        }
+        if (name.isEmpty()) {
+            name = "#" + netId;
+        }
+        boolean engineTook;
+        ShipAPI engineShip;
+        try {
+            engineShip = engine.getPlayerShip();
+            engineTook = engineShip == piloted;
+        } catch (RuntimeException | LinkageError ex) {
+            engineShip = null;
+            engineTook = false;
+        }
+        // Hand the viewport back with the new hull already in the middle: the release only drops
+        // external control, and the first vanilla frame would otherwise re-centre a frame later. The
+        // multiplier is vanilla's own (1.0), so a player zoom set afterwards is not fought.
+        String camera = "";
+        if (engineTook) {
+            try {
+                Vector2f at = piloted.getLocation();
+                CoopObserverCamera.Applied applied = CoopObserverCamera.apply(
+                        engine.getViewport(), at, 1f);
+                camera = " | camera: " + CoopObserverCamera.describeCentreAndZoom(applied);
+            } catch (RuntimeException | LinkageError ignored) {
+                camera = " | camera: could not be re-centred";
+            }
+        }
+        CoopLog.info(CoopLiveCombatClient.class, "Coop pilot ship: seat netId="
+                + (previous < 0 ? "none" : String.valueOf(previous)) + " -> " + netId
+                + " (\"" + name + "\"), setPlayerShipExternal " + (engineTook
+                ? "took: the camera and HUD now follow this hull"
+                : "did NOT take (engine player ship is "
+                + (engineShip == null ? "<none>"
+                : "\"" + safeShipName(engineShip) + "\"") + ")") + camera);
+        showCombatNotice(engine, CoopUiLang.tr(
+                "Ship: " + name + " | you have control",
+                "Корабль: " + name + " | управление у тебя"));
+    }
+
+    private static String safeShipName(ShipAPI ship) {
+        try {
+            return ship.getName() == null ? "" : ship.getName();
+        } catch (RuntimeException | LinkageError ex) {
+            return "";
         }
     }
 
@@ -1674,6 +1935,7 @@ public final class CoopLiveCombatClient {
         int before = observerFocusNetId;
         if (before != CoopObserverFocus.OVERVIEW && CoopObserverFocus.indexOf(before, liveOwn) < 0) {
             observerFocusNetId = CoopObserverFocus.focusAfterLoss(before, liveOwn);
+            observerFocusNoticePending = true;
             CoopLog.info(CoopLiveCombatClient.class, "Coop observer focus: hull netId=" + before
                     + " is gone, camera moved to " + describeObserverFocus(observerFocusNetId)
                     + " (" + liveOwn.length + " own hull(s) left)");
@@ -1685,6 +1947,9 @@ public final class CoopLiveCombatClient {
         if (step != 0) {
             int key = lastObserverFocusKey;
             observerFocusNetId = CoopObserverFocus.stepFocusNetId(observerFocusNetId, liveOwn, step);
+            // Shown and logged by the camera frame even when the cycle has one hull (netId unchanged),
+            // otherwise a press on a single-ship fleet would still read as "the key does nothing".
+            observerFocusNoticePending = true;
             CoopLog.info(CoopLiveCombatClient.class, "Coop observer focus: ["
                     + CoopShipSwitchKey.nameOf(key) + "] -> " + describeObserverFocus(observerFocusNetId)
                     + " (" + liveOwn.length + " own hull(s) alive)");
@@ -1810,9 +2075,10 @@ public final class CoopLiveCombatClient {
      */
     private String observerStatusLine() {
         if (observerFocusNetId == CoopObserverFocus.OVERVIEW) {
+            int live = liveOwnNetIds().length;
             return CoopUiLang.tr(
-                    "Observer: watching the battle | [X] Next own ship",
-                    "Наблюдатель: ты смотришь бой | [X] Следующий свой корабль");
+                    "Observer: wide shot (" + live + " own ship(s)) | [X] Next own ship",
+                    "Наблюдатель: общий план (" + live + " своих) | [X] Следующий свой корабль");
         }
         String name = shipNameOf(observerFocusNetId);
         if (name.isEmpty()) {

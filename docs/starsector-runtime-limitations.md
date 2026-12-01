@@ -478,6 +478,16 @@ The colony screen reached from the command tab (`CoreUITabId.OUTPOSTS`) docks no
 
 `CoopStoryChainGate` publishes `$coopIsGuest` on sector memory from the `CoopModPlugin.beginGameSession()` prologue (set on a guest launch, unset on host or no-role). Nine vanilla `rules.csv` rows are replaced by id with `!$global.coopIsGuest` appended: `goToTheGABarEventOption`, `goToGA_barEvent`, `gaAddOptionMeetProvost`, `gaIntro2surveyOpen`, `gaDHOhookStart`, `gaDHOhookStartDev`, `gaDHOjustFoundArrayStart`, `hamatsu_PostShipRecoverySpecial`, `gaDevMenuOption`. Everything downstream of the Galatia Academy chain tests state only those roots can write. Tutorial-only entries are unreachable because the mod forces the tutorial skip. `CoopRulesFileTest` pins the gate on every root and the file's id uniqueness. The commission rows under Storage above use the same mechanism.
 
+## Live combat camera and the player ship
+
+Read off `CombatViewport`, `CombatState` and `CombatFleetManager` while fixing the observer camera (0.4.5).
+
+- `CombatViewport.setViewMult` and `setCenter` are not independent: `set(...)` derives `viewMult = width * worldXtoScreenX / screenWidth`, and the renderer projects `screen = (world - llx) / viewMult`. Writing a zoom with `setViewMult` after `setCenter` leaves the rect and the projection disagreeing, so the world is drawn from the rect's corner and the requested centre is not on screen. Write the rect once (`set(cx - w/2, cy - h/2, w, h)`); `width / viewMult` is a full screen of world units, so scaling both by `target / current` produces exactly the target multiplier on any screen scale.
+- `viewMult` is world units per screen pixel: **smaller is closer**. A "wide shot" needs a multiplier above 1.0, not below it.
+- `CombatFleetManager.addFleetMember` promotes a deployed member to `CombatEngine.getPlayerShip()` when it is `owner == 0`, `!isAlly()` and `isFlagship()`. Any temporary fleet created only to open a battle must flag its marker `setAlly(true)`, or the arena opens with that hull as the player's ship (the observer HUD then shows the dummy fleet commander's flagship).
+- `CombatEngine.getPlayerShip()` never returns null in a live battle: it lazily creates a `shuttlepod_xfer` "Command Shuttle" and `CombatState.init` installs it as the player ship. That shuttle pod is the correct "no seat" state — the HUD hides the ship card and most controls early-return on `isShuttlePod()`.
+- `CombatEngine.setPlayerShipExternal(null)` is unsafe: `CombatState.setPlayerShip(null)` assigns `playerShip = null` and then dereferences it (`playerShip.getShield()`), leaving a half-applied state. Never call it with null.
+
 ## Engine call costs (measured 2026-08-20)
 
 Measured with `coop.util.CoopFrameProfiler` (`-Dcoop.debug.frameProfile=true`) after the `ORBIT_SNAPSHOT` apply was caught doing about 70 sector-wide `getEntityById` scans per second (67 to 82 ms single-frame stalls).
