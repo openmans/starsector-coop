@@ -8574,6 +8574,11 @@ public class CoopNetPump implements EveryFrameScript {
 
             @Override
             public CoopNetService.PreGameDropInPlan prepareJoin(String playerName) {
+                return prepareJoin(playerName, "");
+            }
+
+            @Override
+            public CoopNetService.PreGameDropInPlan prepareJoin(String playerName, String playerId) {
                 String seed = "";
                 try {
                     seed = sectorSeedStringSupplier.get();
@@ -8590,8 +8595,18 @@ public class CoopNetPump implements EveryFrameScript {
                 } catch (RuntimeException | LinkageError ignored) {
                 }
                 int port = service.boundPort();
-                byte[] personal = coop.ambient.CoopTitleScreenBridge.loadPlayerSaveZip(playerName);
+                coop.ambient.CoopGuestVaultIndex.Pick vaultPick =
+                        coop.ambient.CoopTitleScreenBridge.findPlayerSaveZip(playerName, playerId);
+                byte[] personal = vaultPick.found()
+                        ? coop.ambient.CoopTitleScreenBridge.loadPlayerSaveZipFor(playerName, playerId) : null;
                 String hostSave = coop.ambient.CoopTitleScreenBridge.findLatestHostSaveDirPath();
+                CoopLog.info(CoopNetPump.class, "Coop drop-in vault lookup for '" + playerName
+                        + "' (id=" + playerId + "): "
+                        + (vaultPick.found()
+                                ? "serving own save " + vaultPick.key() + " (matchedBy="
+                                        + vaultPick.matchedBy() + ")"
+                                : "no own save [" + vaultPick.candidateSummary() + "]; "
+                                        + vaultPick.reason()));
                 CoopGuestSaveChoice.Choice choice = CoopGuestSaveChoice.choose(
                         personal != null && personal.length > 0,
                         hostSave != null && !hostSave.isEmpty());
@@ -9249,14 +9264,19 @@ public class CoopNetPump implements EveryFrameScript {
         if (!match.found()) {
             CoopLog.info(CoopNetPump.class, "Coop has no stored fleet for guest " + playerId
                     + " (name='" + (playerName == null ? "" : playerName.trim()) + "', reason="
-                    + match.reason() + "); nothing will be restored and the guest keeps the fleet its"
-                    + " loaded save carries");
+                    + match.reason() + "); nothing is sent. A guest that joined with the host's shared"
+                    + " save is given this mod's starter fleet by CoopModPlugin (never the host's ships);"
+                    + " a guest with its own save keeps its own fleet");
             postFeed(FEED_GUEST_FLEET, clockMillis.getAsLong(),
                     coop.ui.CoopUiLang.tr(
                             "Co-op: no saved fleet for \"" + displayNameOf(playerId, playerName)
-                                    + "\" in this campaign yet - they play the fleet their save carries.",
+                                    + "\" in this campaign yet - if they joined with the host's save they"
+                                    + " start with the mod's starter fleet; a guest with their own save"
+                                    + " keeps their fleet.",
                             "Кооп: сохранённого флота игрока «" + displayNameOf(playerId, playerName)
-                                    + "» в этой кампании пока нет - он играет флотом из своего сейва."),
+                                    + "» в этой кампании пока нет - если он вошёл с сейвом хоста, он"
+                                    + " начинает со стартового флота мода; гость со своим сейвом сохраняет"
+                                    + " свой флот."),
                     FEED_WARN_COLOR);
             return;
         }
@@ -9772,9 +9792,16 @@ public class CoopNetPump implements EveryFrameScript {
                     pos += ch.length;
                 }
                 boolean stored = coop.ambient.CoopTitleScreenBridge.storePlayerSaveZip(sync.playerName, assembled);
+                // Also key the same bytes by the uploader's install id: the id is stable across
+                // renames, so a guest that later announces a different nickname can still be served
+                // its own save when the launch names it (title-screen lobby HELLO carries the id).
+                boolean idStored = !sender.trim().isEmpty()
+                        && !sender.equalsIgnoreCase(sync.playerName)
+                        && coop.ambient.CoopTitleScreenBridge.storePlayerSaveZip(sender, assembled);
                 if (stored) {
                     CoopLog.info(CoopNetPump.class, "Coop stored live personal save in host vault player="
-                            + sync.playerName + " bytes=" + assembled.length);
+                            + sync.playerName + " bytes=" + assembled.length
+                            + (idStored ? " (also keyed by install id " + sender + ")" : ""));
                     postFeed(FEED_SAVE_CAUGHT_UP, clockMillis.getAsLong(),
                             coop.ui.CoopUiLang.tr(
                                     "Co-op: saved backup for \"" + sync.playerName + "\" on host.",
@@ -12004,12 +12031,15 @@ public class CoopNetPump implements EveryFrameScript {
         if (droppedBeforeTheSession(message.type()) || service.role() != CoopConnectionRole.GUEST) {
             return;
         }
-        if (!guestFreshlyAdoptedCampaign) {
+        if (!guestFreshlyAdoptedCampaign
+                && !coop.ui.CoopInGameLauncherSession.shared().loadedHostSharedSave()) {
             // A guest that kept its own save already has its fleet; overwriting it with whatever the
-            // host stored last session would silently roll back progress.
+            // host stored last session would silently roll back progress. A guest that loaded the
+            // host's shared save, however, has the HOST's fleet even when the save already carried
+            // the host's campaign id (so no id adoption happened) - it must accept the restore.
             if (CoopDebug.diagnosticsEnabled()) {
                 CoopLog.info(CoopNetPump.class, "Coop ignoring GUEST_SNAPSHOT_RESTORE: this campaign"
-                        + " was not adopted this launch");
+                        + " was not adopted this launch and the loaded save is not the host's");
             }
             return;
         }

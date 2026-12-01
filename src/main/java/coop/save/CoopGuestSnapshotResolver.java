@@ -144,7 +144,7 @@ public final class CoopGuestSnapshotResolver {
                 for (Map.Entry<String, CoopGuestSnapshot> entry : byPlayer.entrySet()) {
                     CoopGuestSnapshot candidate = entry.getValue();
                     if (candidate == null
-                            || !name.equalsIgnoreCase(normalizeName(candidate.getPlayerName()))
+                            || !nameEquals(name, candidate.getPlayerName())
                             || !campaignMatches(candidate, campaignId)) {
                         continue;
                     }
@@ -161,7 +161,7 @@ public final class CoopGuestSnapshotResolver {
                 for (Map.Entry<String, CoopGuestSnapshot> entry : byPlayer.entrySet()) {
                     CoopGuestSnapshot candidate = entry.getValue();
                     if (candidate != null && foreignCampaign.isEmpty()
-                            && name.equalsIgnoreCase(normalizeName(candidate.getPlayerName()))) {
+                            && nameEquals(name, candidate.getPlayerName())) {
                         foreignCampaign = mismatch(candidate, campaignId);
                     }
                 }
@@ -171,8 +171,7 @@ public final class CoopGuestSnapshotResolver {
         //    exactly one guest, so a match here is legitimate; a miss is not an invitation to use it.
         if (single != null) {
             boolean idMatch = !id.isEmpty() && id.equals(normalizeId(single.getPlayerId()));
-            boolean nameMatch = !name.isEmpty()
-                    && name.equalsIgnoreCase(normalizeName(single.getPlayerName()));
+            boolean nameMatch = !name.isEmpty() && nameEquals(name, single.getPlayerName());
             if (idMatch || nameMatch) {
                 Match accepted = accept(single, idMatch ? MatchedBy.ID : MatchedBy.NAME, "",
                         !id.isEmpty(), campaignId);
@@ -229,6 +228,23 @@ public final class CoopGuestSnapshotResolver {
     /** Trimmed display name, case-insensitive comparisons are the caller's. */
     public static String normalizeName(String raw) {
         return raw == null ? "" : raw.trim();
+    }
+
+    /**
+     * Names match when they are equal ignoring case <em>after</em> dropping the co-op HUD's
+     * {@code partner } label prefix on either side. The host sees the guest as {@code partner Banan}
+     * on the map, and a player may well set that label as their name; a snapshot captured under
+     * {@code Banan} must still resolve for them (and vice versa). An empty name never matches.
+     */
+    static boolean nameEquals(String a, String b) {
+        String left = identifyingName(a);
+        String right = identifyingName(b);
+        if (left.isEmpty() || right.isEmpty()) {
+            return false;
+        }
+        return left.equalsIgnoreCase(right)
+                || coop.ambient.CoopGuestVaultIndex.stripPartnerPrefix(left)
+                        .equalsIgnoreCase(coop.ambient.CoopGuestVaultIndex.stripPartnerPrefix(right));
     }
 
     /**

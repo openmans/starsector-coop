@@ -48,6 +48,13 @@ public final class CoopInGameLauncherSession {
     private boolean pendingAutoEnterGame;
     private String pendingLoadSavePath = "";
     private boolean pendingRestoreGuestFromSharedSave;
+    /**
+     * True for the rest of this launch when the loaded save was the host's shared one. Survives the
+     * one-shot {@link #pendingRestoreGuestFromSharedSave} latch because the net pump needs it at
+     * connect time: a guest that loaded the host's save must accept the host's fleet snapshot even
+     * when the save already carries the host's campaign id (so no id adoption happened).
+     */
+    private boolean loadedHostSharedSave;
 
     // Host fields
     private String hostAddress = "";
@@ -527,6 +534,10 @@ public final class CoopInGameLauncherSession {
         int port = parsePort(guestPort);
         String name = playerName.isEmpty() ? tr("Guest", "Гость") : playerName;
         lastSyncedGuestLobbySeed = guestSeed;
+        // A nickname typed here is not the name the previous session stored in the host's vault; the
+        // character name from this install's own save index is, so it must be set before startGuest
+        // sends HELLO.
+        preGameLobby.setLocalAltName(lastCharacterName());
         boolean started = preGameLobby.startGuest(host, port, guestPassword, name, System.currentTimeMillis());
         if (!started) {
             setStatus(tr("Could not connect to lobby " + host + ":" + port + ": " + preGameLobby.lastError(),
@@ -679,6 +690,24 @@ public final class CoopInGameLauncherSession {
         return true;
     }
 
+    /**
+     * The character name this install's newest save carries, or empty. It is the name a co-op
+     * session announces in-game, so it is the key the host's Player Vault most likely holds even
+     * when the title-screen nickname is something else.
+     */
+    static String lastCharacterName() {
+        try {
+            for (coop.save.CoopSaveIndexSchema.Row row : coop.save.CoopSaveIndex.readRows()) {
+                if (row != null && !row.characterName().isEmpty()) {
+                    return row.characterName();
+                }
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // An unreadable save index only means no second candidate; the lobby name still tries.
+        }
+        return "";
+    }
+
     private void syncGuestSettingsFromLobby(CoopOptionsStore store) {
         String remoteSeed = trim(preGameLobby.worldSeed());
         String remoteSize = trim(preGameLobby.worldSize());
@@ -740,11 +769,17 @@ public final class CoopInGameLauncherSession {
     }
 
     public boolean consumePendingRestoreGuestFromSharedSave() {
-        if (!pendingRestoreGuestFromSharedSave) {
-            return false;
-        }
+        boolean pending = pendingRestoreGuestFromSharedSave;
         pendingRestoreGuestFromSharedSave = false;
-        return true;
+        // Every game load passes through here (CoopModPlugin.onGameLoad), so this is also where the
+        // per-launch flag is reset: a later load of the guest's own save must not accept a restore.
+        loadedHostSharedSave = pending;
+        return pending;
+    }
+
+    /** True when this launch loaded the host's shared save (and therefore the host's fleet). */
+    public boolean loadedHostSharedSave() {
+        return loadedHostSharedSave;
     }
 
     public boolean startGameFromLobby() {
@@ -764,20 +799,34 @@ public final class CoopInGameLauncherSession {
         if (isLiveGameRuntime() && preGameLobby.totalCount() > 1) {
             String hostSavePath = CoopTitleScreenBridge.findLatestHostSaveDirPath();
             byte[][] hostFallbackZip = new byte[1][];
-            boolean transferring = preGameLobby.triggerHostStartWithPlayerSaves(guestName -> {
-                byte[] personalZip = CoopTitleScreenBridge.loadPlayerSaveZip(guestName);
+            boolean transferring = preGameLobby.triggerHostStartWithGuestIdentities(guest -> {
+                // The vault is keyed by the display name, the guest's last character name and its
+                // install id (live save sync writes all of them). Trying them together — plus their
+                // sanitized forms — is what stops a guest who renamed itself from being served the
+                // host's own save.
+                String[] vaultNames = { guest.name(), guest.altName(), guest.playerId() };
+                coop.ambient.CoopGuestVaultIndex.Pick vaultPick =
+                        CoopTitleScreenBridge.findPlayerSaveZip(vaultNames);
+                byte[] personalZip = vaultPick.found()
+                        ? CoopTitleScreenBridge.loadPlayerSaveZipFor(vaultNames) : null;
                 CoopGuestSaveChoice.Choice choice = CoopGuestSaveChoice.choose(
                         personalZip != null && personalZip.length > 0, !hostSavePath.isEmpty());
                 if (!choice.present()) {
                     // Honest refusal beats a silent null: this guest joins without a save, and the
                     // host side of the lobby is the only place that can say why.
                     CoopLog.info(CoopInGameLauncherSession.class, "Coop sends no save to guest '"
-                            + guestName + "': " + choice.reason());
+                            + guest.name() + "' (alt='" + guest.altName() + "' id=" + guest.playerId()
+                            + "): " + choice.reason() + "; vault [" + vaultPick.candidateSummary()
+                            + "] - " + vaultPick.reason());
                     return null;
                 }
                 if (choice.ownSave()) {
+                    CoopLog.info(CoopInGameLauncherSession.class, "Coop serves guest '" + guest.name()
+                            + "' (alt='" + guest.altName() + "' id=" + guest.playerId()
+                            + ") its own save from the vault: " + vaultPick.key()
+                            + " matchedBy=" + vaultPick.matchedBy());
                     return new CoopPreGameLobby.SavePayload(
-                            "save_coop_" + CoopTitleScreenBridge.sanitizePlayerVaultKey(guestName),
+                            "save_coop_" + CoopTitleScreenBridge.sanitizePlayerVaultKey(guest.name()),
                             personalZip, true);
                 }
                 if (hostFallbackZip[0] == null) {
@@ -785,10 +834,14 @@ public final class CoopInGameLauncherSession {
                 }
                 if (hostFallbackZip[0] == null || hostFallbackZip[0].length == 0) {
                     CoopLog.warn(CoopInGameLauncherSession.class, "Coop could not package the host's save"
-                            + " at " + hostSavePath + " for guest '" + guestName + "'; that guest will"
+                            + " at " + hostSavePath + " for guest '" + guest.name() + "'; that guest will"
                             + " start without a save from this host");
                     return null;
                 }
+                CoopLog.info(CoopInGameLauncherSession.class, "Coop serves guest '" + guest.name()
+                        + "' (alt='" + guest.altName() + "' id=" + guest.playerId()
+                        + ") the host's shared save: no own vault record [" + vaultPick.candidateSummary()
+                        + "] - " + vaultPick.reason());
                 return new CoopPreGameLobby.SavePayload(
                         CoopTitleScreenBridge.SHARED_SAVE_DIR_NAME, hostFallbackZip[0], false);
             }, System.currentTimeMillis());

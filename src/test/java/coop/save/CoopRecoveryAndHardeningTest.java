@@ -123,4 +123,28 @@ class CoopRecoveryAndHardeningTest {
         assertEquals(0, report.shipsRestored());
         assertEquals(List.of(), ops, "nothing may be overwritten when the fleet cannot be rebuilt");
     }
+
+    @Test
+    void anEmptySnapshotClearsTheHostFleetInsteadOfLeavingIt() {
+        // A guest whose captured fleet was empty (it had sold everything) must come back empty, not
+        // keep the host's ships from the shared save it loaded.
+        CoopGuestSnapshot snapshot = new CoopGuestSnapshot();
+        snapshot.setCredits(500.0);
+        List<String> ops = new ArrayList<>();
+        CoopGuestSnapshotRestorer.RestoreReport report = CoopGuestSnapshotRestorer.restore(
+                snapshot, new CoopGuestSnapshotRestorer.Target() {
+                    @Override public boolean isReady() { return true; }
+                    @Override public void setCredits(double credits) { ops.add("cr"); }
+                    @Override public void clearCargo() { ops.add("clearCargo"); }
+                    @Override public boolean addCargoStack(CoopGuestSnapshot.CargoStack s) { return true; }
+                    @Override public void clearFleetAndOfficers() { ops.add("clearFleet"); }
+                    @Override public boolean addShip(CoopGuestSnapshot.Ship s) { ops.add("ship"); return true; }
+                    @Override public boolean addOfficer(CoopGuestSnapshot.Officer o) { return true; }
+                    @Override public void moveToLocation(String loc) { }
+                });
+
+        assertTrue(report.applied());
+        assertEquals(0, report.shipsRestored());
+        assertTrue(ops.contains("clearFleet"), "the host's ships must not survive an empty restore");
+    }
 }

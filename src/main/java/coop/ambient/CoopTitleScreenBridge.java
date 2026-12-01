@@ -341,33 +341,9 @@ public final class CoopTitleScreenBridge {
 
     /** Sanitizes a lobby player name into a safe filesystem key (supports Latin & Cyrillic). */
     public static String sanitizePlayerVaultKey(String playerName) {
-        String raw = playerName == null ? "" : playerName.trim().toLowerCase(Locale.ROOT);
-        StringBuilder sb = new StringBuilder();
-        boolean prevUnderscore = false;
-        for (int i = 0; i < raw.length(); i++) {
-            char c = raw.charAt(i);
-            if (Character.isLetterOrDigit(c) || c == '-') {
-                sb.append(c);
-                prevUnderscore = false;
-            } else if (!prevUnderscore && sb.length() > 0) {
-                sb.append('_');
-                prevUnderscore = true;
-            }
-        }
-        String key = sb.toString();
-        while (key.startsWith("_")) {
-            key = key.substring(1);
-        }
-        while (key.endsWith("_")) {
-            key = key.substring(0, key.length() - 1);
-        }
-        if (key.length() > 48) {
-            key = key.substring(0, 48);
-            while (key.endsWith("_")) {
-                key = key.substring(0, key.length() - 1);
-            }
-        }
-        return key.isEmpty() ? "guest" : key;
+        // One implementation, in the pure resolver: the lookup and the writer must agree or a save
+        // is stored under a key the lookup will never try.
+        return CoopGuestVaultIndex.sanitizeKey(playerName);
     }
 
     private static java.io.File resolveSavesRootDir() {
@@ -420,18 +396,96 @@ public final class CoopTitleScreenBridge {
                 }
                 tmp.delete();
             }
+            vaultKeysCache = null;
             return dest.isFile() && dest.length() > 0;
         } catch (Throwable ignored) {
             return false;
         }
     }
-
     /** Loads a stored personal save ZIP for {@code playerName} from {@code coop_vault}, or {@code null}. */
     public static byte[] loadPlayerSaveZip(String playerName) {
+        return loadPlayerSaveZipFor(playerName);
+    }
+
+    /**
+     * Loads the vault ZIP that belongs to any of {@code playerNames}, or {@code null}. The names are
+     * tried as a candidate list (see {@link CoopGuestVaultIndex}): exact, without the
+     * {@code partner } label prefix, then by sanitized key. Every call logs what it tried, so the
+     * next "ownSave=false though the vault has the file" report names the names in the log.
+     */
+    public static byte[] loadPlayerSaveZipFor(String... playerNames) {
+        CoopGuestVaultIndex.Pick pick = findPlayerSaveZip(playerNames);
+        if (!pick.found()) {
+            return null;
+        }
+        return readVaultFile(pick.key());
+    }
+
+    /** True when the host's {@code coop_vault} currently holds a personal save for {@code playerName}. */
+    public static boolean hasPlayerSaveZip(String playerName) {
+        return hasPlayerSaveZipFor(playerName);
+    }
+
+    /** True when the vault holds a save for any of {@code playerNames}; logs the candidates. */
+    public static boolean hasPlayerSaveZipFor(String... playerNames) {
+        return findPlayerSaveZip(playerNames).found();
+    }
+
+    /**
+     * The vault pick for a guest: which file, by which candidate, and why not when nothing matched.
+     * Public so the lobby can put the answer in its status line and tests can drive the pure part.
+     */
+    public static CoopGuestVaultIndex.Pick findPlayerSaveZip(String... playerNames) {
+        java.util.List<String> keys = vaultSaveKeys();
+        // No logging here: this class is compiled into coop-forks.jar, whose classpath is the engine
+        // and JDK only. The caller logs the pick (candidate names and reason) from main code.
+        return CoopGuestVaultIndex.resolve(keys, playerNames);
+    }
+
+    /** Base names of the ZIPs the vault holds, without {@code .zip}. Never null. */
+    public static java.util.List<String> vaultSaveKeys() {
+        long now = System.currentTimeMillis();
+        java.util.List<String> cached = vaultKeysCache;
+        if (cached != null && now - vaultKeysCachedAtMillis < VAULT_LISTING_TTL_MILLIS) {
+            return cached;
+        }
+        java.util.List<String> keys = new java.util.ArrayList<>();
+        try {
+            java.io.File vaultDir = new java.io.File(resolveSavesRootDir(), PLAYER_VAULT_DIR_NAME);
+            java.io.File[] files = vaultDir.isDirectory() ? vaultDir.listFiles() : null;
+            if (files == null) {
+                return keys;
+            }
+            for (java.io.File file : files) {
+                String name = file == null ? "" : file.getName();
+                if (!file.isFile() || file.length() <= 0 || !name.toLowerCase(Locale.ROOT).endsWith(".zip")) {
+                    continue;
+                }
+                keys.add(name.substring(0, name.length() - 4));
+            }
+            java.util.Collections.sort(keys);
+        } catch (Throwable ignored) {
+            // A vault that cannot be listed is an empty vault; the caller says so in the log.
+        }
+        vaultKeysCache = keys;
+        vaultKeysCachedAtMillis = now;
+        return keys;
+    }
+
+    /** The vault listing is drawn on the lobby screen; a short TTL keeps it off the frame path. */
+    private static final long VAULT_LISTING_TTL_MILLIS = 2000L;
+    private static volatile java.util.List<String> vaultKeysCache;
+    private static volatile long vaultKeysCachedAtMillis;
+
+    private static byte[] readVaultFile(String key) {
         try {
             java.io.File savesDir = resolveSavesRootDir();
             java.io.File vaultFile = new java.io.File(new java.io.File(savesDir, PLAYER_VAULT_DIR_NAME),
-                    sanitizePlayerVaultKey(playerName) + ".zip");
+                    sanitizePlayerVaultKey(key) + ".zip");
+            if (!vaultFile.isFile()) {
+                // The pick carries the real file name; sanitizing again is only the last-resort path.
+                vaultFile = new java.io.File(new java.io.File(savesDir, PLAYER_VAULT_DIR_NAME), key + ".zip");
+            }
             if (!vaultFile.isFile() || vaultFile.length() <= 0 || vaultFile.length() > MAX_SHARED_SAVE_ZIP_BYTES) {
                 return null;
             }
@@ -447,18 +501,6 @@ public final class CoopTitleScreenBridge {
             return out.length == 0 ? null : out;
         } catch (Throwable ignored) {
             return null;
-        }
-    }
-
-    /** True when the host's {@code coop_vault} currently holds a personal save for {@code playerName}. */
-    public static boolean hasPlayerSaveZip(String playerName) {
-        try {
-            java.io.File savesDir = resolveSavesRootDir();
-            java.io.File vaultFile = new java.io.File(new java.io.File(savesDir, PLAYER_VAULT_DIR_NAME),
-                    sanitizePlayerVaultKey(playerName) + ".zip");
-            return vaultFile.isFile() && vaultFile.length() > 0;
-        } catch (Throwable ignored) {
-            return false;
         }
     }
 

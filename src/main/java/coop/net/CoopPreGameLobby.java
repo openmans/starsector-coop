@@ -91,6 +91,10 @@ public final class CoopPreGameLobby {
         final ByteBuffer readBuf = ByteBuffer.allocate(4096);
         final List<ByteBuffer> txQueue = new ArrayList<>();
         String name = "";
+        /** The guest's per-install id from its HELLO; may be empty on an older guest build. */
+        String playerId = "";
+        /** The guest's last character name (from its save index); empty when it has no saves. */
+        String altName = "";
         boolean authed;
         boolean ready;
         long lastHeardAt;
@@ -121,6 +125,8 @@ public final class CoopPreGameLobby {
     // Host state
     private String hostPassword = "";
     private String localName = "Player";
+    /** Guest side only: last character name from this install's save index (a second vault key). */
+    private String localAltName = "";
     private boolean localReady;
     private String worldSeed = "";
     private String worldSize = "normal";
@@ -353,6 +359,53 @@ public final class CoopPreGameLobby {
      */
     public boolean triggerHostStartWithPlayerSaves(
             java.util.function.Function<String, SavePayload> saveResolver, long nowMillis) {
+        return triggerHostStartWithPlayerSaves((name, playerId) -> saveResolver == null
+                ? null : saveResolver.apply(name), nowMillis);
+    }
+
+    /**
+     * Guest side: the character name its last save carries. Sent with HELLO as a second vault key —
+     * a nickname typed on this screen must not hide a vault record stored under the name the guest
+     *'s previous session announced.
+     */
+    public void setLocalAltName(String altName) {
+        this.localAltName = altName == null ? "" : altName.trim();
+    }
+
+    /**
+     * As above, with every name the host knows for the guest: the lobby name, the character name from
+     * the guest's save index, and its per-install id. The vault resolver tries all of them (and their
+     * sanitized forms); the first unique match wins, and an ambiguous match is refused.
+     */
+    public boolean triggerHostStartWithGuestIdentities(
+            java.util.function.Function<GuestIdentity, SavePayload> saveResolver, long nowMillis) {
+        return transferSaves(link -> saveResolver == null ? null
+                : saveResolver.apply(new GuestIdentity(link.name, link.altName, link.playerId)), nowMillis);
+    }
+
+    /** What the host knows about one guest at launch: lobby name, character name, install id. */
+    public record GuestIdentity(String name, String altName, String playerId) {
+        public GuestIdentity {
+            name = name == null ? "" : name.trim();
+            altName = altName == null ? "" : altName.trim();
+            playerId = playerId == null ? "" : playerId.trim();
+        }
+    }
+
+    /**
+     * As above, but the resolver also receives the guest's per-install player id from its HELLO.
+     * The id is what makes the Player Vault lookup survive a nickname change: the vault is keyed by
+     * both the display name and the id, and a guest that renamed itself still matches its own save.
+     */
+    public boolean triggerHostStartWithPlayerSaves(
+            java.util.function.BiFunction<String, String, SavePayload> saveResolver, long nowMillis) {
+        return transferSaves(link -> saveResolver == null ? null
+                : saveResolver.apply(link.name, link.playerId), nowMillis);
+    }
+
+    /** The one transfer loop: resolve a payload per authenticated guest, then stream it. */
+    private boolean transferSaves(java.util.function.Function<PeerLink, SavePayload> saveResolver,
+                                  long nowMillis) {
         if (!hostMode || state != State.HOSTING) {
             return false;
         }
@@ -362,7 +415,7 @@ public final class CoopPreGameLobby {
             if (!link.authed) {
                 continue;
             }
-            SavePayload payload = saveResolver == null ? null : saveResolver.apply(link.name);
+            SavePayload payload = saveResolver == null ? null : saveResolver.apply(link);
             if (payload != null && payload.zipBytes() != null && payload.zipBytes().length > 0) {
                 byte[] zip = payload.zipBytes();
                 String sName = (payload.saveName() == null || payload.saveName().isBlank())
@@ -622,6 +675,8 @@ public final class CoopPreGameLobby {
                             return true;
                         }
                         link.name = sanitizeName(msg.optString("name", ""), "Guest " + link.id);
+                        link.playerId = msg.optString("pid", "").trim();
+                        link.altName = msg.optString("altName", "").trim();
                         link.authed = true;
                         link.ready = false;
                         rebuildHostMembers();
@@ -766,6 +821,12 @@ public final class CoopPreGameLobby {
         JSONObject hello = new JSONObject();
         putQuiet(hello, "t", "HELLO");
         putQuiet(hello, "name", localName);
+        // The per-install id is stable across nicknames: the host keeps the vault keyed by it too,
+        // so a guest who renames itself still gets its own save instead of the host's.
+        putQuiet(hello, "pid", coop.session.CoopPlayerIdentity.readStored());
+        // The character name the guest's last save carries: a different nickname on this screen must
+        // not hide a vault record stored under the character name the previous session announced.
+        putQuiet(hello, "altName", localAltName);
         putQuiet(hello, "pw", guestPassword);
         enqueue(serverLink, hello);
         flush(serverLink);

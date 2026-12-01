@@ -546,18 +546,11 @@ public class CoopModPlugin extends BaseModPlugin {
                     selectGuestSnapshot(data, installId, playerName, campaignId);
             if (!match.found()) {
                 CoopLog.warn(CoopModPlugin.class, "Coop loaded the host's shared save but no stored fleet"
-                        + " belongs to this install (" + match.reason() + "); this guest keeps the fleet"
-                        + " the save carries, nothing was overwritten");
-                coop.ui.CoopFeed.post(
-                        coop.ui.CoopUiLang.tr(
-                                "Co-op: the host's save holds no fleet of yours yet, so you start with the"
-                                        + " fleet the save carries. Your own fleet is recorded after your"
-                                        + " first session and restored next time.",
-                                "Кооп: в сейве хоста пока нет вашего флота, поэтому вы начинаете с флота из"
-                                        + " сейва. Ваш флот запишется после первой сессии и восстановится"
-                                        + " в следующий раз."),
-                        com.fs.starfarer.api.util.Misc.getTextColor(),
-                        coop.ui.CoopFeed.Severity.IMPORTANT);
+                        + " belongs to this install (" + match.reason() + "); the fleet the save carries is"
+                        + " the HOST's, so it is replaced with this mod's explicit starter fleet rather than"
+                        + " left in place");
+                applyGuestStarterFleet(sector, installId, playerName, campaignId,
+                        "no stored fleet for this install in the host's save");
                 return;
             }
             CoopGuestSnapshot snapshot = match.snapshot();
@@ -589,19 +582,93 @@ public class CoopModPlugin extends BaseModPlugin {
                         coop.ui.CoopFeed.Severity.IMPORTANT);
             } else {
                 CoopLog.warn(CoopModPlugin.class, "Coop found this guest's fleet snapshot in the shared"
-                        + " save but could not apply it (no player fleet or no cargo yet); the loaded"
-                        + " fleet was left as it is");
-                coop.ui.CoopFeed.post(
-                        coop.ui.CoopUiLang.tr(
-                                "Co-op: your fleet is in the host's save but could not be applied right"
-                                        + " now; the fleet from the save was left untouched.",
-                                "Кооп: ваш флот есть в сейве хоста, но применить его сейчас не удалось;"
-                                        + " флот из сейва оставлен как есть."),
-                        com.fs.starfarer.api.util.Misc.getTextColor(),
-                        coop.ui.CoopFeed.Severity.IMPORTANT);
+                        + " save but could not apply it (no player fleet or no cargo yet, or a hull this"
+                        + " install cannot build); the host's fleet was not left in place either");
+                applyGuestStarterFleet(sector, installId, playerName, campaignId,
+                        "stored fleet could not be rebuilt on this install");
             }
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopModPlugin.class, "Coop could not restore guest snapshot from shared save", ex);
+        }
+    }
+
+    /**
+     * The explicit replacement for the host's fleet when a guest has no fleet of its own (0.4.3).
+     *
+     * <p>Called only after the guest loaded the <em>host's</em> shared save: that save's ships are the
+     * host's, never the guest's, so leaving them in place is the "guest got my fleet" report. The
+     * starter rule lives in {@link coop.save.CoopGuestStarterFleet} and is unit-tested; this method
+     * only probes the engine for a buildable variant, applies the plan, and says exactly what
+     * happened in the log and the feed.
+     */
+    static void applyGuestStarterFleet(com.fs.starfarer.api.campaign.SectorAPI sector,
+                                       String installId, String playerName, String campaignId,
+                                       String why) {
+        if (sector == null) {
+            CoopLog.error(CoopModPlugin.class, "Coop could not replace the host's fleet with the starter"
+                    + " fleet: the sector is null; the guest keeps the loaded fleet (" + why + ")");
+            return;
+        }
+        coop.save.CoopGuestStarterFleet.Plan plan =
+                coop.save.CoopGuestStarterFleet.choose(CoopModPlugin::starterVariantBuilds);
+        int ships = 0;
+        boolean applied = false;
+        try {
+            ships = coop.save.CoopGuestStarterFleet.apply(
+                    plan, coop.save.CoopGuestSnapshotRestorer.liveTarget(sector));
+            applied = ships == plan.ships().size();
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopModPlugin.class, "Coop could not apply the starter fleet", ex);
+        }
+        if (applied) {
+            CoopLog.info(CoopModPlugin.class, "Coop replaced the host save's fleet with the mod starter"
+                    + " fleet (why=" + why + "; " + coop.save.CoopGuestStarterFleet.describe(plan)
+                    + "; player=" + (playerName == null ? "" : playerName.trim())
+                    + " installId=" + (installId == null ? "" : installId.trim())
+                    + " campaignId=" + (campaignId == null ? "" : campaignId.trim()) + ")");
+            String line = plan.hasShips()
+                    ? coop.ui.CoopUiLang.tr(
+                            "Co-op: this is the host's save and it holds no fleet of yours yet, so you"
+                                    + " start with the mod's starter fleet: 1x "
+                                    + plan.ships().get(0).hullId() + " frigate + "
+                                    + Math.round(plan.credits()) + " credits. Your own fleet is saved"
+                                    + " after this session.",
+                            "Кооп: это сейв хоста, и вашего флота в нём пока нет, поэтому вы начинаете со"
+                                    + " стартового флота мода: 1 фрегат "
+                                    + plan.ships().get(0).hullId() + " + "
+                                    + Math.round(plan.credits()) + "¢. Ваш собственный флот сохранится"
+                                    + " после этой сессии.")
+                    : coop.ui.CoopUiLang.tr(
+                            "Co-op: this is the host's save and it holds no fleet of yours; no starter"
+                                    + " hull resolved on this install, so you start with an empty fleet"
+                                    + " and " + Math.round(plan.credits()) + " credits.",
+                            "Кооп: это сейв хоста, и вашего флота в нём нет; ни один стартовый корпус не"
+                                    + " нашёлся в этой сборке, поэтому вы начинаете с пустым флотом и "
+                                    + Math.round(plan.credits()) + "¢.");
+            coop.ui.CoopFeed.post(line, com.fs.starfarer.api.util.Misc.getPositiveHighlightColor(),
+                    coop.ui.CoopFeed.Severity.IMPORTANT);
+        } else {
+            CoopLog.error(CoopModPlugin.class, "Coop could not replace the host save's fleet with the"
+                    + " starter fleet (why=" + why + "; " + coop.save.CoopGuestStarterFleet.describe(plan)
+                    + "): the player fleet was not ready. The host's ships are still in the fleet");
+            coop.ui.CoopFeed.post(
+                    coop.ui.CoopUiLang.tr(
+                            "Co-op: your own fleet is not in this save yet and the starter fleet could"
+                                    + " not be applied. Quit to the title screen and join again.",
+                            "Кооп: вашего флота в этом сейве пока нет, и стартовый флот применить не"
+                                    + " удалось. Выйдите в главное меню и подключитесь снова."),
+                    com.fs.starfarer.api.util.Misc.getTextColor(),
+                    coop.ui.CoopFeed.Severity.IMPORTANT);
+        }
+    }
+
+    /** Does this install's spec store build the variant? A probe, never added to a fleet. */
+    private static boolean starterVariantBuilds(String variantId) {
+        try {
+            return com.fs.starfarer.api.Global.getFactory().createFleetMember(
+                    com.fs.starfarer.api.fleet.FleetMemberType.SHIP, variantId) != null;
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
         }
     }
 
