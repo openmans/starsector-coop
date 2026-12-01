@@ -50,6 +50,15 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
     private int lastToggleShieldBit;
     /** Throttle for the shield-state line; 0 means "nothing logged yet". */
     private long lastShieldLogAtMillis;
+    /** Throttle for the "the engine refused it" line. */
+    private long lastShieldRefusalLogAtMillis;
+    /** When the shield toggle was last issued: one request per {@link #SHIELD_RETRY_MILLIS}. */
+    private long lastShieldCommandAtMillis;
+    /**
+     * How often an unanswered shield request is re-issued. Each issue is a genuine toggle of the
+     * engine's shield state, so a per-frame retry would be a flicker, not persistence.
+     */
+    static final long SHIELD_RETRY_MILLIS = 250L;
     private int lastSelectedGroup = -1;
     private int lastAppliedAutofireMask = -1;
     /** The trigger's autofire override: see {@link CoopManualFireOverride}. */
@@ -219,17 +228,31 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
             boolean wantOn = (mask & CoopCombatNetCodec.CMD_SHIELD_DESIRED_ON) != 0;
             boolean currentlyOn = isShieldOrPhaseActive(ship);
             if (wantOn != currentlyOn) {
-                ship.giveCommand(ShipCommand.TOGGLE_SHIELD_OR_PHASE_CLOAK, null, 0);
-                // A shield that never answers is indistinguishable from an input that never arrived.
-                // One line a second, per ship, says which of the two it was.
-                long nowMillis = System.currentTimeMillis();
-                if (nowMillis - lastShieldLogAtMillis > 1000L) {
-                    lastShieldLogAtMillis = nowMillis;
-                    String hull = ship.getHullSpec() == null ? "?"
-                            : ship.getHullSpec().getHullId();
-                    CoopLog.info(CoopRemotePilotShipAI.class, "Coop remote pilot shield "
-                            + (wantOn ? "up" : "down") + " for " + hull
-                            + " (was " + (currentlyOn ? "up" : "down") + ")");
+                long nowMillis = clockMillis.getAsLong();
+                // One toggle per SHIELD_RETRY_MILLIS. Every issue really flips the engine's shield
+                // state, so re-sending the request every frame while the engine refuses it (flux
+                // overloaded, venting, no shield fitted) used to be a 60 Hz flicker rather than a
+                // retry - and the reason was invisible in the log.
+                if (nowMillis - lastShieldCommandAtMillis >= SHIELD_RETRY_MILLIS) {
+                    lastShieldCommandAtMillis = nowMillis;
+                    String refusal = currentShieldRefusal(wantOn);
+                    ship.giveCommand(ShipCommand.TOGGLE_SHIELD_OR_PHASE_CLOAK, null, 0);
+                    // A shield that never answers is indistinguishable from an input that never
+                    // arrived. One line a second, per ship, says which of the two it was.
+                    if (nowMillis - lastShieldLogAtMillis > 1000L) {
+                        lastShieldLogAtMillis = nowMillis;
+                        CoopLog.info(CoopRemotePilotShipAI.class, "Coop remote pilot shield "
+                                + (wantOn ? "up" : "down") + " for " + hullId(ship)
+                                + " (was " + (currentlyOn ? "up" : "down") + ")"
+                                + (refusal == null ? "" : "; the engine will refuse it: " + refusal));
+                    }
+                    if (refusal != null && nowMillis - lastShieldRefusalLogAtMillis > 1000L) {
+                        lastShieldRefusalLogAtMillis = nowMillis;
+                        CoopLog.info(CoopRemotePilotShipAI.class, "Coop remote pilot cannot raise the"
+                                + " shield of " + hullId(ship) + ": " + refusal
+                                + " - the click did reach the authority, so this is the engine's"
+                                + " answer, not a lost packet");
+                    }
                 }
             }
         } else {
@@ -415,6 +438,53 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
             return phase.isActive() || phase.isOn();
         }
         return false;
+    }
+
+    /**
+     * Why the engine is about to say no to "shield up", or null when nothing stands in the way.
+     *
+     * <p>Pure on purpose: the three refusals the engine applies ({@code Ship.advance} skips the
+     * command for a hulk, a hull without a shield or phase cloak, and a flux tracker that cannot
+     * use shields) are exactly what a live report needs told apart from "the packet never arrived".
+     * Package-visible for tests.
+     */
+    static String shieldRefusalReason(boolean hasShieldOrPhase, boolean fluxBusy, boolean hulk,
+                                      boolean wantOn) {
+        if (!wantOn) {
+            return null;
+        }
+        if (hulk) {
+            return "the hull is a wreck";
+        }
+        if (!hasShieldOrPhase) {
+            return "this hull has no shield and no phase cloak";
+        }
+        if (fluxBusy) {
+            return "its flux tracker is overloaded or venting";
+        }
+        return null;
+    }
+
+    /** {@link #shieldRefusalReason} applied to the ship this AI flies. */
+    private String currentShieldRefusal(boolean wantOn) {
+        try {
+            ShieldAPI shield = ship.getShield();
+            boolean hasShield = shield != null && shield.getType() != ShieldAPI.ShieldType.NONE;
+            boolean hasPhase = ship.getPhaseCloak() != null;
+            boolean fluxBusy = ship.getFluxTracker() != null
+                    && ship.getFluxTracker().isOverloadedOrVenting();
+            return shieldRefusalReason(hasShield || hasPhase, fluxBusy, ship.isHulk(), wantOn);
+        } catch (RuntimeException | LinkageError ex) {
+            return null;
+        }
+    }
+
+    private static String hullId(ShipAPI ship) {
+        try {
+            return ship.getHullSpec() == null ? "?" : ship.getHullSpec().getHullId();
+        } catch (RuntimeException | LinkageError ex) {
+            return "?";
+        }
     }
 
     @Override

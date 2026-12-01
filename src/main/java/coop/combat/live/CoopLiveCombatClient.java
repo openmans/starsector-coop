@@ -6,6 +6,7 @@ import com.fs.starfarer.api.combat.CollisionClass;
 import com.fs.starfarer.api.combat.CombatEngineAPI;
 import com.fs.starfarer.api.combat.CombatEntityAPI;
 import com.fs.starfarer.api.combat.CombatFleetManagerAPI;
+import com.fs.starfarer.api.combat.CombatUIAPI;
 import com.fs.starfarer.api.combat.DamageType;
 import com.fs.starfarer.api.combat.DamagingProjectileAPI;
 import com.fs.starfarer.api.combat.FluxTrackerAPI;
@@ -158,6 +159,9 @@ public final class CoopLiveCombatClient {
     /** One line per battle when the piloted hull's arena lock is lifted (the 0.4.1 lock report). */
     private boolean unlockLogged;
 
+    /** One line per arena when the capture takes RMB away from vanilla (the shield-key claim). */
+    private boolean rmbClaimLogged;
+
     public CoopLiveCombatClient(CoopLiveCombatSession session,
                                 CoopLiveCombatAuthority.Transport transport,
                                 String localDisplayName) {
@@ -309,6 +313,44 @@ public final class CoopLiveCombatClient {
         }
     }
 
+    /**
+     * Runs before vanilla's core controls: the engine's combat map calls every plugin's
+     * {@code processInputPreCoreControls} ahead of {@code CombatState.controlPlayerShip}.
+     *
+     * <p>A shielded pilot hull's RMB is the co-op shield key, so vanilla's own local toggle must not
+     * also fire on it. One press has to mean one flip, and the flip has to reach the authority —
+     * that is the whole 0.4.2 "the shield does not come up" report. Consuming the event here also
+     * keeps the click out of {@code CombatState}'s command path entirely, which the frame-order
+     * backstop in {@link CoopPilotCockpit#localBlockedCommands()} then only has to mop up.
+     */
+    public void preCoreInput(List<InputEventAPI> events) {
+        try {
+            if (session.role() != CoopLiveCombatSession.Role.CLIENT || session.isObserverClient()) {
+                return;
+            }
+            int seat = session.pilotedShipNetId();
+            if (seat <= 0 || events == null || events.isEmpty()) {
+                return;
+            }
+            ShipAPI piloted = shipsByNetId.get(seat);
+            if (piloted == null) {
+                return;
+            }
+            CombatUIAPI ui = currentEngine == null ? null : currentEngine.getCombatUI();
+            boolean inCommandUi = ui != null
+                    && (ui.isShowingCommandUI() || ui.isShowingDeploymentDialog());
+            if (inputCapture.preCoreInput(piloted, events, inCommandUi) && !rmbClaimLogged) {
+                rmbClaimLogged = true;
+                CoopLog.info(CoopLiveCombatClient.class, "Coop puppet arena: the shield key belongs to"
+                        + " the co-op cockpit - vanilla's local RMB toggle is taken off the piloted"
+                        + " hull, so one click is one shield flip on the authority's copy");
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopLiveCombatClient.class,
+                    "Coop could not claim the shield key of the piloted hull", ex);
+        }
+    }
+
     public void forceExit(CombatEngineAPI engine) {
         if (engine != null) {
             try {
@@ -342,6 +384,7 @@ public final class CoopLiveCombatClient {
         removedShipCount = 0;
         reportedRemovedShipCount = 0;
         inputCapture.reset();
+        rmbClaimLogged = false;
         beamRenderer.clear();
     }
 
@@ -735,6 +778,12 @@ public final class CoopLiveCombatClient {
             ShieldAPI shield = ship.getShield();
             if (shield != null && shield.getType() != ShieldAPI.ShieldType.NONE) {
                 boolean on = (flags & CoopCombatNetCodec.FLAG_SHIELD_ON) != 0;
+                if (CoopPilotCockpit.isPilotHull(session.pilotedShipNetId(), s.netId())) {
+                    // The hull the player flies: the click owns the shield for a round trip, and a
+                    // state frame that has not heard about it yet must not flip it back. Past that
+                    // window the authority wins, so a refused shield is adopted, not demanded.
+                    on = inputCapture.onAuthoritativeShield(on, nowMillis, s.netId());
+                }
                 if (on) {
                     if (shield.isOff()) {
                         shield.toggleOn();
@@ -1102,7 +1151,7 @@ public final class CoopLiveCombatClient {
                                     + " (vanilla locks a crew-less fleet member as 'not ready for battle')");
                 }
             }
-            for (ShipCommand blocked : CoopPilotCockpit.localWeaponCommands()) {
+            for (ShipCommand blocked : CoopPilotCockpit.localBlockedCommands()) {
                 ship.blockCommandForOneFrame(blocked);
             }
         } catch (RuntimeException | LinkageError ex) {

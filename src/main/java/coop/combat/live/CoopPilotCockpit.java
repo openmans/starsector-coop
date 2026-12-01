@@ -16,9 +16,11 @@ import coop.ui.CoopUiLang;
  * cockpit that shows a locked message instead of a battle.
  *
  * <p>Unlocking alone would let the local hull fire its own copies of weapons the authority already
- * fires (the streamed shots arrive as visuals), so the cockpit also keeps the level hold-fire flag
- * on every puppet and blocks the two weapon commands for the hull the player flies. That split —
- * "the keys work, the guns are the authority's" — is what this class decides.
+ * fires (the streamed shots arrive as visuals), and would let vanilla's RMB toggle fight the
+ * co-op shield intent, so the cockpit also keeps the level hold-fire flag on every puppet and
+ * blocks the commands a local click turns into (the two fire commands and the shield toggle) for
+ * the hull the player flies. That split — "the keys work, the guns and the shield are the
+ * authority's" — is what this class decides.
  */
 public final class CoopPilotCockpit {
 
@@ -49,13 +51,20 @@ public final class CoopPilotCockpit {
     }
 
     /**
-     * The two commands through which vanilla turns a mouse press into a local shot. The client's
-     * weapons are the authority's business, so these are blocked on the flown hull every frame;
-     * the rest of the keyboard (turn, thrust, strafe, vent, systems) stays alive, which is the
-     * difference between "my ship answers me" and "controls locked".
+     * The commands through which vanilla turns a local click into something the authority already
+     * owns. The client's weapons are the authority's business, so the two fire commands are blocked
+     * on the flown hull every frame; the shield toggle is blocked for the same reason — vanilla's
+     * own RMB toggle ran on the same press the capture read, and the two flips cancelled
+     * (0.4.2: "the shield does not come up"). The rest of the keyboard (turn, thrust, strafe, vent,
+     * systems) stays alive, which is the difference between "my ship answers me" and "controls
+     * locked".
      */
-    static ShipCommand[] localWeaponCommands() {
-        return new ShipCommand[]{ShipCommand.FIRE, ShipCommand.USE_SELECTED_GROUP};
+    static ShipCommand[] localBlockedCommands() {
+        return new ShipCommand[]{
+                ShipCommand.FIRE,
+                ShipCommand.USE_SELECTED_GROUP,
+                ShipCommand.TOGGLE_SHIELD_OR_PHASE_CLOAK,
+        };
     }
 
     /** What the HUD calls a pilot's hull when the seat names one that has not streamed in yet. */

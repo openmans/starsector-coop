@@ -65,13 +65,16 @@ class CoopLiveControlsTest {
     }
 
     @Test
-    void theLocalHullIsDeniedExactlyTheTwoWeaponCommands() {
-        ShipCommand[] blocked = CoopPilotCockpit.localWeaponCommands();
-        assertEquals(2, blocked.length);
+    void theLocalHullIsDeniedExactlyTheCommandsTheAuthorityAlreadyOwns() {
+        ShipCommand[] blocked = CoopPilotCockpit.localBlockedCommands();
+        assertEquals(3, blocked.length);
         assertEquals(ShipCommand.FIRE, blocked[0]);
         assertEquals(ShipCommand.USE_SELECTED_GROUP, blocked[1],
-                "the two commands a mouse press turns into a local shot - and nothing else:"
-                        + " turning and thrusting must still work");
+                "the two commands a mouse press turns into a local shot");
+        assertEquals(ShipCommand.TOGGLE_SHIELD_OR_PHASE_CLOAK, blocked[2],
+                "and the one vanilla's RMB turns into a local shield flip: the capture owns that"
+                        + " press, and two flips from one click is the 0.4.2 'shield does not come up'"
+                        + " report");
     }
 
     @Test

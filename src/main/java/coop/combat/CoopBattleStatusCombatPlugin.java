@@ -129,6 +129,26 @@ public class CoopBattleStatusCombatPlugin extends BaseEveryFrameCombatPlugin {
         }
     }
 
+    /**
+     * Vanilla's core controls run after this hook, and {@code CombatState} turns the pilot hull's
+     * right mouse button into {@code TOGGLE_SHIELD_OR_PHASE_CLOAK}. In a puppet arena that hull is
+     * the engine's player ship, so the same press would flip the local shield <em>and</em> be read
+     * by the capture — two inversions, one click, and the authority was told "down" every time the
+     * player asked for "up". This pass lets the live client claim the press first. Nothing else is
+     * touched: no other key, and no RMB outside the cockpit's own rules.
+     */
+    @Override
+    public void processInputPreCoreControls(float amount, List<InputEventAPI> events) {
+        try {
+            CoopBattleBridge bridge = CoopBattleBridge.active();
+            if (bridge != null) {
+                bridge.preCoreInput(events);
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopBattleStatusCombatPlugin.class, "Coop pre-core input failed", ex);
+        }
+    }
+
     @Override
     public void advance(float amount, List<InputEventAPI> events) {
         try {

@@ -930,6 +930,15 @@ public final class CoopBattleBridge {
                                     java.util.Set<String> partnerMemberIds, long nowMillis);
 
         void onAuthorityBattleEnded();
+
+        /**
+         * The frame's real input events, before vanilla's core controls look at them. The live
+         * client takes the pilot hull's RMB here so vanilla cannot toggle the same shield the
+         * co-op intent owns. A no-op by default: an implementation that does not care about input
+         * (and every test double written before this hook) keeps compiling and behaving.
+         */
+        default void onClientPreCoreInput(List<com.fs.starfarer.api.input.InputEventAPI> events) {
+        }
     }
 
     private LiveCombatHook liveCombatHook;
@@ -944,6 +953,22 @@ public final class CoopBattleBridge {
      */
     public void onCombatFrame(CombatEngineAPI engine, long nowMillis) {
         onCombatFrame(engine, 1f / 60f, List.of(), nowMillis);
+    }
+
+    /**
+     * The frame's input events, before vanilla's core controls see them. Forwarded only: the live
+     * client decides which press belongs to the co-op cockpit, and this class must stay a router.
+     */
+    public void preCoreInput(List<com.fs.starfarer.api.input.InputEventAPI> events) {
+        LiveCombatHook hook = liveCombatHook;
+        if (hook == null || events == null || events.isEmpty() || !isSessionActive()) {
+            return;
+        }
+        try {
+            hook.onClientPreCoreInput(events);
+        } catch (RuntimeException | LinkageError ignored) {
+            // A plugin that cannot claim a key must not take the battle down with it.
+        }
     }
 
     public void onCombatFrame(CombatEngineAPI engine, float dt,

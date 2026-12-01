@@ -1224,6 +1224,17 @@ public class CoopNetPump implements EveryFrameScript {
             }
 
             @Override
+            public void onClientPreCoreInput(
+                    java.util.List<com.fs.starfarer.api.input.InputEventAPI> events) {
+                // Only an arena that already exists can claim a key: building the client here would
+                // arm a live combat role from a plain right click in a solo battle.
+                coop.combat.live.CoopLiveCombatClient client = liveCombatClient;
+                if (client != null) {
+                    client.preCoreInput(events);
+                }
+            }
+
+            @Override
             public void onAuthorityCombatFrame(com.fs.starfarer.api.combat.CombatEngineAPI engine,
                                                String battleId,
                                                java.util.Set<String> partnerMemberIds,
