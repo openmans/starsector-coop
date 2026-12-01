@@ -93,4 +93,34 @@ class CoopRecoveryAndHardeningTest {
         assertTrue(ops.contains("ship:ISS Star"));
         assertTrue(ops.contains("off:Jane Doe"));
     }
+
+    @Test
+    void aSnapshotWhoseHullsDoNotResolveLeavesTheFleetCargoAndCreditsAlone() {
+        // "My fleet disappeared when I joined": clearing the fleet and then failing to build a single
+        // hull (a modded ship, or a refit id that exists only in the sender's save) leaves the player
+        // flying nothing while the report claims it applied. Refuse before touching anything.
+        CoopGuestSnapshot snapshot = new CoopGuestSnapshot();
+        snapshot.setCredits(50_000.0);
+        snapshot.setCargo(List.of(new CoopGuestSnapshot.CargoStack("RESOURCES", "supplies", 10)));
+        snapshot.setShips(List.of(new CoopGuestSnapshot.Ship(
+                "m1", "modded_hull", "", "ISS Missing", "", 1f, 1f, "", "", "")));
+
+        List<String> ops = new ArrayList<>();
+        CoopGuestSnapshotRestorer.RestoreReport report = CoopGuestSnapshotRestorer.restore(
+                snapshot, new CoopGuestSnapshotRestorer.Target() {
+                    @Override public boolean isReady() { return true; }
+                    @Override public void setCredits(double credits) { ops.add("cr"); }
+                    @Override public void clearCargo() { ops.add("clearCargo"); }
+                    @Override public boolean addCargoStack(CoopGuestSnapshot.CargoStack s) { ops.add("cargo"); return true; }
+                    @Override public void clearFleetAndOfficers() { ops.add("clearFleet"); }
+                    @Override public boolean addShip(CoopGuestSnapshot.Ship s) { ops.add("ship"); return false; }
+                    @Override public boolean addOfficer(CoopGuestSnapshot.Officer o) { ops.add("off"); return true; }
+                    @Override public void moveToLocation(String loc) { ops.add("loc"); }
+                    @Override public boolean canBuildShips(List<CoopGuestSnapshot.Ship> ships) { return false; }
+                });
+
+        assertFalse(report.applied());
+        assertEquals(0, report.shipsRestored());
+        assertEquals(List.of(), ops, "nothing may be overwritten when the fleet cannot be rebuilt");
+    }
 }

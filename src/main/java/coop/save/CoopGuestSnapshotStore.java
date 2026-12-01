@@ -68,10 +68,20 @@ public final class CoopGuestSnapshotStore {
         return byPlayer.get(playerId.trim());
     }
 
-    /** Phase 27: resolves the best recovery snapshot for {@code playerId}, falling back to latest. */
-    public static CoopGuestSnapshot findForRestore(String playerId) {
-        CoopGuestSnapshot exact = latest(playerId);
-        return exact != null ? exact : latest;
+    /** Phase 27: resolves the recovery snapshot for one guest, by install id then by display name.
+     *
+     * <p><b>Never "the latest one" when the identity does not match.</b> The old shape fell back to
+     * {@code latest} whenever the exact id missed, which is exactly what a guest without a personal
+     * save does after 0.4.1 made the id per install: it loads the host's save, the id it asks for is
+     * not a key in the map, and it was handed whichever guest snapshot the host happened to hold —
+     * another player's ships, credits and cargo, silently. The resolver refuses instead, and says
+     * why, so the caller can log and tell the player.
+     *
+     * @return the match, whose {@code snapshot()} is null when nothing belongs to this player
+     */
+    public static CoopGuestSnapshotResolver.Match findForRestore(String playerId, String playerName,
+                                                                String campaignId) {
+        return CoopGuestSnapshotResolver.resolve(all(), latest, playerId, playerName, campaignId);
     }
 
     /** Phase 27: immutable view of all held guest snapshots keyed by player id. */

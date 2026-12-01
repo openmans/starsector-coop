@@ -159,6 +159,8 @@ public class CoopNetPump implements EveryFrameScript {
     private static final String FEED_LOBBY_CANCELLED_JOIN = "lobbyCancelledJoin";
     private static final String FEED_SAVE_DEFERRED = "saveDeferred";
     private static final String FEED_SAVE_CAUGHT_UP = "saveCaughtUp";
+    /** A guest's stored fleet: restored, absent, or refused because it belonged to somebody else. */
+    private static final String FEED_GUEST_FLEET = "guestFleet";
     private static final String FEED_SAVE_ABANDONED = "saveAbandoned";
     private static final String FEED_PARTNER_LEFT = "partnerLeft";
     /** R2: a guest the host removed, seen from either side. */
@@ -372,6 +374,11 @@ public class CoopNetPump implements EveryFrameScript {
 
     /** Item 2.3: guest whose fleet restore is owed once the session is live, or null. */
     private String pendingGuestRestorePlayerId;
+    /**
+     * The snapshot that restore refers to, pinned when the guest is accepted. Re-resolving it on the
+     * live-session frame would let a different guest's snapshot land if the store moved in between.
+     */
+    private coop.save.CoopGuestSnapshot pendingGuestRestoreSnapshot;
     /** Guest: this launch adopted the host campaign, so a restore is welcome; cleared on apply. */
     private boolean guestFreshlyAdoptedCampaign;
     private static final int LIVE_SAVE_SYNC_CHUNK_BYTES = 32 * 1024;
@@ -5453,6 +5460,10 @@ public class CoopNetPump implements EveryFrameScript {
         }
         // The slot is free, so the next guest owes its own seed-lock ack before it counts as one.
         guestSeedLockAcked = false;
+        // A restore armed for this guest must not outlive its session: left standing, the next guest
+        // to be admitted would be sent THIS guest's fleet.
+        pendingGuestRestorePlayerId = null;
+        pendingGuestRestoreSnapshot = null;
         // 0.1.1: and the receiver's dedup ids go with the session that minted them. They are seqs
         // from ONE session's envelope counter, which the next session starts over, so carrying them
         // across would let a new session's first MARKET_TXN read as a duplicate of the old one's.
@@ -6864,7 +6875,7 @@ public class CoopNetPump implements EveryFrameScript {
         // save + coop.adoptCampaignId). Arm the restore here and send it from the live-session
         // frame below - a state-changing message written during the lobby would meet the session
         // gate and be dropped.
-        armGuestSnapshotRestore(guest.playerId());
+        armGuestSnapshotRestore(guest.playerId(), guest.name());
         CoopLog.info(CoopNetPump.class,
                 "Coop lobby accepted provisionalLobbyId=" + sessionState.provisionalLobbyId()
                         + " hostPlayerId=" + sessionState.localPlayerId()
@@ -8580,15 +8591,27 @@ public class CoopNetPump implements EveryFrameScript {
                 }
                 int port = service.boundPort();
                 byte[] personal = coop.ambient.CoopTitleScreenBridge.loadPlayerSaveZip(playerName);
-                if (personal != null && personal.length > 0) {
+                String hostSave = coop.ambient.CoopTitleScreenBridge.findLatestHostSaveDirPath();
+                CoopGuestSaveChoice.Choice choice = CoopGuestSaveChoice.choose(
+                        personal != null && personal.length > 0,
+                        hostSave != null && !hostSave.isEmpty());
+                if (!choice.present()) {
+                    CoopLog.warn(CoopNetPump.class, "Coop has no save to serve the dropping-in guest '"
+                            + playerName + "': " + choice.reason() + "; it would join without this"
+                            + " campaign's world");
+                    return new CoopNetService.PreGameDropInPlan(seed, size, age, port, "", null, false);
+                }
+                if (choice.ownSave()) {
                     String saveName = "save_coop_"
                             + coop.ambient.CoopTitleScreenBridge.sanitizePlayerVaultKey(playerName);
                     return new CoopNetService.PreGameDropInPlan(seed, size, age, port, saveName, personal, true);
                 }
-                String hostSave = coop.ambient.CoopTitleScreenBridge.findLatestHostSaveDirPath();
-                byte[] hostZip = (hostSave == null || hostSave.isEmpty())
-                        ? null
-                        : coop.ambient.CoopTitleScreenBridge.packageSaveDirectoryAsZip(hostSave);
+                byte[] hostZip = coop.ambient.CoopTitleScreenBridge.packageSaveDirectoryAsZip(hostSave);
+                if (hostZip == null || hostZip.length == 0) {
+                    CoopLog.warn(CoopNetPump.class, "Coop could not package its own save at " + hostSave
+                            + " to serve guest '" + playerName + "'; the guest joins without the host's"
+                            + " campaign save");
+                }
                 return new CoopNetService.PreGameDropInPlan(
                         seed, size, age, port,
                         coop.ambient.CoopTitleScreenBridge.SHARED_SAVE_DIR_NAME, hostZip, false);
@@ -9206,19 +9229,52 @@ public class CoopNetPump implements EveryFrameScript {
 
     /**
      * Item 2.3: records that the accepted guest should get its stored fleet back as soon as the
-     * session is live. Only when a snapshot actually exists for that player id - a first-time guest
-     * has none, and arming on every accept would make the send a no-op at best.
+     * session is live, and pins the exact snapshot now.
+     *
+     * <p><b>Only that guest's own record, and a refusal says so.</b> The lookup is id-then-name
+     * through {@link coop.save.CoopGuestSnapshotResolver}; the store no longer answers "whatever is
+     * latest" for an id it does not know, because a guest without a personal save now loads the host's
+     * save and asks with an id that need not be a key in it. A miss logs the reason and posts one feed
+     * line rather than silently restoring nothing — or, worse, someone else's fleet.
      */
-    private void armGuestSnapshotRestore(String playerId) {
+    private void armGuestSnapshotRestore(String playerId, String playerName) {
         if (playerId == null || playerId.trim().isEmpty()) {
+            CoopLog.warn(CoopNetPump.class, "Coop accepted a guest with no player id, so no stored fleet"
+                    + " could be looked up for it; nothing will be restored");
             return;
         }
-        if (coop.save.CoopGuestSnapshotStore.findForRestore(playerId) == null) {
+        coop.save.CoopGuestSnapshotResolver.Match match =
+                coop.save.CoopGuestSnapshotStore.findForRestore(
+                        playerId, playerName, CoopSeedSync.currentCampaignId());
+        if (!match.found()) {
+            CoopLog.info(CoopNetPump.class, "Coop has no stored fleet for guest " + playerId
+                    + " (name='" + (playerName == null ? "" : playerName.trim()) + "', reason="
+                    + match.reason() + "); nothing will be restored and the guest keeps the fleet its"
+                    + " loaded save carries");
+            postFeed(FEED_GUEST_FLEET, clockMillis.getAsLong(),
+                    coop.ui.CoopUiLang.tr(
+                            "Co-op: no saved fleet for \"" + displayNameOf(playerId, playerName)
+                                    + "\" in this campaign yet - they play the fleet their save carries.",
+                            "Кооп: сохранённого флота игрока «" + displayNameOf(playerId, playerName)
+                                    + "» в этой кампании пока нет - он играет флотом из своего сейва."),
+                    FEED_WARN_COLOR);
             return;
         }
         pendingGuestRestorePlayerId = playerId.trim();
+        pendingGuestRestoreSnapshot = match.snapshot();
         CoopLog.info(CoopNetPump.class, "Coop holding a guest fleet restore for " + playerId
-                + " until the session is live");
+                + " until the session is live (matchedBy=" + match.matchedBy()
+                + " legacyKey=" + match.legacyKey() + ")");
+    }
+
+    /** The guest's lobby name, or its id when no name ever reached this side. */
+    private String displayNameOf(String playerId, String playerName) {
+        String name = playerName == null ? "" : playerName.trim();
+        if (!name.isEmpty()) {
+            return name;
+        }
+        String known = playerId == null ? "" : peerPlayerNames.get(playerId.trim());
+        return known == null || known.isEmpty() ? "guest" : known;
     }
 
     /**
@@ -9236,8 +9292,11 @@ public class CoopNetPump implements EveryFrameScript {
             return;
         }
         pendingGuestRestorePlayerId = null;
-        coop.save.CoopGuestSnapshot snapshot = coop.save.CoopGuestSnapshotStore.findForRestore(playerId);
+        coop.save.CoopGuestSnapshot snapshot = pendingGuestRestoreSnapshot;
+        pendingGuestRestoreSnapshot = null;
         if (snapshot == null) {
+            CoopLog.warn(CoopNetPump.class, "Coop dropped a pending guest fleet restore for " + playerId
+                    + ": no snapshot was pinned when the guest was accepted, so there is nothing to send");
             return;
         }
         try {
@@ -11958,15 +12017,45 @@ public class CoopNetPump implements EveryFrameScript {
         try {
             coop.save.CoopGuestSnapshot snapshot =
                     coop.save.CoopGuestSnapshot.decodeBody(CoopMessages.parseBody(message));
+            if (snapshot == null) {
+                return;
+            }
+            // Whose fleet is this, on this side? The host resolves by the id it accepted, but a host
+            // save can still hold a record for a different player, and applying it would replace this
+            // guest's ships and credits with someone else's. Refuse loudly instead.
+            String myId = coop.save.CoopGuestSnapshotResolver.normalizeId(sessionState.localPlayerId());
+            String myName = coop.save.CoopGuestSnapshotResolver.identifyingName(sessionState.localName());
+            String snapshotId = coop.save.CoopGuestSnapshotResolver.normalizeId(snapshot.getPlayerId());
+            String snapshotName = coop.save.CoopGuestSnapshotResolver.identifyingName(snapshot.getPlayerName());
+            boolean mine = (!myId.isEmpty() && myId.equals(snapshotId))
+                    || (!myName.isEmpty() && !snapshotName.isEmpty()
+                            && myName.equalsIgnoreCase(snapshotName));
+            if (!mine) {
+                CoopLog.warn(CoopNetPump.class, "Coop ignored a fleet snapshot that belongs to another"
+                        + " player: local id=" + myId + " name='" + myName + "', snapshot id="
+                        + snapshotId + " name='" + snapshotName + "'; this guest's fleet was left alone");
+                postFeed(FEED_GUEST_FLEET, clockMillis.getAsLong(),
+                        coop.ui.CoopUiLang.tr(
+                                "Co-op: the host sent a fleet that is not yours - ignored, your fleet was"
+                                        + " left alone.",
+                                "Кооп: хост прислал чужой флот - пропущено, ваш флот не тронут."),
+                        FEED_WARN_COLOR);
+                return;
+            }
             com.fs.starfarer.api.campaign.SectorAPI sector = com.fs.starfarer.api.Global.getSector();
-            if (snapshot != null && sector != null) {
+            if (sector != null) {
                 coop.save.CoopGuestSnapshotRestorer.RestoreReport report =
                         coop.save.CoopGuestSnapshotRestorer.restore(
                                 snapshot, coop.save.CoopGuestSnapshotRestorer.liveTarget(sector));
                 if (report.applied()) {
+                    CoopLog.info(CoopNetPump.class, "Coop applied the host's guest fleet restore: ships="
+                            + report.shipsRestored() + " credits=" + Math.round(report.creditsRestored()));
                     coop.ui.CoopFeed.post("Co-op: restored your saved fleet (" + report.shipsRestored()
                                     + " ships, " + Math.round(report.creditsRestored()) + " credits).",
                             null, coop.ui.CoopFeed.Severity.IMPORTANT);
+                } else {
+                    CoopLog.warn(CoopNetPump.class, "Coop received this guest's fleet snapshot but"
+                            + " could not apply it (no player fleet or no cargo yet); nothing was changed");
                 }
             }
         } catch (RuntimeException | LinkageError ex) {

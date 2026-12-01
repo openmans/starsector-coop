@@ -53,11 +53,34 @@ public final class CoopGuestSnapshotRestorer {
         boolean addOfficer(CoopGuestSnapshot.Officer officer);
 
         void moveToLocation(String locationId);
+
+        /**
+         * Can this target build any of these hulls? The engine target answers by asking its spec
+         * store, because a snapshot from a modded or refitted fleet can name a variant that does not
+         * exist on this install — and a restore that clears the fleet first and then builds nothing
+         * leaves the player with <b>no ships at all</b> while the report says it applied.
+         *
+         * <p>Defaults to {@code true} so pure fixtures that never model hull resolution keep working;
+         * only the engine adapter overrides it.
+         */
+        default boolean canBuildShips(List<CoopGuestSnapshot.Ship> ships) {
+            return true;
+        }
     }
 
     /** Applies {@code snapshot} onto {@code target}. Never throws on partial failures. */
     public static RestoreReport restore(CoopGuestSnapshot snapshot, Target target) {
         if (snapshot == null || target == null || !target.isReady()) {
+            return RestoreReport.skipped();
+        }
+        // Before anything is overwritten: can the fleet be rebuilt at all? Credentials and cargo are
+        // applied before the ships in this method, so a fleet that cannot be built must be refused
+        // here rather than discovered after the old one is gone.
+        if (!snapshot.getShips().isEmpty() && !target.canBuildShips(snapshot.getShips())) {
+            CoopLog.warn(CoopGuestSnapshotRestorer.class, "None of the " + snapshot.getShips().size()
+                    + " hull(s) in the guest snapshot resolve on this install (a modded hull or a refit"
+                    + " id that exists only in the sender's save); the fleet, cargo and credits were"
+                    + " left untouched rather than emptied");
             return RestoreReport.skipped();
         }
         target.setCredits(Math.max(0.0, snapshot.getCredits()));
@@ -167,6 +190,30 @@ public final class CoopGuestSnapshotRestorer {
                             "Skipped unresolvable ship during restore: " + ship.getHullId(), ex);
                     return false;
                 }
+            }
+
+            @Override
+            public boolean canBuildShips(java.util.List<CoopGuestSnapshot.Ship> ships) {
+                if (ships == null) {
+                    return false;
+                }
+                for (CoopGuestSnapshot.Ship ship : ships) {
+                    if (ship == null) {
+                        continue;
+                    }
+                    try {
+                        String variantId = ship.getVariantId().isEmpty()
+                                ? ship.getHullId() + "_Hull" : ship.getVariantId();
+                        // A probe, not a commit: the member is never added to the fleet, so the worst
+                        // case of a failed build here is one throwaway object.
+                        if (Global.getFactory().createFleetMember(FleetMemberType.SHIP, variantId) != null) {
+                            return true;
+                        }
+                    } catch (RuntimeException | LinkageError ignored) {
+                        // This hull is not on this install; try the next one.
+                    }
+                }
+                return false;
             }
 
             @Override

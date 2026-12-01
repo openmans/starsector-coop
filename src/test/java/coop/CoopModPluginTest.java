@@ -318,6 +318,30 @@ class CoopModPluginTest {
                 x.aliases().get("coopAbyssalDespawner"));
     }
 
+    /**
+     * The identity the shared-save fleet restore asks with, pinned at the source: it must be this
+     * install's id from {@code CoopPlayerIdentity}, never the loaded save's {@code coop.localPlayerId}.
+     *
+     * <p>The save was the host's until the guest loaded it, so its stored id is the host's; 0.4.1 moved
+     * identity out of the save for exactly that reason, but this call site kept reading the save and
+     * every lookup missed — the guest then fell through to "first snapshot in the map" and played
+     * somebody else's fleet. A source scan rather than a runtime test because the wrong answer is a
+     * wrong <em>argument</em> inside a method that needs a live {@code SectorAPI}.
+     */
+    @Test
+    void theGuestFleetRestoreAsksWithTheInstallsIdNotTheSaves() throws Exception {
+        String source = java.nio.file.Files.readString(
+                java.nio.file.Path.of("").toAbsolutePath()
+                        .resolve("src/main/java/coop/CoopModPlugin.java"));
+
+        assertTrue(source.contains("coop.session.CoopPlayerIdentity.readStored()"),
+                "the shared-save restore must ask with this install's player id");
+        assertFalse(source.contains("CoopSeedSync.currentLocalPlayerId()"),
+                "the loaded save's coop.localPlayerId is the HOST's id on a shared save");
+        assertTrue(source.contains("CoopGuestSnapshotResolver.resolve"),
+                "the lookup must go through the id-then-name resolver, not a first-entry fallback");
+    }
+
     /** Records the alias calls; {@code XStream.alias} is the only method the plugin uses. */
     private static final class RecordingXStream extends XStream {
         /**
