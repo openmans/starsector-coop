@@ -7,6 +7,7 @@ import coop.combat.live.CoopCombatNetCodec.CombatEvent;
 import coop.combat.live.CoopCombatNetCodec.CombatInit;
 import coop.combat.live.CoopCombatNetCodec.ShipSpawn;
 import coop.combat.live.CoopCombatNetCodec.ShipStateBatch;
+import coop.combat.live.CoopCombatNetCodec.ShipStateSample;
 import coop.net.CoopMessages;
 import coop.testing.LogCapture;
 import org.junit.jupiter.api.Test;
@@ -268,7 +269,121 @@ class CoopLiveCombatResyncTest {
                 "the seat is known here; the line must not claim it was zero: " + lines.get(0));
     }
 
+    // ---- a lost spawn frame: the client asks, the authority replays ----------------------------------
+
+    @Test
+    void shipStatesForAHullWithNoSpawnFrameMakeTheClientAskForAReplay() {
+        CoopLiveCombatSession session = new CoopLiveCombatSession();
+        session.acceptClientInit(
+                new CombatInit(BATTLE, 18_000f, 16_000f, "Host", "guest-1", 5, List.of()), "host");
+        RecordingTransport wire = new RecordingTransport();
+        CoopLiveCombatClient client = new CoopLiveCombatClient(session, wire, "Alex");
+
+        // Hull 42 is fighting on the authority's side - its state samples arrive - but its
+        // COMBAT_SPAWN never reached this arena, so no puppet exists for it.
+        session.enqueueState(new ShipStateBatch(BATTLE, 1, List.of(sample(42, 1))));
+        client.onFrame(engineOf(List.of()), 1f / 60f, List.of(), 1_000L);
+        client.onFrame(engineOf(List.of()), 1f / 60f, List.of(), 1_040L);
+
+        List<RecordingTransport.Frame> events = wire.of(CoopMessages.Type.COMBAT_EVENT);
+        assertEquals(1, events.size(), "one request, not one per sample: " + events);
+        CombatEvent ask = CoopCombatNetCodec.decodeEvent(events.get(0).body());
+        assertEquals(CoopCombatNetCodec.EVT_SPAWN_RESYNC, ask.kind());
+        assertTrue(ask.text().contains("42"), "the request names the missing hull: " + ask.text());
+        assertEquals(BATTLE, ask.battleId());
+    }
+
+    @Test
+    void aSecondReplayRequestWaitsOutTheCoolDown() {
+        CoopLiveCombatSession session = new CoopLiveCombatSession();
+        session.acceptClientInit(
+                new CombatInit(BATTLE, 18_000f, 16_000f, "Host", "guest-1", 5, List.of()), "host");
+        RecordingTransport wire = new RecordingTransport();
+        CoopLiveCombatClient client = new CoopLiveCombatClient(session, wire, "Alex");
+
+        session.enqueueState(new ShipStateBatch(BATTLE, 1, List.of(sample(42, 1), sample(43, 1))));
+        client.onFrame(engineOf(List.of()), 1f / 60f, List.of(), 1_000L);
+        for (long now = 1_040L; now <= 1_200L; now += 20L) {
+            client.onFrame(engineOf(List.of()), 1f / 60f, List.of(), now);
+        }
+
+        assertEquals(1, wire.of(CoopMessages.Type.COMBAT_EVENT).size(),
+                "a client that keeps seeing states for a hull it cannot get must not flood the link");
+    }
+
+    @Test
+    void aClientWhichAsksForASpawnReplayGetsEveryHullOfTheBattleAgain() {
+        CoopLiveCombatSession session = new CoopLiveCombatSession();
+        session.armAuthorityForPartner("guest-1", "Alice");
+        session.beginAuthorityBattle(BATTLE);
+        RecordingTransport wire = new RecordingTransport();
+        CoopLiveCombatAuthority authority = new CoopLiveCombatAuthority(session, wire, () -> 0L, "Host");
+
+        ShipAPI own = ship("mem-a");
+        ShipAPI enemy = shipOwner("mem-e", 1);
+        authority.onFrame(engineOf(List.of(own, enemy)), Set.of("mem-a"), 1_000L);
+        assertEquals(2, wire.of(CoopMessages.Type.COMBAT_SPAWN).size(), "the two hulls were announced");
+
+        LogCapture log = LogCapture.attach(CoopLiveCombatAuthority.class);
+        try {
+            session.enqueueEvent(new CombatEvent(BATTLE, CoopCombatNetCodec.EVT_SPAWN_RESYNC,
+                    0, 0, 0f, 0f, 0f, 0f, 0f, "2"), "guest-1");
+            authority.onFrame(engineOf(List.of(own, enemy)), Set.of("mem-a"), 1_100L);
+        } finally {
+            log.detach();
+        }
+
+        List<Integer> netIds = new ArrayList<>();
+        for (RecordingTransport.Frame frame : wire.of(CoopMessages.Type.COMBAT_SPAWN)) {
+            netIds.add(CoopCombatNetCodec.decodeSpawn(frame.body()).netId());
+        }
+        assertEquals(List.of(1, 2, 1, 2), netIds,
+                "every hull of the battle is re-announced, the enemy's included");
+        assertTrue(log.messages().stream().anyMatch(m -> m.contains("re-sent 2 COMBAT_SPAWN")),
+                "the replay says how many frames went out: " + log.messages());
+        assertTrue(log.messages().stream().anyMatch(m -> m.contains("on a spawn-sync request")),
+                "and why they did: " + log.messages());
+    }
+
+    @Test
+    void aSpawnResyncRequestFromANonClientIsRefused() {
+        CoopLiveCombatSession session = new CoopLiveCombatSession();
+        session.armAuthorityForPartner("guest-1", "Alice");
+        session.beginAuthorityBattle(BATTLE);
+        session.addClient("guest-2");
+        RecordingTransport wire = new RecordingTransport();
+        CoopLiveCombatAuthority authority = new CoopLiveCombatAuthority(session, wire, () -> 0L, "Host");
+
+        ShipAPI own = ship("mem-a");
+        authority.onFrame(engineOf(List.of(own)), Set.of("mem-a"), 1_000L);
+        int before = wire.of(CoopMessages.Type.COMBAT_SPAWN).size();
+
+        session.enqueueEvent(new CombatEvent(BATTLE, CoopCombatNetCodec.EVT_SPAWN_RESYNC,
+                0, 0, 0f, 0f, 0f, 0f, 0f, "9", "stranger"), "stranger");
+        authority.onFrame(engineOf(List.of(own)), Set.of("mem-a"), 1_100L);
+
+        assertEquals(before, wire.of(CoopMessages.Type.COMBAT_SPAWN).size(),
+                "a peer that does not fly in this battle cannot make the authority re-send anything");
+    }
+
+    @Test
+    void theSpawnResyncKindSurvivesTheWire() {
+        CombatEvent ask = new CombatEvent(BATTLE, CoopCombatNetCodec.EVT_SPAWN_RESYNC,
+                0, 0, 0f, 0f, 0f, 0f, 0f, "12,13");
+        CombatEvent back = CoopCombatNetCodec.decodeEvent(CoopCombatNetCodec.encodeEvent(ask));
+
+        assertEquals(CoopCombatNetCodec.EVT_SPAWN_RESYNC, back.kind());
+        assertEquals("12,13", back.text());
+        assertEquals(BATTLE, back.battleId());
+    }
+
     // ---- fixtures --------------------------------------------------------------------------------
+
+    private static ShipStateSample sample(int netId, int turrets) {
+        return new ShipStateSample(netId, 100f, 200f, 0f, 0f, 0f, 0f, 1_000f, 1_200f, 0.7f,
+                0f, 0f, 0f, 0, 0f, 0f, 0, 0f, 0, 0f,
+                new int[turrets], new int[turrets], 0, 0);
+    }
 
     private static ShipSpawn spawn(String battleId, int netId, String memberId) {
         return new ShipSpawn(battleId, netId, 0, "guest-1", memberId,
@@ -284,6 +399,11 @@ class CoopLiveCombatResyncTest {
 
     /** A hull answering both the direct member id and the member object (the deployed shape). */
     private static ShipAPI ship(String memberId) {
+        return shipOwner(memberId, 0);
+    }
+
+    /** The same, for an enemy hull: the owner is what the spawn frame declares and the client books. */
+    private static ShipAPI shipOwner(String memberId, int owner) {
         FleetMemberAPI member = (FleetMemberAPI) Proxy.newProxyInstance(
                 CoopLiveCombatResyncTest.class.getClassLoader(),
                 new Class<?>[]{FleetMemberAPI.class},
@@ -300,7 +420,7 @@ class CoopLiveCombatResyncTest {
                 (proxy, method, args) -> switch (method.getName()) {
                     case "getFleetMemberId" -> memberId;
                     case "getFleetMember" -> member;
-                    case "getOwner" -> 0;
+                    case "getOwner" -> owner;
                     case "isFighter" -> false;
                     case "isStationModule" -> false;
                     case "isAlive" -> true;
@@ -363,9 +483,9 @@ class CoopLiveCombatResyncTest {
     private static void spawnShipFromNet(CoopLiveCombatClient client, CombatEngineAPI engine,
                                          ShipSpawn spawn) throws Exception {
         Method m = CoopLiveCombatClient.class.getDeclaredMethod(
-                "spawnShipFromNet", CombatEngineAPI.class, ShipSpawn.class);
+                "spawnShipFromNet", CombatEngineAPI.class, ShipSpawn.class, long.class);
         m.setAccessible(true);
-        m.invoke(client, engine, spawn);
+        m.invoke(client, engine, spawn, System.currentTimeMillis());
     }
 
     private static final class RecordingTransport implements CoopLiveCombatAuthority.Transport {

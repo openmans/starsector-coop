@@ -728,8 +728,9 @@ class CoopLiveCombatRoundTripTest {
 
     private static void spawnShipFromNet(CoopLiveCombatClient client, CombatEngineAPI engine,
                                          ShipSpawn spawn) throws Exception {
-        invoke(client, "spawnShipFromNet", new Class<?>[]{CombatEngineAPI.class, ShipSpawn.class},
-                engine, spawn);
+        invoke(client, "spawnShipFromNet",
+                new Class<?>[]{CombatEngineAPI.class, ShipSpawn.class, long.class},
+                engine, spawn, System.currentTimeMillis());
     }
 
     private static void invoke(Object target, String name, Class<?>[] types, Object... args)

@@ -63,6 +63,15 @@ public final class CoopCombatNetCodec {
     public static final String EVT_PILOT_SWITCH = "PILOT_SWITCH";
     public static final String EVT_PAUSE = "PAUSE";
     public static final String EVT_COMBAT_END = "COMBAT_END";
+    /**
+     * Client to authority: "state samples have arrived for hulls I have no spawn frame for, so the
+     * arena is missing ships - replay every {@code COMBAT_SPAWN} of this battle". A spawn frame is
+     * announced exactly once on a reliable channel, but that does not make its arrival guaranteed:
+     * the arena can be launched after the frame was buffered and then cleared, and a creation that
+     * fails on the client's side was silent before 0.4.5. The text field names the unknown netIds
+     * so the authority's log says which hulls were missed.
+     */
+    public static final String EVT_SPAWN_RESYNC = "SPAWN_RESYNC";
 
     private CoopCombatNetCodec() {
     }

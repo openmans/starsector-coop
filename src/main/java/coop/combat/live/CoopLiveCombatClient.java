@@ -111,6 +111,11 @@ public final class CoopLiveCombatClient {
     private static final long HEALTH_INTERVAL_MILLIS = 5_000L;
     /** A state gap longer than this reads as a stalled stream, not a hitch. */
     private static final long STATE_STALL_MILLIS = 3_000L;
+    /**
+     * A single puppet with no sample for this long, while the stream itself is healthy, is no longer
+     * in the authority's engine: its removal event was lost. Reaped instead of left frozen.
+     */
+    private static final long STALE_PUPPET_MILLIS = 6_000L;
 
     private boolean arenaInitialized;
     /** First streamed ship and the first-frame stamp: the two numbers a stuck-arena log needs. */
@@ -138,6 +143,20 @@ public final class CoopLiveCombatClient {
 
     private final Map<Integer, ShipAPI> shipsByNetId = new HashMap<>();
     private final Map<Integer, ShipInterpTarget> interpTargets = new HashMap<>();
+    /**
+     * Every spawn frame this arena has been told about, and whether the puppet actually exists -
+     * see {@link CoopSpawnLedger}. A spawn is announced once, so a creation that fails (null fleet
+     * manager, unbuildable variant, null from the engine) used to cost that hull the whole battle
+     * with nothing in the log: enemy hulls would simply never appear, or appear and never move
+     * because their state samples were dropped for a netId the client did not know.
+     */
+    private final CoopSpawnLedger spawns = new CoopSpawnLedger();
+    /** Last reason a spawn failed, printed once per netId so a stubborn hull is one line, not a flood. */
+    private final Set<Integer> spawnFailureLogged = new HashSet<>();
+    /** NetIds whose state samples arrived with no puppet and no spawn frame: only a replay fixes those. */
+    private boolean replayWarned;
+    /** One line per arena if the engine and the stream ever disagree about a hull's side. */
+    private boolean ownerMismatchLogged;
     private final Map<Integer, DamagingProjectileAPI> projectilesById = new HashMap<>();
     /**
      * Projectiles stopped on the surface they are about to cross, waiting for the authority's hit
@@ -203,11 +222,15 @@ public final class CoopLiveCombatClient {
                 initPuppetArena(engine);
             }
 
-            // 1. Spawn any newly arrived ships/fighters
+            // 1. Spawn any newly arrived ships/fighters, and retry the ones the engine refused
             ShipSpawn sp;
             while ((sp = session.pollSpawn()) != null) {
-                spawnShipFromNet(engine, sp);
+                if (spawns.accept(sp, nowMillis) == CoopSpawnLedger.Decision.CREATE) {
+                    createPuppet(engine, sp, nowMillis);
+                }
             }
+            retryRefusedSpawns(engine, nowMillis);
+            requestSpawnReplay(nowMillis);
             noteEmptyArena(engine, nowMillis);
             // The seat is decided on the authority's side; if it never arrived, say so once with
             // the seat the session actually holds instead of silently showing an arena the player
@@ -401,6 +424,10 @@ public final class CoopLiveCombatClient {
         interpTargets.clear();
         ownerPlayerIdByNetId.clear();
         teamByNetId.clear();
+        spawns.clear();
+        spawnFailureLogged.clear();
+        replayWarned = false;
+        ownerMismatchLogged = false;
         observerFocusNetId = CoopObserverFocus.OVERVIEW;
         prevObserverFocusKeyDown = false;
         prevObserverFocusPrevDown = false;
@@ -537,6 +564,8 @@ public final class CoopLiveCombatClient {
         int ships = engine.getShips() == null ? 0 : engine.getShips().size();
         int streamed = shipsByNetId.size();
         noteRemovedShips(streamed);
+        noteSpawnLedger();
+        reapStalePuppets(engine, nowMillis);
         if (arenaStartedAtMillis > 0 && nowMillis - arenaStartedAtMillis < STATE_STALL_MILLIS * 2) {
             return; // the first states cannot have arrived yet; do not cry wolf on frame one
         }
@@ -589,6 +618,54 @@ public final class CoopLiveCombatClient {
     }
 
     /**
+     * The spawn ledger, once per health tick and split by owner: the line that answers "is it my own
+     * fleet or the enemy's that is not there", and "are their state samples arriving at all".
+     */
+    private void noteSpawnLedger() {
+        String failures = spawns.failureSummary();
+        CoopLog.info(CoopLiveCombatClient.class, "Coop puppet arena: " + spawns.healthLine()
+                + (failures.isEmpty() ? "" : "; still missing: " + failures));
+    }
+
+    /**
+     * A puppet that has not had a single state sample for {@link #STALE_PUPPET_MILLIS} while the
+     * stream itself is healthy is a ship the authority no longer tracks: its hull left the engine
+     * and the {@code EVT_SHIP_REMOVED} that should have taken it out was lost, or the hull was
+     * streamed before a re-seat gave the netId up. Left alone it stands in the arena forever, frozen
+     * at its last position - which is exactly what "the enemy neither moves nor fights" looks like
+     * from the cockpit. Nothing is lost by dropping it: a hull that is still in the authority's
+     * engine is in every state tick and can never go quiet for six seconds.
+     */
+    private void reapStalePuppets(CombatEngineAPI engine, long nowMillis) {
+        long streamAge = lastStateBatchAtMillis == 0L ? -1L : nowMillis - lastStateBatchAtMillis;
+        if (streamAge < 0L || streamAge > STATE_STALL_MILLIS) {
+            return; // a stalled stream silences every hull; that is not a dead enemy
+        }
+        int reaped = 0;
+        for (Map.Entry<Integer, ShipInterpTarget> e : List.copyOf(interpTargets.entrySet())) {
+            ShipInterpTarget t = e.getValue();
+            if (!isStalePuppet(t.receivedAtMillis, nowMillis, streamAge)) {
+                continue;
+            }
+            removePuppetShip(engine, e.getKey());
+            reaped++;
+        }
+        if (reaped > 0) {
+            CoopLog.info(CoopLiveCombatClient.class, "Coop puppet arena: dropped " + reaped
+                    + " puppet(s) the authority stopped streaming instead of leaving them frozen"
+                    + " (streamed=" + shipsByNetId.size() + ")");
+        }
+    }
+
+    /** Pure form of the reap gate, so the rule is testable without an engine. */
+    static boolean isStalePuppet(long lastSampleAtMillis, long nowMillis, long streamAgeMillis) {
+        if (streamAgeMillis < 0L || streamAgeMillis > STATE_STALL_MILLIS) {
+            return false;
+        }
+        return nowMillis - lastSampleAtMillis >= STALE_PUPPET_MILLIS;
+    }
+
+    /**
      * A RETREATED sample means the ship left the battle, so the puppet goes the same way
      * {@code EVT_SHIP_RETREATED} would take it. {@code FLAG_FIGHTER} is deliberately not consulted:
      * fighters are ordinary puppets here and only their own flags may remove them.
@@ -602,34 +679,74 @@ public final class CoopLiveCombatClient {
         return (flags & (CoopCombatNetCodec.FLAG_DEAD | CoopCombatNetCodec.FLAG_HULK)) != 0;
     }
 
-    private void spawnShipFromNet(CombatEngineAPI engine, ShipSpawn sp) {
+    /**
+     * Builds one streamed hull, and says why when it cannot. The old body returned silently on a
+     * null fleet manager, a null member and a null from the engine, which is exactly the shape of
+     * "half the enemy fleet never appears and the log says nothing at all". The caller keeps the
+     * spawn frame and retries it (see {@link CoopSpawnLedger}).
+     *
+     * @return {@code null} when the puppet exists, otherwise a short machine-readable reason
+     */
+    private String spawnShipFromNet(CombatEngineAPI engine, ShipSpawn sp, long nowMillis) {
         if (shipsByNetId.containsKey(sp.netId())) {
-            return;
+            return null;
         }
         try {
             CombatFleetManagerAPI fm = engine.getFleetManager(sp.owner() == 1 ? 1 : 0);
             if (fm == null) {
-                return;
+                return "fleet-manager-null";
             }
             ShipAPI spawned;
             Vector2f loc = new Vector2f(sp.x(), sp.y());
             if (sp.fighter()) {
                 String vId = !sp.variantId().isEmpty() ? sp.variantId() : sp.hullId() + "_wing";
                 spawned = fm.spawnShipOrWing(vId, loc, sp.facing(), 0f);
+                if (spawned == null) {
+                    return "wing-spawn-null";
+                }
             } else {
                 FleetMemberAPI member = buildSyncedMember(sp);
                 if (member == null) {
-                    return;
+                    // Second route: the fleet manager builds the member itself from the variant id.
+                    // A projected FleetMember is refused by the engine for some hulls (skins, modded
+                    // stations, variants whose source is not the one the engine expects), and a hull
+                    // that the arena can still show is worth more than a hull that obeys the letter
+                    // of the member path.
+                    String vId = !sp.variantId().isEmpty() ? sp.variantId() : sp.hullId();
+                    if (vId.isEmpty()) {
+                        return "member-null-no-variant";
+                    }
+                    spawned = fm.spawnShipOrWing(vId, loc, sp.facing(), 0f);
+                    if (spawned == null) {
+                        return "member-null-and-variant-refused";
+                    }
+                    CoopLog.info(CoopLiveCombatClient.class, "Coop puppet arena: hull netId="
+                            + sp.netId() + " owner=" + sp.owner() + " hull=" + sp.hullId()
+                            + " could not be built as a fleet member; spawned from its variant id \""
+                            + vId + "\" instead");
+                } else {
+                    spawned = fm.spawnFleetMember(member, loc, sp.facing(), 0f);
+                    if (spawned == null) {
+                        // Same second route, for an engine that accepts the member but refuses to
+                        // deploy it (a hull whose fleet member fails the deployment check).
+                        String vId = !sp.variantId().isEmpty() ? sp.variantId() : sp.hullId();
+                        spawned = vId.isEmpty() ? null : fm.spawnShipOrWing(vId, loc, sp.facing(), 0f);
+                        if (spawned == null) {
+                            return "engine-refused-member";
+                        }
+                        CoopLog.info(CoopLiveCombatClient.class, "Coop puppet arena: hull netId="
+                                + sp.netId() + " owner=" + sp.owner() + " hull=" + sp.hullId()
+                                + " was refused as a fleet member; spawned from its variant id \""
+                                + vId + "\" instead");
+                    }
                 }
-                spawned = fm.spawnFleetMember(member, loc, sp.facing(), 0f);
-            }
-            if (spawned == null) {
-                return;
             }
             configurePuppetShip(spawned, sp);
             shipsByNetId.put(sp.netId(), spawned);
             ownerPlayerIdByNetId.put(sp.netId(), sp.ownerPlayerId());
             teamByNetId.put(sp.netId(), sp.owner());
+            spawnFailureLogged.remove(sp.netId());
+            noteOwnerMismatchOnce(spawned, sp);
             if (!firstSpawnLogged) {
                 firstSpawnLogged = true;
                 CoopLog.info(CoopLiveCombatClient.class, "Coop puppet arena: first streamed ship netId="
@@ -643,7 +760,7 @@ public final class CoopLiveCombatClient {
             t.vx = sp.vx();
             t.vy = sp.vy();
             t.facing = sp.facing();
-            t.receivedAtMillis = System.currentTimeMillis();
+            t.receivedAtMillis = nowMillis;
             interpTargets.put(sp.netId(), t);
 
             if (sp.netId() == session.pilotedShipNetId()) {
@@ -655,9 +772,102 @@ public final class CoopLiveCombatClient {
                 keepPilotCockpit(spawned);
                 inputCapture.resetForShipSwitch(spawned);
             }
+            return null;
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopLiveCombatClient.class,
-                    "Could not spawn synced ship netId=" + sp.netId() + " hull=" + sp.hullId(), ex);
+                    "Could not spawn synced ship netId=" + sp.netId() + " hull=" + sp.hullId()
+                            + " owner=" + sp.owner(), ex);
+            return "exception:" + ex.getClass().getSimpleName();
+        }
+    }
+
+    /**
+     * The engine decides which side a spawned hull belongs to from the fleet manager it went into.
+     * If the two ever disagree the client is drawing (and colliding) the enemy as its own ship - a
+     * different bug from a missing one, and worth naming once per arena instead of guessing.
+     */
+    private void noteOwnerMismatchOnce(ShipAPI spawned, ShipSpawn sp) {
+        if (ownerMismatchLogged) {
+            return;
+        }
+        try {
+            int engineOwner = spawned.getOwner();
+            if (engineOwner != sp.owner()) {
+                ownerMismatchLogged = true;
+                CoopLog.warn(CoopLiveCombatClient.class, "Coop puppet arena: the engine put streamed"
+                        + " hull netId=" + sp.netId() + " (" + sp.hullId() + ") on side "
+                        + engineOwner + " while the stream says side " + sp.owner()
+                        + "; the puppet is drawn on the arena's side, not the authority's");
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // A hull that will not answer its owner is not a reason to lose the spawn.
+        }
+    }
+
+    /** Builds a puppet and books the outcome in the ledger (created, or failed and to be retried). */
+    private void createPuppet(CombatEngineAPI engine, ShipSpawn sp, long nowMillis) {
+        String failure = spawnShipFromNet(engine, sp, nowMillis);
+        if (failure == null) {
+            spawns.markCreated(sp.netId(), nowMillis);
+            return;
+        }
+        spawns.markFailed(sp.netId(), failure, nowMillis);
+        if (spawnFailureLogged.add(sp.netId())) {
+            // One line per hull, not per attempt: the retry counter in the health line carries the
+            // rest. A hull that never appears is now named, with its owner and the reason.
+            CoopLog.warn(CoopLiveCombatClient.class, "Coop puppet arena: could not create ship netId="
+                    + sp.netId() + " owner=" + sp.owner() + " hull=" + sp.hullId()
+                    + " member=" + sp.fleetMemberId() + " reason=" + failure
+                    + "; keeping the spawn frame and retrying");
+        }
+    }
+
+    /**
+     * Retries the spawns the engine refused, on the ledger's backoff. Bounded by the number of
+     * failed hulls (a handful), and cheap: the retry is one fleet-manager call, not a map walk.
+     */
+    private void retryRefusedSpawns(CombatEngineAPI engine, long nowMillis) {
+        List<ShipSpawn> due = spawns.dueRetries(nowMillis);
+        for (ShipSpawn sp : due) {
+            String failure = spawnShipFromNet(engine, sp, nowMillis);
+            if (failure == null) {
+                spawns.markCreated(sp.netId(), nowMillis);
+                CoopLog.info(CoopLiveCombatClient.class, "Coop puppet arena: the retry created ship"
+                        + " netId=" + sp.netId() + " owner=" + sp.owner() + " hull=" + sp.hullId());
+            } else {
+                spawns.markFailed(sp.netId(), failure, nowMillis);
+            }
+        }
+    }
+
+    /**
+     * Asks the authority to replay its spawn frames when state samples name hulls this client has no
+     * spawn for at all. Those are the ships that would otherwise stand missing for the whole battle:
+     * a spawn frame is sent once, so nothing else can ever make the client build them. Throttled by
+     * the ledger (one request per few seconds, a handful per arena), and the request is an ordinary
+     * reliable {@code COMBAT_EVENT} so it needs no new message type on the wire.
+     */
+    private void requestSpawnReplay(long nowMillis) {
+        if (!spawns.replayDue(nowMillis)) {
+            return;
+        }
+        spawns.noteReplayRequested(nowMillis);
+        String unknown = spawns.unknownSummary();
+        try {
+            transport.sendTcp(CoopMessages.Type.COMBAT_EVENT,
+                    CoopCombatNetCodec.encodeEvent(new CombatEvent(
+                            session.battleId(), CoopCombatNetCodec.EVT_SPAWN_RESYNC,
+                            0, 0, 0f, 0f, 0f, 0f, 0f, unknown)));
+            if (!replayWarned) {
+                replayWarned = true;
+                CoopLog.warn(CoopLiveCombatClient.class, "Coop puppet arena: ship states arrived for"
+                        + " hulls this client never got a spawn for (netIds=" + unknown
+                        + ", " + spawns.unknownCount() + " hull(s), " + spawns.statesForUnknownShips()
+                        + " sample(s)); asked the authority to replay its spawns");
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopLiveCombatClient.class,
+                    "Coop puppet arena: could not ask for a spawn replay", ex);
         }
     }
 
@@ -773,8 +983,15 @@ public final class CoopLiveCombatClient {
         for (ShipStateSample s : batch.ships()) {
             ShipAPI ship = shipsByNetId.get(s.netId());
             if (ship == null) {
+                // The authority streams a sample for every hull it has; a sample for a netId with no
+                // puppet means this arena is missing that ship. If its spawn frame arrived but the
+                // engine refused it, the ledger retries now; if no frame ever arrived, the ledger
+                // asks for a replay. Either way the old code just dropped the sample and left the
+                // hull absent - and an enemy that never appears and never moves is the report.
+                spawns.noteSampleForUnknown(s.netId());
                 continue;
             }
+            spawns.noteStateApplied(teamByNetId.getOrDefault(s.netId(), 0));
             int flags = s.flags();
             // Backstop for COMBAT_EVENTs that never arrive: the authority already streams these flags
             // in every sample, so a lost REMOVED/RETREATED packet must not leave a puppet parked in
@@ -1243,6 +1460,8 @@ public final class CoopLiveCombatClient {
     private void applyPuppetDeathOnce(CombatEngineAPI engine, int netId, ShipAPI ship,
                                       float x, float y, float radius) {
         CombatEngineAPI target = engine != null ? engine : currentEngine;
+        // A dead hull is never re-created: a replayed spawn frame for it arrives after the fact.
+        spawns.markGone(netId);
         if (ship == null || target == null || !ship.isAlive() || !deathVisualApplied.add(netId)) {
             return;
         }
@@ -1274,6 +1493,8 @@ public final class CoopLiveCombatClient {
         ShipAPI ship = shipsByNetId.remove(netId);
         interpTargets.remove(netId);
         deathVisualApplied.remove(netId);
+        // Gone for good: a replayed spawn frame must not put this hull back in the arena.
+        spawns.markGone(netId);
         if (ship == null) {
             return;
         }

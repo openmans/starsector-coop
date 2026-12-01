@@ -70,6 +70,8 @@ public final class CoopLiveCombatAuthority {
     private static final long BEAM_INTERVAL_MILLIS = 50L;      // ~20 Hz beam rays UDP
     /** ~1.3 Hz set-difference of tracked netIds against {@code engine.getShips()}. */
     private static final long REMOVAL_SWEEP_INTERVAL_MILLIS = 750L;
+    /** How often the authority says what its stream carries, split by owner. */
+    private static final long STREAM_LOG_INTERVAL_MILLIS = 5_000L;
 
     /**
      * Transport seam decoupled from {@code CoopNetPump} for clean unit testing.
@@ -133,6 +135,7 @@ public final class CoopLiveCombatAuthority {
     private long nextMissileAtMillis;
     private long nextBeamAtMillis;
     private long nextRemovalSweepAtMillis;
+    private long nextStreamLogAtMillis;
     private boolean lastSentBeamsNonEmpty;
     private boolean lastPausedState;
     private boolean applyingRemotePause;
@@ -318,6 +321,7 @@ public final class CoopLiveCombatAuthority {
         nextMissileAtMillis = 0L;
         nextBeamAtMillis = 0L;
         nextRemovalSweepAtMillis = 0L;
+        nextStreamLogAtMillis = 0L;
         lastSentBeamsNonEmpty = false;
         shipToNetId.clear();
         netIdToShip.clear();
@@ -756,6 +760,15 @@ public final class CoopLiveCombatAuthority {
      * already knows before touching the engine (see {@code CoopLiveCombatClient.spawnShipFromNet}).
      */
     private void resendKnownSpawns(String client, String battleId) {
+        resendKnownSpawns(client, battleId, "after its COMBAT_INIT");
+    }
+
+    /**
+     * Replays every spawn of this battle to one client, saying why. Shared by the late-seat path and
+     * by the client-requested resync ({@link CoopCombatNetCodec#EVT_SPAWN_RESYNC}): both need every
+     * frame re-sent, and the log line is what tells the two apart in a report.
+     */
+    private void resendKnownSpawns(String client, String battleId, String reason) {
         int sent = 0;
         for (ShipSpawn sp : new ArrayList<>(spawnByNetId.values())) {
             if (!battleId.equals(sp.battleId())) {
@@ -771,7 +784,32 @@ public final class CoopLiveCombatAuthority {
         }
         CoopLog.info(CoopLiveCombatAuthority.class,
                 "Coop live combat: re-sent " + sent + " COMBAT_SPAWN to " + client
-                        + " after its COMBAT_INIT battle=" + battleId);
+                        + " " + reason + " battle=" + battleId);
+    }
+
+    /**
+     * A client says the state stream names hulls it has no spawn frame for: its arena is missing
+     * ships ("the enemy never appears" from the client's side of a battle). Spawn frames go out
+     * exactly once, so the only repair is the same replay a late-seated client gets. Refused for a
+     * sender that is not a client of this battle, and cheap either way: the replay is idempotent on
+     * the receiving client, which drops netIds it already has.
+     */
+    private void handleSpawnResync(String battleId, CombatEvent ev) {
+        String playerId = ev.playerId() == null || ev.playerId().isBlank()
+                ? session.partnerPlayerId() : ev.playerId().trim();
+        Set<String> clients = session.clients();
+        if (!clients.isEmpty() && !clients.contains(playerId)) {
+            CoopLog.info(CoopLiveCombatAuthority.class, "Coop live combat: spawn resync refused for "
+                    + (playerId.isEmpty() ? "an unnamed sender" : playerId)
+                    + " - not a client of this battle (" + clients + ")");
+            return;
+        }
+        String unknown = ev.text() == null ? "" : ev.text().trim();
+        CoopLog.info(CoopLiveCombatAuthority.class, "Coop live combat: " + (playerId.isEmpty()
+                ? "a client" : playerId) + " asked for a spawn replay (unknown netIds="
+                + (unknown.isEmpty() ? "none named" : unknown) + "); every hull of this battle"
+                + " is being re-announced");
+        resendKnownSpawns(playerId, battleId, "on a spawn-sync request");
     }
 
     private int seatNetIdOf(String playerId) {
@@ -1000,6 +1038,7 @@ public final class CoopLiveCombatAuthority {
             switch (ev.kind()) {
                 case CoopCombatNetCodec.EVT_PILOT_SWITCH ->
                         handlePilotSwitch(battleId, ev.playerId(), ev.argInt1(), ev.argInt2());
+                case CoopCombatNetCodec.EVT_SPAWN_RESYNC -> handleSpawnResync(battleId, ev);
                 case CoopCombatNetCodec.EVT_PAUSE -> {
                     boolean wantPause = ev.argInt1() != 0;
                     applyingRemotePause = true;
@@ -1434,15 +1473,21 @@ public final class CoopLiveCombatAuthority {
         }
         stateTickSeq++;
         List<ShipStateSample> samples = new ArrayList<>(allShips.size());
+        Map<Integer, Integer> engineByOwner = new LinkedHashMap<>();
+        Map<Integer, Integer> samplesByOwner = new LinkedHashMap<>();
+        int withNetId = 0;
         for (ShipAPI ship : allShips) {
             Integer netId = shipToNetId.get(ship);
             if (netId == null) {
                 continue;
             }
+            withNetId++;
+            countOwner(engineByOwner, safeOwner(ship));
             // Skip fighters on odd ticks to keep UDP bandwidth lean during carrier swarms
             if (ship.isFighter() && (stateTickSeq & 1) == 1) {
                 continue;
             }
+            countOwner(samplesByOwner, safeOwner(ship));
             Vector2f loc = ship.getLocation();
             Vector2f vel = ship.getVelocity();
             FluxTrackerAPI flux = ship.getFluxTracker();
@@ -1516,6 +1561,36 @@ public final class CoopLiveCombatAuthority {
         for (String chunk : chunks) {
             transport.sendUdp(CoopMessages.Type.COMBAT_STATE, chunk, nowMillis);
         }
+        if (nowMillis >= nextStreamLogAtMillis) {
+            nextStreamLogAtMillis = nowMillis + STREAM_LOG_INTERVAL_MILLIS;
+            // The line that answers "are the enemy's hulls even in the stream": what the engine has,
+            // what carries a netId, and how many samples each side actually goes out in.
+            CoopLog.info(CoopLiveCombatAuthority.class, "Coop live combat stream: engineShips="
+                    + allShips.size() + " withNetId=" + withNetId
+                    + " byOwner=" + ownerLine(engineByOwner)
+                    + " samples=" + samples.size() + " samplesByOwner=" + ownerLine(samplesByOwner)
+                    + " chunks=" + chunks.size() + " tick=" + stateTickSeq);
+        }
+    }
+
+    private static void countOwner(Map<Integer, Integer> counts, int owner) {
+        counts.merge(owner, 1, Integer::sum);
+    }
+
+    /** {@code {0=own:12,1=enemy:9}} for the stream line. */
+    private static String ownerLine(Map<Integer, Integer> counts) {
+        StringBuilder sb = new StringBuilder("{");
+        boolean first = true;
+        for (Map.Entry<Integer, Integer> e : counts.entrySet()) {
+            if (!first) {
+                sb.append(',');
+            }
+            first = false;
+            sb.append(e.getKey()).append('=')
+                    .append(e.getKey() == 0 ? "own" : (e.getKey() == 1 ? "enemy" : "owner"))
+                    .append(':').append(e.getValue());
+        }
+        return sb.append('}').toString();
     }
 
     private void streamArmorDeltas(String battleId, List<ShipAPI> allShips) {
