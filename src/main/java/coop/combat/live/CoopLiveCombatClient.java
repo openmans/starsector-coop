@@ -157,8 +157,16 @@ public final class CoopLiveCombatClient {
     private final Map<Integer, Integer> teamByNetId = new HashMap<>();
     /** Observer camera: the own hull it follows; {@link CoopObserverFocus#OVERVIEW} = wide shot. */
     private int observerFocusNetId = CoopObserverFocus.OVERVIEW;
-    /** Edge latch for the observer's focus key, polled as a backstop for events the game ate. */
+    /** Edge latch for the observer's focus keys, polled as a backstop for events the game ate. */
     private boolean prevObserverFocusKeyDown;
+    /** The same latch for {@code [}: the cycle has a direction back too. */
+    private boolean prevObserverFocusPrevDown;
+    /** The key behind the last focus step, so the log line names what the observer actually pressed. */
+    private int lastObserverFocusKey;
+    /** One line per arena when the co-op client takes the viewport: proves the mode reached the camera. */
+    private boolean observerCameraLogged;
+    /** Whether the viewport is under the observer camera's external control right now. */
+    private boolean observerViewportHeld;
     /** Ghost culls this battle: proves in a log that vanished ships are removed, not just hidden. */
     private int removedShipCount;
     private int reportedRemovedShipCount;
@@ -267,12 +275,16 @@ public final class CoopLiveCombatClient {
             // 8. Ensure camera/HUD stays attached to our piloted ship and suppress local physics fire
             boolean observer = session.isObserverClient();
             ShipAPI piloted = observer ? null : shipsByNetId.get(session.pilotedShipNetId());
-            if (observer) {
-                // No pilot seat exists, so vanilla has no ship to follow. Drive the viewport
-                // ourselves: the wide shot by default, or one of the observer's own hulls when the
-                // focus key picked one.
-                applyObserverCamera(engine, events);
-            } else if (piloted != null) {
+            if (observer || piloted == null) {
+                // Two ways to end up with no hull to fly, and both need the same camera work: the
+                // arena was opened as an observer (AI-ally mode), or it is a pilot arena whose seat
+                // has not streamed in yet (a seat-less INIT before the authority's late seat). The
+                // 0.4.3 report - "F8 does not switch the camera in AI-ally mode" - was the second
+                // case as much as the first: only the observer flag used to reach this branch, so a
+                // seat-less arena showed the battle with no camera control and no focus key at all.
+                applyObserverCamera(engine, events, observer);
+            } else {
+                releaseObserverCamera(engine);
                 if (engine.getPlayerShip() != piloted) {
                     try {
                         engine.setPlayerShipExternal(piloted);
@@ -293,10 +305,15 @@ public final class CoopLiveCombatClient {
                 CoopCombatInputCapture.CaptureResult cap = inputCapture.capture(
                         engine, session.battleId(), piloted, session.pilotedShipNetId(), events, nowMillis);
                 if (cap.shipSwitchDelta() != 0) {
+                    int switchDelta = cap.shipSwitchDelta();
                     transport.sendTcp(CoopMessages.Type.COMBAT_EVENT,
                             CoopCombatNetCodec.encodeEvent(new CombatEvent(
                                     session.battleId(), CoopCombatNetCodec.EVT_PILOT_SWITCH,
-                                    cap.shipSwitchDelta(), 1, 0f, 0f, 0f, 0f, 0f, "")));
+                                    switchDelta, 1, 0f, 0f, 0f, 0f, 0f, "")));
+                    CoopLog.info(CoopLiveCombatClient.class, "Coop pilot switch: sent"
+                            + " EVT_PILOT_SWITCH delta=" + switchDelta + " for seat netId="
+                            + session.pilotedShipNetId() + "; the authority answers with the hull it"
+                            + " seats us in");
                 }
                 if (cap.pauseTogglePressed()) {
                     boolean wantPause = !engine.isPaused();
@@ -335,17 +352,15 @@ public final class CoopLiveCombatClient {
      */
     public void preCoreInput(List<InputEventAPI> events) {
         try {
-            if (session.role() != CoopLiveCombatSession.Role.CLIENT || session.isObserverClient()) {
+            if (session.role() != CoopLiveCombatSession.Role.CLIENT || events == null || events.isEmpty()) {
                 return;
             }
+            // The switch key is queued first, for every client mode: a pilot forwards the press to
+            // the authority, an observer steps its camera with it, and a client that has no seat yet
+            // still needs the press to ask for one. Passing a null hull is deliberate - the capture
+            // records the key and has no shield to claim.
             int seat = session.pilotedShipNetId();
-            if (seat <= 0 || events == null || events.isEmpty()) {
-                return;
-            }
-            ShipAPI piloted = shipsByNetId.get(seat);
-            if (piloted == null) {
-                return;
-            }
+            ShipAPI piloted = session.isObserverClient() || seat <= 0 ? null : shipsByNetId.get(seat);
             CombatUIAPI ui = currentEngine == null ? null : currentEngine.getCombatUI();
             boolean inCommandUi = ui != null
                     && (ui.isShowingCommandUI() || ui.isShowingDeploymentDialog());
@@ -388,6 +403,10 @@ public final class CoopLiveCombatClient {
         teamByNetId.clear();
         observerFocusNetId = CoopObserverFocus.OVERVIEW;
         prevObserverFocusKeyDown = false;
+        prevObserverFocusPrevDown = false;
+        lastObserverFocusKey = 0;
+        observerCameraLogged = false;
+        observerViewportHeld = false;
         projectilesById.clear();
         projectileHolds.clear();
         deathVisualApplied.clear();
@@ -436,9 +455,9 @@ public final class CoopLiveCombatClient {
             if (session.isObserverClient()) {
                 notice = coop.ui.CoopUiLang.tr(
                         "Observer: you are watching the battle. Your fleet is fighting under AI command."
-                                + " [F8] switches the camera between your ships.",
+                                + " [X] (or [F8]) switches the camera between your ships.",
                         "Наблюдатель: ты смотришь бой. Твоим флотом командует ИИ."
-                                + " [F8] переключает камеру между твоими кораблями.");
+                                + " [X] (или [F8]) переключает камеру между твоими кораблями.");
             } else {
                 notice = coop.ui.CoopUiLang.tr(
                         "Live co-op battle: you fly your own ship. There are no command points here -"
@@ -1173,6 +1192,7 @@ public final class CoopLiveCombatClient {
                 if (!session.targetsLocalPlayer(ev.playerId())) {
                     break;
                 }
+                int previousSeat = session.pilotedShipNetId();
                 session.setPilotedShipNetId(ev.argInt1());
                 ShipAPI next = shipsByNetId.get(ev.argInt1());
                 if (next != null) {
@@ -1184,6 +1204,13 @@ public final class CoopLiveCombatClient {
                     } catch (RuntimeException | LinkageError ignored) {
                     }
                 }
+                // The one line that proves the authority's answer reached the cockpit. A seat whose
+                // hull has not streamed in yet is not a failure: the spawn path seats it when it
+                // arrives, and the input stream already names the new netId.
+                CoopLog.info(CoopLiveCombatClient.class, "Coop pilot switch: the authority moved our"
+                        + " seat netId=" + previousSeat + " -> " + ev.argInt1()
+                        + (next == null ? " (that hull has not streamed in yet)"
+                        : " (" + shipNameOf(ev.argInt1()) + ")"));
             }
             case CoopCombatNetCodec.EVT_PAUSE -> {
                 boolean paused = ev.argInt1() != 0;
@@ -1348,38 +1375,74 @@ public final class CoopLiveCombatClient {
      * is put under external control. With no hull focused the centre is the middle of the streamed
      * ships; with one it is that hull, followed frame by frame, so the observer watches the fight
      * from the side of a ship it owns without steering it.
+     *
+     * <p>This runs for a seat-less arena as well as for an {@code observer=true} one: without a hull
+     * to fly there is no vanilla camera to inherit, and leaving the viewport alone was exactly the
+     * "the camera does nothing in AI-ally mode" report.
      */
-    private void applyObserverCamera(CombatEngineAPI engine, List<InputEventAPI> events) {
+    private void applyObserverCamera(CombatEngineAPI engine, List<InputEventAPI> events,
+                                     boolean observerMode) {
         // Focus first, so the HUD line and the camera agree even on a frame whose viewport refuses
         // external control.
-        updateObserverFocus(events);
+        updateObserverFocus(events, observerMode);
         try {
             ViewportAPI vp = engine.getViewport();
             if (vp == null) {
                 return;
             }
             vp.setExternalControl(true);
+            observerViewportHeld = true;
             vp.setEverythingNearViewport(true);
             vp.setCenter(CoopObserverFocus.focusPoint(focusedLocation(), shipsByNetId.values(),
                     engine.getMapWidth() * 0.5f, engine.getMapHeight() * 0.5f));
             vp.setViewMult(observerFocusNetId == CoopObserverFocus.OVERVIEW
                     ? OBSERVER_VIEW_MULT : OBSERVER_FOCUS_VIEW_MULT);
+            if (!observerCameraLogged) {
+                observerCameraLogged = true;
+                CoopLog.info(CoopLiveCombatClient.class, "Coop observer camera: the viewport is"
+                        + " driven by the co-op client (" + (observerMode ? "observer arena"
+                        : "no seat yet: a pilot waiting for its hull")
+                        + ", " + liveOwnNetIds().length + " own hull(s) to follow,"
+                        + " [X]/[F8]/[] steps the focus forward, [[] back)");
+            }
         } catch (RuntimeException | LinkageError ignored) {
             // A viewport that refuses external control only costs the observer the follow camera.
         }
     }
 
     /**
+     * Hands the viewport back to vanilla when a pilot seat finally arrives: the observer camera put
+     * it under external control, and leaving it there would keep the engine from following the hull
+     * the player now flies (the "camera is glued to one place" report). One write, not one per
+     * frame: vanilla takes it from here.
+     */
+    private void releaseObserverCamera(CombatEngineAPI engine) {
+        if (!observerViewportHeld) {
+            return;
+        }
+        observerViewportHeld = false;
+        try {
+            ViewportAPI vp = engine.getViewport();
+            if (vp != null) {
+                vp.setExternalControl(false);
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // A viewport that refuses to be handed back only costs the first frames of the cockpit.
+        }
+    }
+
+    /**
      * The observer's focus state, kept in one place:
      * <ul>
-     *   <li>{@code F8} (or {@code ]} — an observer has both free, since nothing it presses is sent)
-     *       steps to the next own hull, and one step past the last hull is the overview again;</li>
+     *   <li>{@code X} (the same default key the pilot switches ships with, plus the {@code F8} /
+     *       {@code ]} aliases and {@code [} backwards) steps to the next own hull, and one step past
+     *       the last hull is the overview again;</li>
      *   <li>a focused hull that died or left the arena hands the camera to the next own hull, or to
      *       the overview when none is left: the observer never sits on a wreck.</li>
      * </ul>
      * Nothing here is networked — an observer's fleet is flown by the authority's AI.
      */
-    private void updateObserverFocus(List<InputEventAPI> events) {
+    private void updateObserverFocus(List<InputEventAPI> events, boolean consumeFocusKeys) {
         int[] liveOwn = liveOwnNetIds();
 
         int before = observerFocusNetId;
@@ -1390,40 +1453,82 @@ public final class CoopLiveCombatClient {
                     + " (" + liveOwn.length + " own hull(s) left)");
         }
 
-        if (observerFocusKeyPressed(events)) {
-            observerFocusNetId = CoopObserverFocus.nextFocusNetId(observerFocusNetId, liveOwn);
-            CoopLog.info(CoopLiveCombatClient.class, "Coop observer focus: [F8] -> "
-                    + describeObserverFocus(observerFocusNetId)
+        // A seat-less *pilot* keeps the switch key for the authority: the press has to ask for a
+        // seat, and the camera is only there so the battle is watchable meanwhile.
+        int step = consumeFocusKeys ? observerSwitchStep(events) : 0;
+        if (step != 0) {
+            int key = lastObserverFocusKey;
+            observerFocusNetId = CoopObserverFocus.stepFocusNetId(observerFocusNetId, liveOwn, step);
+            CoopLog.info(CoopLiveCombatClient.class, "Coop observer focus: ["
+                    + CoopShipSwitchKey.nameOf(key) + "] -> " + describeObserverFocus(observerFocusNetId)
                     + " (" + liveOwn.length + " own hull(s) alive)");
         }
     }
 
-    /** One edge per press of the observer's focus key. */
-    private boolean observerFocusKeyPressed(List<InputEventAPI> events) {
-        boolean pressed = false;
+    /**
+     * One step per press, taken from three sources in order: the pre-core queue (the pass that sees
+     * the frame's real key events before Starsector's own controls consume them), this frame's event
+     * list, and the polling edge. The polling latches advance on every call even when a better source
+     * already answered, so one physical press never steps the camera twice.
+     */
+    private int observerSwitchStep(List<InputEventAPI> events) {
+        int fromQueue = inputCapture.takeSwitchKeyPress();
+        int queueKey = inputCapture.lastSwitchKey();
+
+        int fromEvents = 0;
+        int eventKey = 0;
         if (events != null) {
             for (InputEventAPI ev : events) {
                 if (ev == null) {
                     continue;
                 }
                 try {
-                    if (!ev.isConsumed() && ev.isKeyDownEvent()
-                            && (ev.getEventValue() == Keyboard.KEY_F8
-                            || ev.getEventValue() == Keyboard.KEY_RBRACKET)) {
-                        pressed = true;
+                    if (ev.isConsumed() || !ev.isKeyDownEvent()) {
+                        continue;
+                    }
+                    int key = ev.getEventValue();
+                    int delta = CoopObserverFocus.deltaForKey(key);
+                    if (delta != 0) {
+                        fromEvents = delta;
+                        eventKey = key;
+                        break;
                     }
                 } catch (RuntimeException | LinkageError ignored) {
                     // An event we cannot read is not a press.
                 }
             }
         }
+
         // Polled backstop for a press Starsector consumed before our plugin saw the event.
-        boolean now = observerKeyDown(Keyboard.KEY_F8) || observerKeyDown(Keyboard.KEY_RBRACKET);
-        if (now && !prevObserverFocusKeyDown) {
-            pressed = true;
+        int polledKey = 0;
+        int polled = 0;
+        boolean nextDown = observerKeyDown(Keyboard.KEY_X)
+                || observerKeyDown(Keyboard.KEY_F8)
+                || observerKeyDown(Keyboard.KEY_RBRACKET);
+        if (nextDown && !prevObserverFocusKeyDown) {
+            polled = CoopShipSwitchKey.NEXT;
+            polledKey = observerKeyDown(Keyboard.KEY_X) ? Keyboard.KEY_X
+                    : (observerKeyDown(Keyboard.KEY_F8) ? Keyboard.KEY_F8 : Keyboard.KEY_RBRACKET);
         }
-        prevObserverFocusKeyDown = now;
-        return pressed;
+        prevObserverFocusKeyDown = nextDown;
+
+        boolean previousDown = observerKeyDown(Keyboard.KEY_LBRACKET);
+        if (previousDown && !prevObserverFocusPrevDown && polled == 0) {
+            polled = CoopShipSwitchKey.PREVIOUS;
+            polledKey = Keyboard.KEY_LBRACKET;
+        }
+        prevObserverFocusPrevDown = previousDown;
+
+        if (fromQueue != 0) {
+            lastObserverFocusKey = queueKey;
+            return fromQueue;
+        }
+        if (fromEvents != 0) {
+            lastObserverFocusKey = eventKey;
+            return fromEvents;
+        }
+        lastObserverFocusKey = polledKey;
+        return polled;
     }
 
     private static boolean observerKeyDown(int key) {
@@ -1432,6 +1537,11 @@ public final class CoopLiveCombatClient {
         } catch (RuntimeException | LinkageError ex) {
             return false;
         }
+    }
+
+    /** The observer camera's current focus: a netId, or {@link CoopObserverFocus#OVERVIEW}. */
+    int observerFocusNetId() {
+        return observerFocusNetId;
     }
 
     /** Own hulls still in the arena, ascending: the order the focus cycle walks. */
@@ -1475,8 +1585,8 @@ public final class CoopLiveCombatClient {
     private String observerStatusLine() {
         if (observerFocusNetId == CoopObserverFocus.OVERVIEW) {
             return CoopUiLang.tr(
-                    "Observer: watching the battle | [F8] Next own ship",
-                    "Наблюдатель: ты смотришь бой | [F8] Следующий свой корабль");
+                    "Observer: watching the battle | [X] Next own ship",
+                    "Наблюдатель: ты смотришь бой | [X] Следующий свой корабль");
         }
         String name = shipNameOf(observerFocusNetId);
         if (name.isEmpty()) {
@@ -1486,8 +1596,8 @@ public final class CoopLiveCombatClient {
         int at = CoopObserverFocus.indexOf(observerFocusNetId, liveOwn);
         String place = at < 0 ? "" : " (" + (at + 1) + "/" + liveOwn.length + ")";
         return CoopUiLang.tr(
-                "Observer: camera on " + name + place + " | [F8] Next own ship",
-                "Наблюдатель: камера на «" + name + "»" + place + " | [F8] Следующий свой корабль");
+                "Observer: camera on " + name + place + " | [X] Next own ship",
+                "Наблюдатель: камера на «" + name + "»" + place + " | [X] Следующий свой корабль");
     }
 
     private String shipNameOf(int netId) {
