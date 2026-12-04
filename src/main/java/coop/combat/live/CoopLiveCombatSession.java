@@ -240,6 +240,23 @@ public final class CoopLiveCombatSession {
     }
 
     /**
+     * R8.9: an observer arena that is handed a real seat becomes a cockpit.
+     *
+     * <p>Only an arena that the <em>reconnect</em> reopened as a camera can be here: an observer the
+     * player asked for never receives a seat-bearing INIT (the authority skips observers when it
+     * seats), so a seat arriving at a camera is the authority saying "a hull of yours existed after
+     * all". Until this, {@code observerClientMode} was a one-way latch set by every INIT, and the
+     * mid-battle seat upgrade was dropped on the floor for exactly the client that needed it.
+     */
+    public synchronized void takeSeatInObserverArena(int netId) {
+        if (role != Role.CLIENT || netId <= 0) {
+            return;
+        }
+        observerClientMode = false;
+        setPilotedShipNetId(netId);
+    }
+
+    /**
      * Makes {@code playerId} the 1:1 view of this battle without touching the roster or the arming
      * latch. Used when the current partner leaves mid-battle and another client is still flying:
      * the unaddressed frames follow the seat that is actually there.
@@ -440,6 +457,14 @@ public final class CoopLiveCombatSession {
 
     public synchronized boolean isClientArenaActive() {
         return role == Role.CLIENT && (clientArenaActive || clientArenaLaunchRequested);
+    }
+
+    /**
+     * R8.9: the arena is not merely armed, it opened. A reentry decision that treats a pending
+     * launch as "already there" would never say "we are back" on the frame the INIT lands.
+     */
+    public synchronized boolean isClientArenaOpen() {
+        return role == Role.CLIENT && clientArenaActive;
     }
 
     public synchronized CombatInit activeClientInit() {

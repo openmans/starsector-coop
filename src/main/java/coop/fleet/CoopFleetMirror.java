@@ -760,7 +760,7 @@ public class CoopFleetMirror implements CoopNpcMirror {
             // threat watcher runs on the host alone, and a guest has nothing else. The tracker acts
             // on edges, so a frame this does not reach (a blocking screen owns the campaign) costs
             // nothing but the timestamp on a log line. See CoopAllyBattleTracker.
-            battleTracker.poll(mirrorFleet, ownerPlayerId, senderIdsByEngineId);
+            pollAllyBattleSurface();
         }
         shieldReleased = false;
         if (!shouldReassertShield(shieldAssertedAtMillis, nowMillis)) {
@@ -772,6 +772,25 @@ public class CoopFleetMirror implements CoopNpcMirror {
         } catch (RuntimeException ignored) {
             // hot path: never abort the frame over the shield
         }
+    }
+
+    /**
+     * R9.3: drive the ally battle watcher itself, from whichever frame can see the mirror.
+     *
+     * <p>Taking the join and the outcome is not enough on its own: the edges are <em>detected</em> by
+     * this poll, and a poll that only runs on the campaign tick misses both edges of a fight that
+     * happened entirely between two campaign frames. The combat frame is the only tick the engine
+     * runs inside a battle, so it calls this before taking what the poll produced.
+     *
+     * <p>Idempotent by design ({@link CoopAllyBattleTracker#poll} acts only on edges), so the
+     * campaign shields pass may call it on the same frame without costing anything but one
+     * {@code getBattle()} read.
+     */
+    public void pollAllyBattleSurface() {
+        if (mirrorFleet == null || !playerMirror) {
+            return;
+        }
+        battleTracker.poll(mirrorFleet, ownerPlayerId, senderIdsByEngineId);
     }
 
     // ---- Phase 33 ally battle surface -------------------------------------------------------------

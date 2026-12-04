@@ -1053,9 +1053,41 @@ public final class CoopBattleBridge {
     }
 
     private LiveCombatHook liveCombatHook;
+    /** R9.3: the ally-battle poll, forwarded from the combat frame; see {@link #setAllyBattlePoller}. */
+    private Runnable allyBattlePoller;
 
     public void setLiveCombatHook(LiveCombatHook hook) {
         this.liveCombatHook = hook;
+    }
+
+    /**
+     * R9.3: the ally-battle poll, called on every combat frame.
+     *
+     * <p>The partner mirror's {@code getBattle()} can only change while this client is inside a
+     * battle, and that is exactly the stretch during which the campaign pump does not tick: an
+     * {@code EveryFrameScript} does not advance in the {@code COMBAT} state. Polling the mirror from
+     * the campaign tick alone therefore reported the join only after the fight was over - the
+     * ally-loss feature worked, but a battle late and a battle wide. The combat plugin is the one
+     * hook that does run there, so the bridge forwards its frame to the pump's poll.
+     *
+     * <p>Deliberately a {@link Runnable} and not an engine call: the pump owns the mirror, the
+     * message codecs and the session gate, and this class must stay a router. Never throws - a
+     * poll that failed must not take the player's battle down with it.
+     */
+    public void setAllyBattlePoller(Runnable poller) {
+        this.allyBattlePoller = poller;
+    }
+
+    private void runAllyBattlePoller() {
+        Runnable poller = allyBattlePoller;
+        if (poller == null) {
+            return;
+        }
+        try {
+            poller.run();
+        } catch (RuntimeException | LinkageError ignored) {
+            // The pump's own poll is already guarded; this is the second belt for the frame.
+        }
     }
 
     /**
@@ -1136,6 +1168,12 @@ public final class CoopBattleBridge {
                         opponents);
                 engageDialogBecameBattle |= fromHandoff;
             }
+            // R9.3: the ally poll goes here, right behind the battle's own begin edge and before
+            // anything that can fail on this frame. The partner's mirror joining this same battle is
+            // an event of the battle that just started, and the campaign pump that used to report it
+            // is stopped for as long as that battle lasts. Ahead of the status/stream work, so a
+            // later engine read that throws does not swallow the one message the owner acts on.
+            runAllyBattlePoller();
             sawCombatFrame = true;
             // Phase 22: reset the transport's per-frame inbound budget (latent long-battle bug)
             // and drain the live-combat stream, a mid-battle join reply, PING and PONG.
@@ -1301,6 +1339,16 @@ public final class CoopBattleBridge {
 
     public boolean isAnyCoopBattleActive() {
         return localBattleActive || remoteBattleActive;
+    }
+
+    /**
+     * True while <em>this</em> client is fighting a real campaign battle. R8.9 reads it to keep a
+     * post-reconnect reentry from opening a puppet arena over a fight the player is actually in:
+     * {@link #isAnyCoopBattleActive()} cannot answer that, because the peer's battle counts the same
+     * there.
+     */
+    public boolean isLocalBattleActive() {
+        return localBattleActive;
     }
 
     /**
