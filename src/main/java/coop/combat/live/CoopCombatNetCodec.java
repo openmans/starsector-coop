@@ -1,6 +1,7 @@
 package coop.combat.live;
 
 import coop.campaign.CoopDelimited;
+import coop.pvp.CoopPvpSetup;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -72,6 +73,16 @@ public final class CoopCombatNetCodec {
      * so the authority's log says which hulls were missed.
      */
     public static final String EVT_SPAWN_RESYNC = "SPAWN_RESYNC";
+    /**
+     * R5 PvP: the authority's verdict on a training duel, sent once to the invited guest. Unlike
+     * {@link #EVT_COMBAT_END}, this does not end the guest's arena: both sides must read the result
+     * and leave on their own, so the guest is not dropped to the campaign before the word "victory"
+     * ever reached it. {@code argInt1} is the winning team ({@code -1} for a draw), {@code argInt2}
+     * is the elapsed seconds and {@code text} the machine-readable reason
+     * ({@code last_ship} / {@code time_limit} / {@code mutual_annihilation} / {@code missing_side} /
+     * {@code no_ships}).
+     */
+    public static final String EVT_PVP_RESULT = "PVP_RESULT";
 
     private CoopCombatNetCodec() {
     }
@@ -85,10 +96,16 @@ public final class CoopCombatNetCodec {
         }
     }
 
+    /**
+     * The arena's opening frame. {@code pvp} is null for every ordinary co-op battle and non-null
+     * only for an R5 training duel, where it carries the two teams and the time limit the guest's
+     * puppet arena needs to build its hulls on the right sides. It is a trailing, optional group of
+     * fields, so a pre-PvP peer decodes the frame exactly as it always did.
+     */
     public record CombatInit(String battleId, float mapWidth, float mapHeight,
                              String authorityName, String partnerPlayerId,
                              int initialPilotNetId, List<ObjectiveInit> objectives,
-                             boolean observer) {
+                             boolean observer, CoopPvpSetup pvp) {
         public CombatInit {
             battleId = safe(battleId);
             authorityName = safe(authorityName);
@@ -101,7 +118,21 @@ public final class CoopCombatNetCodec {
                           String authorityName, String partnerPlayerId,
                           int initialPilotNetId, List<ObjectiveInit> objectives) {
             this(battleId, mapWidth, mapHeight, authorityName, partnerPlayerId,
-                    initialPilotNetId, objectives, false);
+                    initialPilotNetId, objectives, false, null);
+        }
+
+        /** Shape without a PvP setup: an ordinary (non-duel) arena. */
+        public CombatInit(String battleId, float mapWidth, float mapHeight,
+                          String authorityName, String partnerPlayerId,
+                          int initialPilotNetId, List<ObjectiveInit> objectives,
+                          boolean observer) {
+            this(battleId, mapWidth, mapHeight, authorityName, partnerPlayerId,
+                    initialPilotNetId, objectives, observer, null);
+        }
+
+        /** True for an R5 training duel. */
+        public boolean isPvp() {
+            return pvp != null;
         }
     }
 
@@ -262,8 +293,23 @@ public final class CoopCombatNetCodec {
                 .append(init.initialPilotNetId());
         // Observer is a trailing flag, written only when true. A seated INIT therefore stays
         // byte-for-byte the pre-observer frame, and an old peer reading this one ignores the field.
+        // A PvP INIT writes it unconditionally ("0" when not an observer), because the PvP group
+        // that follows lives at a fixed position and must not be mistaken for the observer flag.
         if (init.observer()) {
             sb.append("|1");
+        } else if (init.pvp() != null) {
+            sb.append("|0");
+        }
+        if (init.pvp() != null) {
+            sb.append("|PVP|")
+                    .append(CoopDelimited.field(init.pvp().arenaId())).append('|')
+                    .append(CoopDelimited.field(init.pvp().hostPlayerId())).append('|')
+                    .append(CoopDelimited.field(init.pvp().guestPlayerId())).append('|')
+                    .append(CoopDelimited.field(init.pvp().hostShipVariantId())).append('|')
+                    .append(CoopDelimited.field(init.pvp().guestShipVariantId())).append('|')
+                    .append(init.pvp().hostTeam()).append('|')
+                    .append(init.pvp().guestTeam()).append('|')
+                    .append(init.pvp().timeLimitSeconds());
         }
         for (ObjectiveInit o : init.objectives()) {
             sb.append("\nO|")
@@ -287,6 +333,7 @@ public final class CoopCombatNetCodec {
         String partnerId = "";
         int pilotNetId = 0;
         boolean observer = false;
+        CoopPvpSetup pvp = null;
         boolean header = false;
         List<ObjectiveInit> objs = new ArrayList<>();
         for (String line : body.split("\n")) {
@@ -304,6 +351,7 @@ public final class CoopCombatNetCodec {
                 pilotNetId = parseInt(f.get(6), 0);
                 // Tolerant: an old frame has no eighth field at all, which means "not an observer".
                 observer = f.size() >= 8 && "1".equals(f.get(7).trim());
+                pvp = decodePvp(f);
             } else if ("O".equals(f.get(0)) && f.size() >= 6) {
                 objs.add(new ObjectiveInit(f.get(1), f.get(2),
                         parseFloat(f.get(3), 0f), parseFloat(f.get(4), 0f),
@@ -311,7 +359,22 @@ public final class CoopCombatNetCodec {
             }
         }
         return header ? new CombatInit(battleId, mapW, mapH, authName, partnerId,
-                pilotNetId, objs, observer) : null;
+                pilotNetId, objs, observer, pvp) : null;
+    }
+
+    /**
+     * The optional PvP group: fields 8..15 of the CI line. A frame from a pre-PvP build has neither
+     * the {@code PVP} marker nor the fields behind it, and decodes to null - which is the whole
+     * compatibility story, because everything else about the frame is unchanged.
+     */
+    private static CoopPvpSetup decodePvp(List<String> f) {
+        if (f.size() < 17 || !"PVP".equals(f.get(8).trim())) {
+            return null;
+        }
+        return new CoopPvpSetup(f.get(9), f.get(10), f.get(11), f.get(12), f.get(13),
+                parseInt(f.get(14), CoopPvpSetup.TEAM_A),
+                parseInt(f.get(15), CoopPvpSetup.TEAM_B),
+                parseInt(f.get(16), (int) CoopPvpSetup.DEFAULT_TIME_LIMIT_SECONDS));
     }
 
     // ---- COMBAT_SPAWN ---------------------------------------------------------------------------

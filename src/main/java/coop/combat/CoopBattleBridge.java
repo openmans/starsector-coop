@@ -262,6 +262,12 @@ public final class CoopBattleBridge {
     private BattleFleetListener battleFleetSink;
     /** Phase 22: combat-frame inbound drain callback wired by CoopNetPump. */
     private Consumer<CombatEngineAPI> combatInboundDrainer;
+    /**
+     * R5: the PvP result screen. Null on every non-PvP session, and the pump installs it only for a
+     * session that can hold a duel, so the bridge can draw and acknowledge the verdict without
+     * knowing anything else about PvP.
+     */
+    private java.util.function.Supplier<coop.combat.live.CoopPvpCombatOverlay> pvpOverlaySource;
 
     /**
      * Lifecycle of the host {@code coopFleetId}s a battle involves, so the rest of the mod can act on
@@ -315,6 +321,46 @@ public final class CoopBattleBridge {
     /** Phase 22: registers the pump's combat-frame inbound whitelist drainer. */
     public void setCombatInboundDrainer(Consumer<CombatEngineAPI> drainer) {
         this.combatInboundDrainer = drainer;
+    }
+
+    /** R5: registers the PvP result overlay, or null to remove it. */
+    public void setPvpOverlaySource(
+            java.util.function.Supplier<coop.combat.live.CoopPvpCombatOverlay> source) {
+        this.pvpOverlaySource = source;
+    }
+
+    /** The PvP result overlay, or null when this session has none. Never throws. */
+    public coop.combat.live.CoopPvpCombatOverlay pvpOverlay() {
+        java.util.function.Supplier<coop.combat.live.CoopPvpCombatOverlay> source = pvpOverlaySource;
+        if (source == null) {
+            return null;
+        }
+        try {
+            return source.get();
+        } catch (RuntimeException | LinkageError ex) {
+            return null;
+        }
+    }
+
+    /** R5: true while the local side is in a training duel; false for every ordinary battle. */
+    public boolean isTrainingBattle() {
+        LiveCombatHook hook = liveCombatHook;
+        if (hook == null) {
+            return false;
+        }
+        try {
+            return hook.isTrainingBattle();
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    /** R5: draws the PvP result over the arena. Called from the combat plugin's UI pass. */
+    public void renderPvpOverlay(com.fs.starfarer.api.combat.ViewportAPI viewport) {
+        coop.combat.live.CoopPvpCombatOverlay overlay = pvpOverlay();
+        if (overlay != null && overlay.isVisible()) {
+            overlay.render(viewport);
+        }
     }
 
     /**
@@ -1043,6 +1089,24 @@ public final class CoopBattleBridge {
         void onAuthorityBattleEnded();
 
         /**
+         * R5: true while the local side is fighting a training duel. A training battle is a real
+         * engine battle whose fleets were never in the campaign, so the bridge's campaign half must
+         * stay out of it: no BATTLE_BEGIN, no status stream, no parked result, no pause intent. The
+         * live-combat half still runs - that is the arena itself.
+         */
+        default boolean isTrainingBattle() {
+            return false;
+        }
+
+        /**
+         * R5: the battle id a training arena's {@code COMBAT_INIT} names. Only read when
+         * {@link #isTrainingBattle()} is true, because a campaign battle has its own captured id.
+         */
+        default String trainingBattleId() {
+            return "";
+        }
+
+        /**
          * The frame's real input events, before vanilla's core controls look at them. The live
          * client takes the pilot hull's RMB here so vanilla cannot toggle the same shield the
          * co-op intent owns. A no-op by default: an implementation that does not care about input
@@ -1103,8 +1167,18 @@ public final class CoopBattleBridge {
      * client decides which press belongs to the co-op cockpit, and this class must stay a router.
      */
     public void preCoreInput(List<com.fs.starfarer.api.input.InputEventAPI> events) {
+        if (events == null || events.isEmpty() || !isSessionActive()) {
+            return;
+        }
+        // R5: while the PvP verdict is up, Enter/a click belongs to the result screen - it must not
+        // also fire a weapon under it.
+        coop.combat.live.CoopPvpCombatOverlay overlay = pvpOverlay();
+        if (overlay != null && overlay.isVisible()
+                && overlay.noteInput(events, System.currentTimeMillis())) {
+            return;
+        }
         LiveCombatHook hook = liveCombatHook;
-        if (hook == null || events == null || events.isEmpty() || !isSessionActive()) {
+        if (hook == null) {
             return;
         }
         try {
@@ -1140,6 +1214,21 @@ public final class CoopBattleBridge {
                 return;
             }
             if (!service.isConnected()) {
+                return;
+            }
+            // R5: a training duel is a real engine battle over throwaway fleets. Its campaign half
+            // must never run - no BATTLE_BEGIN, no status, no parked result, no shared pause - while
+            // the live-combat authority (the arena itself) must keep running, because that is what
+            // streams the duel and decides when it is over.
+            if (hook != null && hook.isTrainingBattle()) {
+                service.beginFrame();
+                Consumer<CombatEngineAPI> trainingDrainer = combatInboundDrainer;
+                if (trainingDrainer != null) {
+                    trainingDrainer.accept(engine);
+                }
+                hook.onAuthorityCombatFrame(engine, hook.trainingBattleId(),
+                        collectAlliedShipIds(engine), nowMillis);
+                service.flushOutbound();
                 return;
             }
             if (!isCampaignBattle(engine)) {

@@ -131,6 +131,8 @@ public class CoopSessionIntel extends BaseIntelPlugin {
     static final String BUTTON_REJOIN_DIALOG = "coop_rejoin_dialog";
     static final String BUTTON_OPEN_CHAT = "coop_open_chat";
     static final String BUTTON_OPEN_TRADE = "coop_open_trade";
+    /** R5: host-only entry point into a PvP training arena. */
+    static final String BUTTON_OPEN_PVP = "coop_open_pvp";
     static final String BUTTON_TOGGLE_LANG = "coop_toggle_lang";
     /** R4: opens and closes the short in-game reference; see {@link CoopSessionHelp}. */
     static final String BUTTON_HELP = "coop_session_help";
@@ -516,6 +518,12 @@ public class CoopSessionIntel extends BaseIntelPlugin {
         if (CoopSessionIntelFeed.isTradeAvailable()) {
             info.addButton(CoopUiLang.tr("Trade with Partner", "Обмен с напарником"),
                     BUTTON_OPEN_TRADE, 220f, 26f, 6f);
+        }
+        if (CoopSessionIntelFeed.isPvpAvailable()) {
+            // R5: the host's way into a duel. Deliberately next to Trade rather than buried under the
+            // diagnostics: it is a thing two players do, not a report.
+            info.addButton(CoopUiLang.tr("PvP duel (training arena)", "PvP-бой (тренировочная арена)"),
+                    BUTTON_OPEN_PVP, 300f, 26f, 6f);
         }
         if (CoopSessionIntelFeed.isReportAvailable()) {
             // R8.4: the support button, next to the other page-level actions rather than buried in
@@ -984,6 +992,10 @@ public class CoopSessionIntel extends BaseIntelPlugin {
             CoopSessionIntelFeed.requestOpenChat();
         } else if (BUTTON_OPEN_TRADE.equals(buttonId)) {
             CoopSessionIntelFeed.requestOpenTrade();
+        } else if (BUTTON_OPEN_PVP.equals(buttonId)) {
+            // The pump opens the hull picker; the page itself does not change yet (the invitation is
+            // sent from the dialog, not from here), so no re-render is requested.
+            CoopSessionIntelFeed.requestOpenPvp();
         } else if (BUTTON_RELEASE_PAUSE.equals(buttonId)) {
             // No confirm step: this undoes a pause, and the worst case is that the partner's live
             // screen re-asserts it a second later. A confirmation here would be a second frozen

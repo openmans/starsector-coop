@@ -377,6 +377,19 @@ public final class CoopMessages {
          * tell a slow join from a refused one.
          */
         ALLY_JOIN_RESULT,
+        /**
+         * R5: the PvP duel invitation, both directions. Body {@code PVP1|<kind>|...} - see
+         * {@link coop.pvp.CoopPvpInvite}: an {@code O}ffer from the host, an {@code A}ccept or
+         * {@code D}ecline from the guest, or a {@code C}ancel. One type for the whole exchange
+         * because the invitation is one conversation, and the reply has no meaning without the offer
+         * it names.
+         *
+         * <p><b>Not reliable, and it does not survive the drop edge.</b> An offer describes an arena
+         * that has not started; after a link death the host's ledger is reset and the offer cannot
+         * be honoured, so replaying it would open a prompt for a battle nobody is starting. The host
+         * simply offers again - the button is still there, and the dialog is the retry.
+         */
+        PVP_INVITE,
         /** Speaking player (Host or Guest) &rarr; partner(s): live BG3-style dialog mirror & cursor snapshot. */
         DIALOG_SYNC,
         /** Spectating partner &rarr; speaking player: BG3-style option vote recommendation. */
@@ -587,6 +600,9 @@ public final class CoopMessages {
                   // either started or ended, so a replay on a later socket would name a fight
                   // nobody can join any more. The guest's dialog is the only consumer.
                   ALLY_JOIN_RESULT,
+                  // R5: an offer describes an arena that has not started; the host re-offers instead
+                  // of replaying a pre-drop invitation onto a resumed socket.
+                  PVP_INVITE,
                   DIALOG_SYNC, DIALOG_VOTE,
                   COMBAT_INIT, COMBAT_SPAWN, COMBAT_STATE, COMBAT_INPUT, COMBAT_ARMOR_DELTA,
                   COMBAT_PROJ_SPAWN, COMBAT_PROJ_HIT, COMBAT_MISSILE_STATE, COMBAT_BEAMS, COMBAT_EVENT,
@@ -3305,6 +3321,11 @@ public final class CoopMessages {
      */
     public static Message allyJoinResult(String sessionId, long seq, long sentAtMillis, String body) {
         return bodyMessage(Type.ALLY_JOIN_RESULT, sessionId, seq, sentAtMillis, body);
+    }
+
+    /** R5: one {@code PVP1|...} invitation frame, in either direction. */
+    public static Message pvpInvite(String sessionId, long seq, long sentAtMillis, String body) {
+        return bodyMessage(Type.PVP_INVITE, sessionId, seq, sentAtMillis, body);
     }
 
     public static Message dialogSync(String sessionId, long seq, long sentAtMillis, String body) {

@@ -10,6 +10,9 @@ import coop.combat.live.CoopCombatNetCodec.ProjectileHitBatch;
 import coop.combat.live.CoopCombatNetCodec.ProjectileSpawnBatch;
 import coop.combat.live.CoopCombatNetCodec.ShipSpawn;
 import coop.combat.live.CoopCombatNetCodec.ShipStateBatch;
+import coop.pvp.CoopPvpResult;
+import coop.pvp.CoopPvpSetup;
+import coop.pvp.CoopPvpSides;
 import coop.util.CoopLog;
 
 import java.util.ArrayDeque;
@@ -143,6 +146,24 @@ public final class CoopLiveCombatSession {
     // Per-ship desired pilot assignment map (partnerPlayerId -> netId)
     private final Map<String, Integer> pilotShipByPlayer = new HashMap<>();
 
+    /**
+     * R5: the PvP arena this battle is, or null for every ordinary co-op battle. On the authority it
+     * is armed before the synthetic battle starts; on the guest it arrives inside {@code COMBAT_INIT}.
+     * Holding it here (and not in the pump) is what lets the spawn path and the input gate answer
+     * "which side is this hull on" without a second source of truth.
+     */
+    private CoopPvpSetup pvpSetup;
+    /**
+     * True while this battle is a training duel: a synthetic fight with no campaign stake. Every
+     * campaign-effecting path is gated on it, so a PvP arena cannot write a loss, a result or a
+     * reputation change into either campaign.
+     */
+    private boolean trainingBattle;
+    /** The authority's verdict for a PvP arena, once it has one. Shown by the result overlay. */
+    private CoopPvpResult pvpResult;
+    /** True once the local player has dismissed the result and asked to go back to the campaign. */
+    private boolean pvpResultAcknowledged;
+
     public synchronized Role role() {
         return role;
     }
@@ -222,6 +243,129 @@ public final class CoopLiveCombatSession {
         }
         this.liveCombatRequestedForNextBattle = true;
         return added;
+    }
+
+    /**
+     * R5: arms this authority for a PvP training duel. The guest is armed as a pilot through the
+     * ordinary roster (so every existing INIT/stream/input path reaches it), and the setup is kept
+     * here so the spawn pass can stamp the guest's hulls with its team and seat it on one of them.
+     *
+     * <p>Called <em>before</em> the synthetic battle is started: the first combat frame reads this
+     * and nothing later may change the arena's teams.
+     *
+     * @return false when the setup cannot describe two different players
+     */
+    public synchronized boolean armAuthorityForPvp(CoopPvpSetup setup) {
+        if (setup == null || !setup.isValid()) {
+            return false;
+        }
+        this.pvpSetup = setup;
+        this.trainingBattle = true;
+        this.pvpResult = null;
+        this.pvpResultAcknowledged = false;
+        // The guest may already be on the roster (a re-offer in the same session); either way the
+        // question is whether this side is now armed for THAT guest, not whether the id was new.
+        armAuthorityForClient(setup.guestPlayerId(), "Opponent");
+        return isAuthorityArmed() && setup.guestPlayerId().equals(partnerPlayerId);
+    }
+
+    /** The PvP arena this battle is, or null. */
+    public synchronized CoopPvpSetup pvpSetup() {
+        return pvpSetup;
+    }
+
+    /** True when this battle is an R5 PvP arena (either side). */
+    public synchronized boolean isPvpBattle() {
+        return pvpSetup != null;
+    }
+
+    /** True for a training battle: a synthetic duel with no campaign consequence. */
+    public synchronized boolean isTrainingBattle() {
+        return trainingBattle;
+    }
+
+    /**
+     * This side's own team in a PvP arena: the guest's team on a client (it is the invited guest by
+     * construction), the host's on an authority.
+     */
+    public synchronized int pvpLocalTeam() {
+        if (pvpSetup == null) {
+            return CoopPvpSetup.TEAM_UNKNOWN;
+        }
+        if (role == Role.AUTHORITY) {
+            return pvpSetup.hostTeam();
+        }
+        int team = pvpSetup.teamOf(localPlayerId);
+        return team == CoopPvpSetup.TEAM_UNKNOWN ? pvpSetup.guestTeam() : team;
+    }
+
+    /** The team a hull on engine side {@code owner} fights for, or {@link CoopPvpSetup#TEAM_UNKNOWN}. */
+    public synchronized int pvpTeamOfOwner(int owner) {
+        return pvpSetup == null ? CoopPvpSetup.TEAM_UNKNOWN : pvpSetup.teamOfOwner(owner);
+    }
+
+    /**
+     * The engine side a streamed hull must be built on in this client's arena: 0 for its own hull,
+     * 1 for the opponent's. Not PvP (or an authority) keeps the streamed side exactly, which is the
+     * pre-R5 behaviour for every ordinary battle.
+     */
+    public synchronized int localEngineSideFor(int authorityOwner) {
+        if (pvpSetup == null || role != Role.CLIENT) {
+            return authorityOwner;
+        }
+        return pvpSetup.localSideFor(authorityOwner, pvpLocalTeam());
+    }
+
+    /** The guest's player id in a PvP arena, or {@code ""}. */
+    public synchronized String pvpGuestPlayerId() {
+        return pvpSetup == null ? "" : pvpSetup.guestPlayerId();
+    }
+
+    /** The host's player id in a PvP arena, or {@code ""}. */
+    public synchronized String pvpHostPlayerId() {
+        return pvpSetup == null ? "" : pvpSetup.hostPlayerId();
+    }
+
+    /** Records the authority's verdict once; a second one for the same arena is ignored. */
+    public synchronized void setPvpResult(CoopPvpResult result) {
+        if (result == null || pvpResult != null) {
+            return;
+        }
+        pvpResult = result;
+        pvpResultAcknowledged = false;
+    }
+
+    /** The verdict, or null while the arena is still running. */
+    public synchronized CoopPvpResult pvpResult() {
+        return pvpResult;
+    }
+
+    /** The local player has read the result and wants out of the arena. */
+    public synchronized void acknowledgePvpResult() {
+        if (pvpResult != null) {
+            pvpResultAcknowledged = true;
+        }
+    }
+
+    public synchronized boolean isPvpResultAcknowledged() {
+        return pvpResultAcknowledged;
+    }
+
+    /**
+     * R5: the client seats this arena under. The host's own seat of a PvP battle is the hull its
+     * player ship already is; this map is the guest roster ({@code playerId -> netId}) with the team
+     * each seat fights for, for the log and the result screen.
+     */
+    public synchronized java.util.List<CoopPvpSides.Seat> pvpSeats() {
+        java.util.List<CoopPvpSides.Seat> seats = new java.util.ArrayList<>();
+        if (pvpSetup == null) {
+            return seats;
+        }
+        for (Map.Entry<String, Integer> entry : pilotShipByPlayer.entrySet()) {
+            seats.add(new CoopPvpSides.Seat(entry.getValue() == null ? 0 : entry.getValue(),
+                    entry.getKey(), pvpSetup.teamOf(entry.getKey())));
+        }
+        return seats;
     }
 
     /** Authority-side: whether {@code playerId} joined as an observer and must never be seated. */
@@ -335,6 +479,10 @@ public final class CoopLiveCombatSession {
         this.remotePaused = false;
         this.pausedByName = "";
         this.pilotShipByPlayer.clear();
+        // R5: the PvP setup and its training flag were armed before this battle started and survive
+        // the authority's per-battle reset; only the verdict of a *previous* arena is cleared.
+        this.pvpResult = null;
+        this.pvpResultAcknowledged = false;
     }
 
     /** Client-side: receives {@code COMBAT_INIT} and arms arena launch on the campaign thread. */
@@ -375,6 +523,20 @@ public final class CoopLiveCombatSession {
             this.pilotedShipNetId = incomingSeat;
         }
         this.observerClientMode = init.observer();
+        // R5: a PvP INIT defines the arena's two teams for this side. A repeat INIT for the same
+        // battle carries the same group, so re-applying it is harmless; a *new* battle without one
+        // clears the previous duel, exactly as it clears every other per-battle fact.
+        if (init.pvp() != null) {
+            this.pvpSetup = init.pvp();
+            this.trainingBattle = true;
+        } else if (!sameBattle) {
+            this.pvpSetup = null;
+            this.trainingBattle = false;
+        }
+        if (!sameBattle) {
+            this.pvpResult = null;
+            this.pvpResultAcknowledged = false;
+        }
         if (!arenaAlreadyRunning) {
             this.pendingClientInit = init;
             // A seat of zero means the authority has no hull of ours in its engine. Opening the arena
@@ -810,6 +972,10 @@ public final class CoopLiveCombatSession {
         observerPlayerIds.clear();
         observerClientMode = false;
         localPlayerId = "";
+        pvpSetup = null;
+        trainingBattle = false;
+        pvpResult = null;
+        pvpResultAcknowledged = false;
         clearQueuesLocked();
         this.seatWaitSinceMillis = 0L;
     }

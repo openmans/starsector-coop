@@ -28,8 +28,13 @@ import coop.combat.live.CoopCombatNetCodec.ProjectileHitBatch;
 import coop.combat.live.CoopCombatNetCodec.ProjectileSpawn;
 import coop.combat.live.CoopCombatNetCodec.ProjectileSpawnBatch;
 import coop.combat.live.CoopCombatNetCodec.ShipSpawn;
+import coop.combat.live.CoopCombatNetCodec.ShipStateBatch;
 import coop.combat.live.CoopCombatNetCodec.ShipStateSample;
 import coop.combat.live.CoopCombatNetCodec.SlotWeapon;
+import coop.pvp.CoopPvpMatch;
+import coop.pvp.CoopPvpResult;
+import coop.pvp.CoopPvpSetup;
+import coop.pvp.CoopPvpSides;
 import coop.net.CoopMessages;
 import coop.util.CoopLog;
 import org.lwjgl.util.vector.Vector2f;
@@ -157,6 +162,13 @@ public final class CoopLiveCombatAuthority {
     private final Map<String, Set<Integer>> ownedShipNetIdsByPlayer = new LinkedHashMap<>();
     /** One live pilot seat per client. A 1:1 battle has exactly one, the partner's. */
     private final Map<String, PilotSeat> seatsByPlayer = new LinkedHashMap<>();
+    /**
+     * R5 PvP: the duel's end-condition state machine, one per arena. Created on the first pvp frame
+     * and cleared with the rest of the per-battle state, so a re-armed arena starts a fresh clock.
+     */
+    private CoopPvpMatch pvpMatch;
+    /** R5: the training arena's battle-end hold has been applied to its engine. */
+    private boolean pvpDoNotEndApplied;
     /** Last netId each client sat in, so a re-seat after a death is reported exactly once. */
     private final Map<String, Integer> lastSeatNetIdByPlayer = new HashMap<>();
     /** Clients that already received their {@code COMBAT_INIT} for this battle. */
@@ -227,6 +239,17 @@ public final class CoopLiveCombatAuthority {
         currentEngine = engine;
         String battleId = session.battleId();
         try {
+            // R5: a duel's battle stays open until its verdict has been read and acknowledged. The
+            // moment the host's own hull dies vanilla would end the combat on the defeat screen -
+            // before the authority's PVP_RESULT could show what actually happened.
+            if (session.isPvpBattle() && !pvpDoNotEndApplied) {
+                pvpDoNotEndApplied = true;
+                try {
+                    engine.setDoNotEndCombat(true);
+                } catch (RuntimeException | LinkageError ignored) {
+                    // A hold the engine refuses does not change the streamed verdict.
+                }
+            }
             // 1. Discover any new ships/fighters/modules & assign netIds
             List<ShipAPI> allShips = engine.getShips();
             List<ShipSpawn> newSpawns = discoverNewShips(battleId, allShips, memberIdsByPlayer);
@@ -245,6 +268,10 @@ public final class CoopLiveCombatAuthority {
             // failure: the guest is streamed an arena with no hull of its own. Say so once, at the
             // point where a human reading the log needs it (five seconds in), not on every frame.
             maybeWarnNoOwnedShips(battleId, memberIdsByPlayer, nowMillis);
+
+            // 2c. R5: a PvP arena ends when a side has no ships left, or when its clock runs out.
+            // Decided before the streams so the verdict can never be one frame behind a wipe.
+            tickPvpMatch(engine, battleId, nowMillis);
 
             // 3. Emit newly spawned ships reliably over TCP
             for (ShipSpawn sp : newSpawns) {
@@ -303,6 +330,83 @@ public final class CoopLiveCombatAuthority {
         }
     }
 
+    /**
+     * R5: one PvP frame. Counts the live hulls on each side, feeds the match, and when it ends sends
+     * the guest one {@code EVT_PVP_RESULT} and records the same verdict locally.
+     *
+     * <p>Counting rules: a fighter is not a side (a wing outliving its carrier is not a fleet), a
+     * station module is a part of one hull, and a hulk is a wreck. What is left is the ships a player
+     * can still fight with, which is the only thing "ran out of ships" can honestly mean.
+     *
+     * <p>Sending the verdict is exactly once: the session's result is the latch, and a second frame
+     * would only repeat a decision both sides already have.
+     */
+    private void tickPvpMatch(CombatEngineAPI engine, String battleId, long nowMillis) {
+        CoopPvpSetup setup = session.pvpSetup();
+        if (setup == null || session.pvpResult() != null) {
+            return;
+        }
+        if (pvpMatch == null) {
+            pvpMatch = CoopPvpMatch.forSetup(setup);
+        }
+        int hostAlive = countAliveTeam(engine, setup.hostTeam(), setup);
+        int guestAlive = countAliveTeam(engine, setup.guestTeam(), setup);
+        CoopPvpMatch.Outcome outcome = pvpMatch.observe(hostAlive, guestAlive, nowMillis);
+        if (outcome == CoopPvpMatch.Outcome.ONGOING) {
+            return;
+        }
+        CoopPvpResult result = CoopPvpResult.of(pvpMatch, setup, nowMillis);
+        session.setPvpResult(result);
+        CoopLog.info(CoopLiveCombatAuthority.class, "Coop PvP arena ended: " + result.describe()
+                + " battle=" + battleId + " hostAlive=" + hostAlive + " guestAlive=" + guestAlive
+                + " seats=" + CoopPvpSides.describe(session.pvpSeats()));
+        CombatEvent event = new CombatEvent(battleId, CoopCombatNetCodec.EVT_PVP_RESULT,
+                result.winnerTeam(), (int) Math.min(Integer.MAX_VALUE, result.elapsedSeconds()),
+                0f, 0f, 0f, 0f, 0f, result.reason());
+        String body = CoopCombatNetCodec.encodeEvent(event);
+        try {
+            for (String client : session.clients()) {
+                transport.sendTcp(client, CoopMessages.Type.COMBAT_EVENT, body);
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopLiveCombatAuthority.class,
+                    "Coop PvP: could not send the result to the guest", ex);
+        }
+    }
+
+    /** Live, fightable hulls one team has in this engine; see {@link #tickPvpMatch}. */
+    private int countAliveTeam(CombatEngineAPI engine, int team, CoopPvpSetup setup) {
+        if (engine == null || setup == null || team == CoopPvpSetup.TEAM_UNKNOWN) {
+            return 0;
+        }
+        int count = 0;
+        for (ShipAPI ship : engine.getShips()) {
+            if (ship == null || safeIsFighter(ship) || safeIsModule(ship)) {
+                continue;
+            }
+            if (setup.teamOfOwner(safeOwner(ship)) != team) {
+                continue;
+            }
+            try {
+                if (ship.isAlive() && !ship.isHulk()) {
+                    count++;
+                }
+            } catch (RuntimeException | LinkageError ignored) {
+                // A hull that cannot answer is not counted as a fighting ship.
+            }
+        }
+        return count;
+    }
+
+    /** A station module is part of its parent hull, never a hull of its own in a ship count. */
+    private static boolean safeIsModule(ShipAPI ship) {
+        try {
+            return ship.isStationModule();
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
     public void finishBattle() {
         String battleId = session.battleId();
         if (initialized && !battleId.isEmpty()) {
@@ -351,6 +455,8 @@ public final class CoopLiveCombatAuthority {
         initMapHeight = 14_000f;
         trackedProjs.clear();
         objectiveOwnerCache.clear();
+        pvpMatch = null;
+        pvpDoNotEndApplied = false;
     }
 
     /**
@@ -423,6 +529,19 @@ public final class CoopLiveCombatAuthority {
                         ownerPlayerId = entry.getKey() == null ? "" : entry.getKey();
                         break;
                     }
+                }
+            }
+            // R5 PvP: the guest's team is one of the engine's two sides, and every non-fighter hull
+            // on it is the guest's to fly. Stamping those frames with the guest's id is what registers
+            // them as its hulls (so the input gate accepts its packets and only its packets) and what
+            // lets the guest's arena build them as its own ship. The host's own hulls stay ownerless,
+            // exactly like every other hull of the fighting side.
+            if (!remoteOwned && !fighter) {
+                CoopPvpSetup pvp = session.pvpSetup();
+                if (pvp != null && pvp.teamOfOwner(owner) == pvp.guestTeam()
+                        && !pvp.guestPlayerId().isEmpty()) {
+                    remoteOwned = true;
+                    ownerPlayerId = pvp.guestPlayerId();
                 }
             }
             if (remoteOwned) {
@@ -656,7 +775,7 @@ public final class CoopLiveCombatAuthority {
                     partner,
                     seatNetId,
                     initObjectives,
-                    observer);
+                    observer, session.pvpSetup());
             transport.sendTcp(CoopMessages.Type.COMBAT_INIT, CoopCombatNetCodec.encodeInit(init));
             CoopLog.info(CoopLiveCombatAuthority.class,
                     "Coop live combat: COMBAT_INIT battle=" + battleId
@@ -681,7 +800,7 @@ public final class CoopLiveCombatAuthority {
                     client,
                     seatNetId,
                     initObjectives,
-                    observer);
+                    observer, session.pvpSetup());
             transport.sendTcp(client, CoopMessages.Type.COMBAT_INIT, CoopCombatNetCodec.encodeInit(init));
             CoopLog.info(CoopLiveCombatAuthority.class,
                     "Coop live combat: COMBAT_INIT battle=" + battleId
@@ -742,7 +861,7 @@ public final class CoopLiveCombatAuthority {
                     client,
                     seatNetId,
                     initObjectives,
-                    observer);
+                    observer, session.pvpSetup());
             if (isSoleClient(client)) {
                 transport.sendTcp(CoopMessages.Type.COMBAT_INIT, CoopCombatNetCodec.encodeInit(init));
             } else {
@@ -839,7 +958,7 @@ public final class CoopLiveCombatAuthority {
     /** One addressed-or-sole {@code COMBAT_INIT} for a client, from the battle's cached geometry. */
     private void sendInitFrame(String client, int seatNetId, boolean observer) {
         CombatInit init = new CombatInit(session.battleId(), initMapWidth, initMapHeight,
-                authorityName, client, seatNetId, initObjectives, observer);
+                authorityName, client, seatNetId, initObjectives, observer, session.pvpSetup());
         String body = CoopCombatNetCodec.encodeInit(init);
         if (isSoleClient(client)) {
             transport.sendTcp(CoopMessages.Type.COMBAT_INIT, body);

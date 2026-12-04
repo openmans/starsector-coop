@@ -71,6 +71,9 @@ public final class CoopSessionIntelFeed {
     private CoopSessionIntelModel.Reachability reachability;
     private volatile Runnable chatOpener;
     private volatile Runnable tradeOpener;
+    /** R5: the host's PvP entry point - availability is read live, the press opens the hull picker. */
+    private volatile java.util.function.BooleanSupplier pvpAvailable;
+    private volatile Runnable pvpOpener;
     private volatile java.util.function.Consumer<String> tradePartnerOpener;
     private volatile java.util.function.Supplier<List<PlayerRow>> playerRows;
     private volatile java.util.function.Predicate<String> kicker;
@@ -280,6 +283,42 @@ public final class CoopSessionIntelFeed {
         CoopSessionIntelFeed feed = active;
         return feed != null && (feed.tradePartnerOpener != null || feed.tradeOpener != null)
                 && feed.currentRole() != CoopConnectionRole.NONE;
+    }
+
+    /** R5: registers the host-only PvP entry point. Pass null to hide the button. */
+    public void setPvpHook(java.util.function.BooleanSupplier available, Runnable opener) {
+        this.pvpAvailable = available;
+        this.pvpOpener = opener;
+    }
+
+    /** True when this session can offer a PvP arena right now (host, connected, no battle). */
+    public static boolean isPvpAvailable() {
+        CoopSessionIntelFeed feed = active;
+        if (feed == null || feed.currentRole() != CoopConnectionRole.HOST) {
+            return false;
+        }
+        java.util.function.BooleanSupplier check = feed.pvpAvailable;
+        if (check == null || feed.pvpOpener == null) {
+            return false;
+        }
+        try {
+            return check.getAsBoolean();
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    /** Opens the host's hull picker. Never throws: a button press must not take the intel page down. */
+    public static void requestOpenPvp() {
+        CoopSessionIntelFeed feed = active;
+        Runnable opener = feed == null ? null : feed.pvpOpener;
+        if (opener != null) {
+            try {
+                opener.run();
+            } catch (RuntimeException | LinkageError ignored) {
+                // never crash intel UI
+            }
+        }
     }
 
     public static void requestOpenChat() {

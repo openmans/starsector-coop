@@ -56,7 +56,9 @@ public class CoopBattleStatusCombatPlugin extends BaseEveryFrameCombatPlugin {
     private static boolean bridgeArenaActive() {
         try {
             CoopBattleBridge bridge = CoopBattleBridge.active();
-            return bridge != null && bridge.clientArenaActive();
+            // R5: a training duel also opens without a deployment screen - both fleets are one hull
+            // each and there is nothing to choose.
+            return bridge != null && (bridge.clientArenaActive() || bridge.isTrainingBattle());
         } catch (RuntimeException | LinkageError ex) {
             return false;
         }
@@ -148,6 +150,23 @@ public class CoopBattleStatusCombatPlugin extends BaseEveryFrameCombatPlugin {
             }
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopBattleStatusCombatPlugin.class, "Coop pre-core input failed", ex);
+        }
+    }
+
+    /**
+     * R5: the PvP result screen. Drawn here because this plugin is the only mod hook that runs on
+     * every combat frame and the arena has no dialog to show a verdict in. The bridge owns what is
+     * drawn; this method owns only the fact that the UI pass happened.
+     */
+    @Override
+    public void renderInUICoords(com.fs.starfarer.api.combat.ViewportAPI viewport) {
+        try {
+            CoopBattleBridge bridge = CoopBattleBridge.active();
+            if (bridge != null) {
+                bridge.renderPvpOverlay(viewport);
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopBattleStatusCombatPlugin.class, "Coop PvP result render failed", ex);
         }
     }
 

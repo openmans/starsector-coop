@@ -661,6 +661,33 @@ public class CoopNetPump implements EveryFrameScript {
             new coop.ui.CoopDialogController("chat", this::nowMillis);
     private final coop.ui.CoopDialogController tradeDialogs =
             new coop.ui.CoopDialogController("trade", this::nowMillis);
+    /**
+     * R5: the two halves of a PvP duel invitation - the host's hull picker and the guest's
+     * accept/decline prompt. Separate controllers because they are two different questions asked on
+     * two different machines, and they rank next to the ally join they resemble.
+     */
+    private final coop.ui.CoopDialogController pvpSetupDialogs =
+            new coop.ui.CoopDialogController("pvpSetup", this::nowMillis);
+    private final coop.ui.CoopDialogController pvpInviteDialogs =
+            new coop.ui.CoopDialogController("pvpInvite", this::nowMillis);
+    /** The host's outstanding offer, and the guest's pending one, with their expiry. */
+    private final coop.pvp.CoopPvpInviteLedger pvpInvites = new coop.pvp.CoopPvpInviteLedger();
+    /** The host's two hull picks, held for the launch that happens after the guest accepts. */
+    private String pvpHostMemberId = "";
+    private String pvpGuestMemberId = "";
+    /** Offer ids are per session; a counter keeps two offers in one session distinct. */
+    private long pvpInviteSeq;
+    /** One feed line when an outstanding offer expires, not one per frame. */
+    private boolean pvpExpiryNotified;
+    /** R5: the duel's result screen, drawn over the arena by the combat plugin. */
+    private final coop.combat.live.CoopPvpCombatOverlay pvpOverlay =
+            new coop.combat.live.CoopPvpCombatOverlay();
+    /** True once a training duel has shown a combat frame; the campaign frame is then the return. */
+    private boolean pvpAuthoritySawCombatFrame;
+    /** When the session was armed for a duel that has not produced a battle yet; 0 when none. */
+    private long pvpArmedAtMillis;
+    /** How long an armed duel may wait for its combat frame before the arm is released. */
+    private static final long PVP_ARM_TIMEOUT_MILLIS = 15_000L;
     /** Baldur's Gate 3-style live dialog spectator window (auto-pulls partner into Host/Guest dialogs). */
     private final coop.ui.CoopDialogController dialogSpectatorDialogs =
             new coop.ui.CoopDialogController("dialogSpectator", this::nowMillis);
@@ -1262,6 +1289,34 @@ public class CoopNetPump implements EveryFrameScript {
                                             long nowMillis) {
                 liveCombatClientSawCombatFrame = true;
                 ensureLiveCombatClient().onFrame(engine, dt, events, nowMillis);
+                // R5: the guest's result screen. The verdict arrived as an EVT_PVP_RESULT on the
+                // stream and the client recorded it in the session; showing it here (and not inside
+                // the client) keeps one owner for the overlay on both sides.
+                coop.pvp.CoopPvpResult pvpResult = liveCombatSession.pvpResult();
+                if (pvpResult != null) {
+                    pvpOverlay.show(pvpResult, liveCombatSession.pvpLocalTeam(), nowMillis);
+                }
+                // Once the player has read it (or the overlay timed out), leave the arena the same
+                // way EVT_COMBAT_END would have.
+                if (pvpOverlay.isVisible() && pvpOverlay.consumeAcknowledged(nowMillis)) {
+                    pvpOverlay.reset();
+                    liveCombatSession.acknowledgePvpResult();
+                    try {
+                        engine.endCombat(0f);
+                    } catch (RuntimeException | LinkageError ignored) {
+                    }
+                }
+            }
+
+            @Override
+            public boolean isTrainingBattle() {
+                return liveCombatSession.isTrainingBattle();
+            }
+
+            @Override
+            public String trainingBattleId() {
+                coop.pvp.CoopPvpSetup setup = liveCombatSession.pvpSetup();
+                return setup == null ? "" : setup.arenaId();
             }
 
             @Override
@@ -1285,7 +1340,13 @@ public class CoopNetPump implements EveryFrameScript {
                 // armed live piloting (an AI-ally observer arms the stream but is never seated).
                 // Vanilla's battle.join() does not deploy an allied mirror fleet, so without this
                 // the fight runs with the owner's ships only and the authority finds nothing to seat.
-                ensurePartnerMirrorsSpawned(engine, nowMillis);
+                // R5: never in a training duel — the guest's campaign fleet is not part of it, and a
+                // leftover mirror would be deployed as an ALLY on the host's side of a PvP arena.
+                if (!liveCombatSession.isTrainingBattle()) {
+                    ensurePartnerMirrorsSpawned(engine, nowMillis);
+                } else {
+                    pvpAuthoritySawCombatFrame = true;
+                }
                 if (liveCombatSession.role() != coop.combat.live.CoopLiveCombatSession.Role.AUTHORITY) {
                     if (!liveCombatSession.isAuthorityArmed()) {
                         return;
@@ -1313,6 +1374,22 @@ public class CoopNetPump implements EveryFrameScript {
                     ensureLiveCombatAuthority().onFrame(engine, scoped, nowMillis);
                 } else {
                     ensureLiveCombatAuthority().onFrame(engine, memberIdsByPlayer, nowMillis);
+                }
+                // R5: the host's own result screen. The authority records the verdict in the session;
+                // this is the one place that can put it on the host's screen and end the arena.
+                if (liveCombatSession.isTrainingBattle()) {
+                    coop.pvp.CoopPvpResult result = liveCombatSession.pvpResult();
+                    if (result != null) {
+                        pvpOverlay.show(result, liveCombatSession.pvpLocalTeam(), nowMillis);
+                    }
+                    if (pvpOverlay.isVisible() && pvpOverlay.consumeAcknowledged(nowMillis)) {
+                        pvpOverlay.reset();
+                        liveCombatSession.acknowledgePvpResult();
+                        try {
+                            engine.endCombat(0f);
+                        } catch (RuntimeException | LinkageError ignored) {
+                        }
+                    }
                 }
             }
 
@@ -1417,6 +1494,11 @@ public class CoopNetPump implements EveryFrameScript {
         // checkpoint above — a game load replaces the previous session's feed.
         this.intelFeed.setCommsHooks(this::requestChatDialog,
                 (java.util.function.Consumer<String>) this::requestTradeDialog);
+        // R5: the host's PvP button. Availability is read live (a session that entered a battle must
+        // grey it out on the same frame), and the press opens the hull picker.
+        this.intelFeed.setPvpHook(this::isPvpAvailable, this::requestPvpSetupDialog);
+        // R5: the duel's result screen is drawn by the combat plugin; the pump owns what it says.
+        this.battleBridge.setPvpOverlaySource(() -> pvpOverlay);
         this.intelFeed.setDialogSpectatorHook(this::isDialogSpectatorRejoinAvailable,
                 this::dialogSpectatorRejoinLabel,
                 this::requestReopenDialogSpectator);
@@ -1699,7 +1781,8 @@ public class CoopNetPump implements EveryFrameScript {
      */
     public java.util.List<coop.ui.CoopDialogController> coopDialogsForBridge() {
         return java.util.List.of(reconnectDialogs, desyncDialogs, lobbyDialogs, connectingDialogs,
-                markDialogs, allyRecoveryDialogs, allyJoinDialogs, chatDialogs,
+                markDialogs, allyRecoveryDialogs, pvpSetupDialogs, pvpInviteDialogs, allyJoinDialogs,
+                chatDialogs,
                 tradeDialogs,
                 dialogSpectatorDialogs);
     }
@@ -4716,6 +4799,9 @@ public class CoopNetPump implements EveryFrameScript {
         // anything to do only on the handful of frames after the marker key was pressed.
         tickMarkDialog();
         tickAllyReinforce();
+        // R5: the PvP invitation controllers and the offer's expiry. Behind the same arbiter order as
+        // everything else, so a duel prompt never fights a reconnect screen for the slot.
+        tickPvp();
         tickCommsDialogs();
         tickDialogSpectator();
         t = profiler.split(SECTION_LOBBY, t);
@@ -6273,7 +6359,12 @@ public class CoopNetPump implements EveryFrameScript {
             case STORM_CONTROL, TRADE_SYNC,
                  // ALLY_JOIN_RESULT is the verdict on one prompt about one battle; like the reply it
                  // answers, replaying it on the next socket describes a fight that has moved on.
-                 ALLY_JOIN_OFFER, ALLY_JOIN_REPLY, ALLY_JOIN_RESULT, DIALOG_SYNC, DIALOG_VOTE,
+                 ALLY_JOIN_OFFER, ALLY_JOIN_REPLY, ALLY_JOIN_RESULT,
+                 // R5: the PvP offer names an arena that has not started. The host's ledger is reset
+                 // by the drop edge, so a replayed offer would open a prompt for a battle that can
+                 // no longer start; the host presses the button again instead.
+                 PVP_INVITE,
+                 DIALOG_SYNC, DIALOG_VOTE,
                  COMBAT_INIT, COMBAT_SPAWN, COMBAT_STATE, COMBAT_INPUT, COMBAT_ARMOR_DELTA,
                  COMBAT_PROJ_SPAWN, COMBAT_PROJ_HIT, COMBAT_MISSILE_STATE, COMBAT_BEAMS, COMBAT_EVENT,
                  INTERACTION_CLAIM, INTERACTION_ACCEPT, INTERACTION_REJECT, INTERACTION_RELEASE,
@@ -7165,6 +7256,7 @@ public class CoopNetPump implements EveryFrameScript {
             case ALLY_JOIN_OFFER -> handleAllyJoinOffer(message);
             case ALLY_JOIN_REPLY -> handleAllyJoinReply(message);
             case ALLY_JOIN_RESULT -> handleAllyJoinResult(message);
+            case PVP_INVITE -> handlePvpInvite(message);
             case DIALOG_SYNC -> handleDialogSync(message);
             case DIALOG_VOTE -> handleDialogVote(message);
             case COMBAT_INIT, COMBAT_SPAWN, COMBAT_STATE, COMBAT_INPUT, COMBAT_ARMOR_DELTA,
@@ -13115,6 +13207,451 @@ public class CoopNetPump implements EveryFrameScript {
         }
     }
 
+    // ---- R5: PvP training arena --------------------------------------------------------------
+
+    /**
+     * Host side: whether the Intel page should offer a duel right now. A live gameplay session, a
+     * connected host, exactly one guest (a duel is two players by definition) and no battle on either
+     * side. Derived every frame rather than cached, so the button cannot outlive the state it needs.
+     */
+    boolean isPvpAvailable() {
+        try {
+            if (service.role() != CoopConnectionRole.HOST || sessionState.guestCount() != 1) {
+                return false;
+            }
+            return coop.pvp.CoopPvpPolicy.mayOfferArena(
+                    isGameplaySessionActive(),
+                    service.isConnected(),
+                    battleBridge.isAnyCoopBattleActive()
+                            || liveCombatSession.role() != coop.combat.live.CoopLiveCombatSession.Role.NONE,
+                    pvpInvites.isPending(clockMillis.getAsLong()));
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    /** Host side: the "PvP duel" button. Opens the hull picker; sends nothing until the guest accepts. */
+    void requestPvpSetupDialog() {
+        if (!isPvpAvailable()) {
+            return;
+        }
+        String guestId = sessionState.guestIds().isEmpty() ? "" : sessionState.guestIds().get(0);
+        if (guestId.isEmpty()) {
+            return;
+        }
+        java.util.List<coop.ui.CoopPvpSetupDialogPlugin.HullChoice> hulls = pvpHullChoices();
+        if (hulls.isEmpty()) {
+            coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                            "Co-op: no combat ship is ready for a duel - bring a warship out of refit first.",
+                            "Кооп: нет боевого корабля для дуэли - сначала выведите корабль из ремонта."),
+                    null, coop.ui.CoopFeed.Severity.IMPORTANT);
+            return;
+        }
+        if (!pvpMayRequest()) {
+            return;
+        }
+        coop.ui.CoopPvpSetupDialogPlugin plugin = new coop.ui.CoopPvpSetupDialogPlugin(
+                hulls, sessionState.guestDisplayName(guestId),
+                (host, guest) -> sendPvpOffer(guestId, host, guest),
+                () -> pvpSetupDialogs.close());
+        pvpSetupDialogs.request(plugin);
+    }
+
+    /** The player's own warships that can be put in a duel, one record each. Read-only. */
+    java.util.List<coop.ui.CoopPvpSetupDialogPlugin.HullChoice> pvpHullChoices() {
+        java.util.List<coop.ui.CoopPvpSetupDialogPlugin.HullChoice> out = new java.util.ArrayList<>();
+        try {
+            com.fs.starfarer.api.campaign.SectorAPI sector = com.fs.starfarer.api.Global.getSector();
+            com.fs.starfarer.api.campaign.CampaignFleetAPI player =
+                    sector == null ? null : sector.getPlayerFleet();
+            if (player == null || player.getFleetData() == null) {
+                return out;
+            }
+            for (com.fs.starfarer.api.fleet.FleetMemberAPI member
+                    : player.getFleetData().getMembersListCopy()) {
+                if (member == null || member.isFighterWing() || member.isMothballed()
+                        || member.isCivilian()) {
+                    continue;
+                }
+                String variantId = member.getVariant() == null
+                        || member.getVariant().getHullVariantId() == null
+                        ? "" : member.getVariant().getHullVariantId().trim();
+                if (variantId.isEmpty()) {
+                    continue;
+                }
+                try {
+                    if (!member.canBeDeployedForCombat()) {
+                        continue;
+                    }
+                } catch (RuntimeException | LinkageError ignored) {
+                    // A hull that will not answer is offered anyway; the battle decides.
+                }
+                out.add(new coop.ui.CoopPvpSetupDialogPlugin.HullChoice(
+                        member.getId(), member.getShipName(), variantId, member.isFlagship()));
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop PvP: could not read the player's hulls", ex);
+        }
+        return out;
+    }
+
+    /** Host side: records the offer, sends it to the guest and waits. Nothing starts here. */
+    private void sendPvpOffer(String guestId,
+                              coop.ui.CoopPvpSetupDialogPlugin.HullChoice host,
+                              coop.ui.CoopPvpSetupDialogPlugin.HullChoice guest) {
+        pvpSetupDialogs.close();
+        try {
+            long now = clockMillis.getAsLong();
+            pvpInviteSeq++;
+            coop.pvp.CoopPvpInvite invite = new coop.pvp.CoopPvpInvite(
+                    coop.pvp.CoopPvpInvite.newInviteId(sessionState.sessionId(), pvpInviteSeq),
+                    sessionState.localPlayerId(), guestId,
+                    host.variantId(), guest.variantId(), host.label(), guest.label(), now);
+            if (!pvpInvites.open(invite, now)) {
+                coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                                "Co-op: the duel invitation could not be built.",
+                                "Кооп: приглашение на дуэль не удалось собрать."),
+                        null, coop.ui.CoopFeed.Severity.IMPORTANT);
+                return;
+            }
+            pvpHostMemberId = host.memberId();
+            pvpGuestMemberId = guest.memberId();
+            pvpExpiryNotified = false;
+            CoopMessages.Message message = CoopMessages.pvpInvite(
+                    sessionState.sessionId(), service.nextSeq(), now,
+                    coop.pvp.CoopPvpInvite.encodeOffer(invite));
+            service.sendTo(guestId, message);
+            service.flushOutbound();
+            CoopLog.info(CoopNetPump.class, "Coop PvP: offer " + invite.inviteId() + " sent to "
+                    + describeAlly(guestId) + " hostShip=" + host.variantId()
+                    + " guestShip=" + guest.variantId());
+            coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                            "Co-op: duel invitation sent to " + sessionState.guestDisplayName(guestId)
+                                    + " - waiting for an answer.",
+                            "Кооп: приглашение на дуэль отправлено "
+                                    + sessionState.guestDisplayName(guestId) + " - ждём ответ."),
+                    com.fs.starfarer.api.util.Misc.getHighlightColor(),
+                    coop.ui.CoopFeed.Severity.IMPORTANT);
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop PvP: could not send the duel invitation", ex);
+        }
+    }
+
+    /**
+     * One {@code PVP_INVITE} frame: an offer on the guest's machine, an answer on the host's. The
+     * body says which; the role is checked too, so a reply cannot be mistaken for an offer.
+     */
+    void handlePvpInvite(CoopMessages.Message message) {
+        if (droppedBeforeTheSession(message.type())) {
+            return;
+        }
+        String body = CoopMessages.parseBody(message);
+        if (body == null || body.isBlank()) {
+            return;
+        }
+        try {
+            if (service.role() == CoopConnectionRole.GUEST) {
+                coop.pvp.CoopPvpInvite offer = coop.pvp.CoopPvpInvite.decodeOffer(body);
+                if (offer != null) {
+                    handlePvpOffer(offer, message.senderId());
+                }
+                return;
+            }
+            coop.pvp.CoopPvpInvite.Reply reply = coop.pvp.CoopPvpInvite.decodeReply(body);
+            if (reply != null) {
+                handlePvpReply(reply, message.senderId());
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Failed to handle PVP_INVITE", ex);
+        }
+    }
+
+    /** Guest side: the guest is asked. Refused automatically if they are in no state to fight. */
+    private void handlePvpOffer(coop.pvp.CoopPvpInvite offer, String senderId) {
+        String localId = sessionState.localPlayerId();
+        if (!offer.guestPlayerId().isEmpty() && !offer.guestPlayerId().equals(localId)) {
+            return; // somebody else's duel
+        }
+        if (!isGameplaySessionActive()) {
+            answerPvpOffer(offer, false, "not in a gameplay session");
+            return;
+        }
+        if (battleBridge.isAnyCoopBattleActive()
+                || liveCombatSession.role() != coop.combat.live.CoopLiveCombatSession.Role.NONE) {
+            answerPvpOffer(offer, false, "already in a battle");
+            return;
+        }
+        if (!pvpMayRequest()) {
+            answerPvpOffer(offer, false, "another screen is open");
+            return;
+        }
+        String hostName = displayNameFor(offer.hostPlayerId());
+        if (hostName == null || hostName.isBlank()) {
+            hostName = displayNameFor(senderId);
+        }
+        coop.ui.CoopPvpInviteDialogPlugin plugin = new coop.ui.CoopPvpInviteDialogPlugin(
+                offer, hostName, accepted -> answerPvpOffer(offer, accepted,
+                        accepted ? "" : "declined by the guest"));
+        pvpInviteDialogs.request(plugin);
+        CoopLog.info(CoopNetPump.class, "Coop PvP: offer " + offer.inviteId() + " from "
+                + describeAlly(offer.hostPlayerId()) + " shown to the local player");
+    }
+
+    /** Guest side: sends the one answer the host acts on. */
+    private void answerPvpOffer(coop.pvp.CoopPvpInvite offer, boolean accepted, String reason) {
+        pvpInviteDialogs.close();
+        try {
+            CoopMessages.Message reply = CoopMessages.pvpInvite(
+                    sessionState.sessionId(), service.nextSeq(), clockMillis.getAsLong(),
+                    coop.pvp.CoopPvpInvite.encodeReply(new coop.pvp.CoopPvpInvite.Reply(
+                            offer.inviteId(),
+                            accepted ? coop.pvp.CoopPvpInvite.Kind.ACCEPT
+                                    : coop.pvp.CoopPvpInvite.Kind.DECLINE,
+                            accepted ? "" : reason)));
+            if (!offer.hostPlayerId().isEmpty()) {
+                service.sendTo(offer.hostPlayerId(), reply);
+            } else {
+                service.send(reply);
+            }
+            service.flushOutbound();
+            CoopLog.info(CoopNetPump.class, "Coop PvP: answered offer " + offer.inviteId()
+                    + " with " + (accepted ? "ACCEPT" : "DECLINE (" + reason + ")"));
+            if (accepted) {
+                coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                                "Co-op: you accepted the duel - the arena is being prepared.",
+                                "Кооп: вы приняли дуэль - арена готовится."),
+                        com.fs.starfarer.api.util.Misc.getHighlightColor(),
+                        coop.ui.CoopFeed.Severity.IMPORTANT);
+            } else {
+                coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                                "Co-op: duel declined.",
+                                "Кооп: дуэль отклонена."),
+                        null, coop.ui.CoopFeed.Severity.INFO);
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop PvP: could not answer the duel invitation", ex);
+        }
+    }
+
+    /** Host side: the guest answered. The only path that may start the arena is an ACCEPT. */
+    private void handlePvpReply(coop.pvp.CoopPvpInvite.Reply reply, String senderId) {
+        long now = clockMillis.getAsLong();
+        coop.pvp.CoopPvpInviteLedger.Answer answer = reply.accepted()
+                ? pvpInvites.accept(reply.inviteId(), senderId, now)
+                : pvpInvites.decline(reply.inviteId(), senderId, now);
+        CoopLog.info(CoopNetPump.class, "Coop PvP: reply " + reply.kind() + " for offer "
+                + reply.inviteId() + " from " + describeAlly(senderId) + " -> " + answer
+                + (reply.reason().isEmpty() ? "" : " (" + reply.reason() + ")"));
+        switch (answer) {
+            case ACCEPTED -> {
+                coop.pvp.CoopPvpInvite accepted = pvpInvites.consumeAccepted();
+                if (accepted == null) {
+                    return;
+                }
+                launchPvpArena(accepted);
+            }
+            case DECLINED -> coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                            "Co-op: the duel was declined.",
+                            "Кооп: дуэль отклонена."),
+                    null, coop.ui.CoopFeed.Severity.INFO);
+            case EXPIRED -> coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                            "Co-op: the duel invitation expired before an answer.",
+                            "Кооп: приглашение на дуэль истекло без ответа."),
+                    null, coop.ui.CoopFeed.Severity.IMPORTANT);
+            case STALE, WRONG_PLAYER, INVALID -> CoopLog.info(CoopNetPump.class,
+                    "Coop PvP: reply ignored (" + answer + "); no arena is started by it");
+            default -> {
+            }
+        }
+    }
+
+    /**
+     * Host side: builds the throwaway fleets and starts the battle. Both fleets are created in memory
+     * and never added to a star system, exactly like the guest's puppet arena, so nothing about them
+     * can reach a save. The session is armed <em>before</em> {@code startBattle}, because the first
+     * combat frame is what sends the guest its INIT.
+     */
+    private void launchPvpArena(coop.pvp.CoopPvpInvite accepted) {
+        try {
+            com.fs.starfarer.api.campaign.SectorAPI sector = com.fs.starfarer.api.Global.getSector();
+            com.fs.starfarer.api.campaign.CampaignUIAPI ui =
+                    sector == null ? null : sector.getCampaignUI();
+            com.fs.starfarer.api.campaign.CampaignFleetAPI player =
+                    sector == null ? null : sector.getPlayerFleet();
+            if (ui == null || player == null) {
+                CoopLog.warn(CoopNetPump.class, "Coop PvP: no campaign UI to start the arena");
+                return;
+            }
+            com.fs.starfarer.api.fleet.FleetMemberAPI hostMember =
+                    pvpFindMember(player, pvpHostMemberId);
+            com.fs.starfarer.api.fleet.FleetMemberAPI guestMember =
+                    pvpFindMember(player, pvpGuestMemberId);
+            if (hostMember == null || guestMember == null) {
+                coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                                "Co-op: that hull is no longer in your fleet - the duel was not started.",
+                                "Кооп: этого корабля больше нет во флоте - дуэль не началась."),
+                        null, coop.ui.CoopFeed.Severity.IMPORTANT);
+                return;
+            }
+            coop.pvp.CoopPvpSetup setup = new coop.pvp.CoopPvpSetup(
+                    accepted.inviteId(), sessionState.localPlayerId(), accepted.guestPlayerId(),
+                    accepted.hostShipVariantId(), accepted.guestShipVariantId(),
+                    coop.pvp.CoopPvpSetup.TEAM_A, coop.pvp.CoopPvpSetup.TEAM_B,
+                    coop.pvp.CoopPvpSetup.DEFAULT_TIME_LIMIT_SECONDS);
+            if (!liveCombatSession.armAuthorityForPvp(setup)) {
+                CoopLog.warn(CoopNetPump.class, "Coop PvP: the session refused the duel setup");
+                return;
+            }
+            // A fresh arena: forget any verdict the previous duel left on the overlay.
+            pvpOverlay.prepareForBattle();
+            pvpArmedAtMillis = clockMillis.getAsLong();
+            pvpGuestMemberId = "";
+            pvpHostMemberId = "";
+            com.fs.starfarer.api.campaign.CampaignFleetAPI allies =
+                    com.fs.starfarer.api.Global.getFactory().createEmptyFleet("player", "PvP Duel", true);
+            com.fs.starfarer.api.campaign.CampaignFleetAPI enemies =
+                    com.fs.starfarer.api.Global.getFactory().createEmptyFleet("pirates", "PvP Opponent", true);
+            try {
+                com.fs.starfarer.api.characters.PersonAPI commander = sector.getPlayerPerson();
+                if (commander == null) {
+                    commander = com.fs.starfarer.api.Global.getFactory().createPerson();
+                    commander.getStats().getCommandPoints().setBaseValue(5f);
+                }
+                allies.setCommander(commander);
+            } catch (RuntimeException | LinkageError ex) {
+                CoopLog.warn(CoopNetPump.class, "Coop PvP: no commander for the duel fleet", ex);
+            }
+            com.fs.starfarer.api.fleet.FleetMemberAPI hostCopy = pvpCloneMember(hostMember, true);
+            com.fs.starfarer.api.fleet.FleetMemberAPI guestCopy = pvpCloneMember(guestMember, true);
+            if (hostCopy == null || guestCopy == null) {
+                CoopLog.warn(CoopNetPump.class, "Coop PvP: could not copy the chosen hulls");
+                return;
+            }
+            allies.getFleetData().addFleetMember(hostCopy);
+            enemies.getFleetData().addFleetMember(guestCopy);
+            com.fs.starfarer.api.campaign.LocationAPI loc = player.getContainingLocation();
+            if (loc == null) {
+                loc = sector.getHyperspace();
+            }
+            float px = player.getLocation() == null ? 0f : player.getLocation().x;
+            float py = player.getLocation() == null ? 0f : player.getLocation().y;
+            if (loc != null) {
+                // A location reference for the backdrop only; addEntity is deliberately never called.
+                allies.setContainingLocation(loc);
+                enemies.setContainingLocation(loc);
+            }
+            allies.setLocation(px, py);
+            enemies.setLocation(px, py);
+            com.fs.starfarer.api.combat.BattleCreationContext ctx =
+                    new com.fs.starfarer.api.combat.BattleCreationContext(
+                            allies, com.fs.starfarer.api.fleet.FleetGoal.ATTACK,
+                            enemies, com.fs.starfarer.api.fleet.FleetGoal.ATTACK);
+            ctx.objectivesAllowed = false;
+            ctx.aiRetreatAllowed = false;
+            ctx.enemyDeployAll = true;
+            ctx.fightToTheLast = true;
+            CoopLog.info(CoopNetPump.class, "Coop PvP: starting the training arena " + accepted.inviteId()
+                    + " hostShip=" + hostMember.getVariant().getHullVariantId()
+                    + " guestShip=" + guestMember.getVariant().getHullVariantId()
+                    + " limit=" + setup.timeLimitSeconds() + "s");
+            ui.startBattle(ctx);
+            coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                            "Co-op: PvP arena - " + accepted.hostShipName() + " against "
+                                    + accepted.guestShipName() + ". Training fight: no campaign effects.",
+                            "Кооп: PvP-арена - " + accepted.hostShipName() + " против "
+                                    + accepted.guestShipName() + ". Тренировочный бой: без последствий"
+                                    + " для кампании."),
+                    com.fs.starfarer.api.util.Misc.getHighlightColor(),
+                    coop.ui.CoopFeed.Severity.IMPORTANT);
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop PvP: could not start the training arena", ex);
+            liveCombatSession.endBattle();
+        }
+    }
+
+    /** The player's member with this id, or null when the fleet changed since the dialog was built. */
+    private static com.fs.starfarer.api.fleet.FleetMemberAPI pvpFindMember(
+            com.fs.starfarer.api.campaign.CampaignFleetAPI fleet, String memberId) {
+        if (fleet == null || fleet.getFleetData() == null || memberId == null
+                || memberId.isBlank()) {
+            return null;
+        }
+        for (com.fs.starfarer.api.fleet.FleetMemberAPI member
+                : fleet.getFleetData().getMembersListCopy()) {
+            if (member != null && memberId.equals(member.getId())) {
+                return member;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * A throwaway copy of one chosen hull. The variant is cloned, so fitting the duel ship cannot
+     * touch the campaign ship's variant; the member is created by the factory and belongs only to
+     * the synthetic fleet.
+     */
+    private static com.fs.starfarer.api.fleet.FleetMemberAPI pvpCloneMember(
+            com.fs.starfarer.api.fleet.FleetMemberAPI source, boolean flagship) {
+        if (source == null || source.getVariant() == null) {
+            return null;
+        }
+        com.fs.starfarer.api.combat.ShipVariantAPI variant = source.getVariant().clone();
+        if (variant == null) {
+            return null;
+        }
+        com.fs.starfarer.api.fleet.FleetMemberAPI copy =
+                com.fs.starfarer.api.Global.getFactory().createFleetMember(
+                        com.fs.starfarer.api.fleet.FleetMemberType.SHIP, variant);
+        if (copy == null) {
+            return null;
+        }
+        try {
+            copy.setShipName(source.getShipName());
+            copy.setFlagship(flagship);
+        } catch (RuntimeException | LinkageError ignored) {
+            // Cosmetic naming; the hull still fights.
+        }
+        return copy;
+    }
+
+    /** Per-frame: expiry, the two dialog controllers and the one-time expiry notice. */
+    void tickPvp() {
+        long now = clockMillis.getAsLong();
+        pvpInvites.expire(now);
+        if (pvpInvites.stateAt(now) == coop.pvp.CoopPvpInviteLedger.State.EXPIRED
+                && !pvpExpiryNotified) {
+            pvpExpiryNotified = true;
+            coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                            "Co-op: the duel invitation expired - offer it again when ready.",
+                            "Кооп: приглашение на дуэль истекло - предложите снова, когда будете готовы."),
+                    null, coop.ui.CoopFeed.Severity.INFO);
+        }
+        if (pvpSetupDialogs.isRequested() && !pvpMayRequest()) {
+            pvpSetupDialogs.close();
+        } else {
+            pvpSetupDialogs.tick();
+        }
+        if (pvpInviteDialogs.isRequested() && !pvpMayRequest()) {
+            pvpInviteDialogs.close();
+        } else {
+            pvpInviteDialogs.tick();
+        }
+    }
+
+    /** One arbiter order for both PvP dialogs: they rank where the ally-join prompt does. */
+    private boolean pvpMayRequest() {
+        return coop.ui.CoopDialogArbiter.mayRequest(coop.ui.CoopDialogArbiter.PVP,
+                reconnectDialogs.isRequested() ? coop.ui.CoopDialogArbiter.RECONNECT : null,
+                desyncDialogs.isRequested() ? coop.ui.CoopDialogArbiter.DESYNC : null,
+                lobbyDialogs.isRequested() ? coop.ui.CoopDialogArbiter.LOBBY : null,
+                connectingDialogs.isRequested() ? coop.ui.CoopDialogArbiter.CONNECTING : null,
+                markDialogs.isRequested() ? coop.ui.CoopDialogArbiter.MARK : null,
+                allyRecoveryDialogs.isRequested() ? coop.ui.CoopDialogArbiter.ALLY_RECOVERY : null,
+                allyJoinDialogs.isRequested() ? coop.ui.CoopDialogArbiter.ALLY_JOIN : null,
+                dialogSpectatorDialogs.isRequested()
+                        ? coop.ui.CoopDialogArbiter.DIALOG_SPECTATOR : null);
+    }
+
     /** Host side: one answer to one accepted invitation, unicast to its player when we can address it. */
     private void sendAllyJoinResult(String partnerId, String offerId,
                                     coop.combat.CoopAllyReinforceCoordinator.JoinOutcome outcome,
@@ -15810,11 +16347,73 @@ public class CoopNetPump implements EveryFrameScript {
                 if (liveCombatAuthority != null) liveCombatAuthority.resetState();
                 if (liveCombatClient != null) liveCombatClient.resetState();
                 liveCombatSession.reset();
+                // R5: a session that ended mid-invitation has no arena to start and no result to
+                // read; both are per-session facts and must not outlive it.
+                pvpOverlay.reset();
+                pvpInvites.reset();
+                pvpAuthoritySawCombatFrame = false;
+                if (pvpSetupDialogs.isRequested()) {
+                    pvpSetupDialogs.close();
+                }
+                if (pvpInviteDialogs.isRequested()) {
+                    pvpInviteDialogs.close();
+                }
                 coop.combat.CoopBattleBridge.clearPartnerMirrorFleet();
                 liveCombatClientSawCombatFrame = false;
             }
             return;
         }
+        // R5: the host's return from a training duel. The campaign pump only runs outside combat, so
+        // a training battle that has already shown a combat frame and is being ticked here is over:
+        // both sides have read (or are reading) the verdict, and the synthetic fleets are gone with
+        // the engine. Release the session so the next battle - real or another duel - starts clean.
+        if (liveCombatSession.role() == coop.combat.live.CoopLiveCombatSession.Role.AUTHORITY
+                && liveCombatSession.isTrainingBattle() && pvpAuthoritySawCombatFrame) {
+            pvpAuthoritySawCombatFrame = false;
+            pvpArmedAtMillis = 0L;
+            pvpOverlay.reset();
+            if (liveCombatAuthority != null) {
+                // Best-effort end-of-battle frame: a guest that somehow never saw the verdict leaves
+                // the arena instead of sitting in a silent one; a guest that did see it ignores this
+                // (its overlay owns the exit until acknowledged).
+                liveCombatAuthority.finishBattle();
+            }
+            liveCombatSession.endBattle();
+            pvpInvites.reset();
+            CoopLog.info(CoopNetPump.class, "Coop PvP: back on the campaign map; the training arena"
+                    + " is over and nothing about it is left in either campaign");
+            postFeed(FEED_BATTLE_REENTRY, clockMillis.getAsLong(),
+                    coop.ui.CoopUiLang.tr("Coop: the PvP arena is over - back in the campaign.",
+                            "Кооп: PvP-арена окончена - снова в кампании."),
+                    FEED_GOOD_COLOR);
+            return;
+        }
+        // R5: an armed duel that never produced a battle. `startBattle` can be refused by a screen
+        // that is not the campaign (an open interaction dialog, a load in progress); without this the
+        // session would stay "training", and the next ordinary campaign battle would then skip its
+        // whole campaign half. Bounded, loud, and only a release - the host can simply offer again.
+        if (liveCombatSession.role() == coop.combat.live.CoopLiveCombatSession.Role.NONE
+                && liveCombatSession.isPvpBattle()) {
+            long now = clockMillis.getAsLong();
+            if (pvpArmedAtMillis == 0L) {
+                pvpArmedAtMillis = now;
+            }
+            if (now - pvpArmedAtMillis > PVP_ARM_TIMEOUT_MILLIS) {
+                pvpArmedAtMillis = 0L;
+                pvpOverlay.reset();
+                pvpInvites.reset();
+                liveCombatSession.endBattle();
+                CoopLog.warn(CoopNetPump.class, "Coop PvP: the arena did not start within "
+                        + PVP_ARM_TIMEOUT_MILLIS + " ms; the training arm is released");
+                postFeed(FEED_BATTLE_REENTRY, now,
+                        coop.ui.CoopUiLang.tr(
+                                "Coop: the PvP arena did not start - staying in the campaign.",
+                                "Кооп: PvP-арена не началась - остаёмся в кампании."),
+                        FEED_WARN_COLOR);
+            }
+            return;
+        }
+        pvpArmedAtMillis = 0L;
         // If we are back on the campaign screen AFTER the puppet combat arena ran, clean up the client session
         if (liveCombatSession.role() == coop.combat.live.CoopLiveCombatSession.Role.CLIENT
                 && liveCombatClientSawCombatFrame) {
@@ -15823,6 +16422,7 @@ public class CoopNetPump implements EveryFrameScript {
                 liveCombatClient.resetState();
             }
             liveCombatSession.endBattle();
+            pvpOverlay.reset();
             return;
         }
         // R8.9: the session is live again after a drop. If the authority still has a battle, its
@@ -16020,6 +16620,11 @@ public class CoopNetPump implements EveryFrameScript {
     private void launchLiveCombatClientArena(coop.combat.live.CoopCombatNetCodec.CombatInit init) {
         try {
             liveCombatArenaLaunchedAtMillis = clockMillis.getAsLong();
+            if (init.isPvp()) {
+                // R5: a duel's arena gets a clean result screen; the previous verdict (if any) is not
+                // this battle's.
+                pvpOverlay.prepareForBattle();
+            }
             SectorAPI sector = Global.getSector();
             CampaignUIAPI ui = sector == null ? null : sector.getCampaignUI();
             if (ui == null) {

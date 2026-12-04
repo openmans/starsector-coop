@@ -33,6 +33,8 @@ public enum CoopDialogArbiter {
     CONNECTING,
     MARK,
     ALLY_RECOVERY,
+    /** R5: the PvP invitation and the host's hull picker; a duel is an invitation to a battle. */
+    PVP,
     ALLY_JOIN,
     CHAT,
     TRADE,

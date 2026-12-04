@@ -44,6 +44,7 @@ import coop.combat.live.CoopCombatNetCodec.ShipSpawn;
 import coop.combat.live.CoopCombatNetCodec.ShipStateBatch;
 import coop.combat.live.CoopCombatNetCodec.ShipStateSample;
 import coop.combat.live.CoopCombatNetCodec.SlotWeapon;
+import coop.pvp.CoopPvpResult;
 import coop.net.CoopMessages;
 import coop.ui.CoopUiLang;
 import coop.util.CoopLog;
@@ -118,6 +119,8 @@ public final class CoopLiveCombatClient {
     private static final long STALE_PUPPET_MILLIS = 6_000L;
 
     private boolean arenaInitialized;
+    /** R5: the duel's battle-end hold has been applied to this arena's engine. */
+    private boolean pvpDoNotEndApplied;
     /** First streamed ship and the first-frame stamp: the two numbers a stuck-arena log needs. */
     private boolean firstSpawnLogged;
     private boolean noSpawnWarned;
@@ -251,6 +254,17 @@ public final class CoopLiveCombatClient {
             currentEngine = engine;
             if (!arenaInitialized) {
                 initPuppetArena(engine);
+            }
+            // R5: a duel's arena must stay up until the player has read the verdict. Vanilla would end
+            // the battle the moment the local ship dies, which is exactly half of every duel's ending;
+            // the authority's PVP_RESULT and this arena's own exit path own that decision instead.
+            if (session.isPvpBattle() && !pvpDoNotEndApplied) {
+                pvpDoNotEndApplied = true;
+                try {
+                    engine.setDoNotEndCombat(true);
+                } catch (RuntimeException | LinkageError ignored) {
+                    // An engine that refuses the hold still exits on the streamed verdict.
+                }
             }
 
             // 1. Spawn any newly arrived ships/fighters/modules, and retry the ones the engine refused.
@@ -453,6 +467,7 @@ public final class CoopLiveCombatClient {
 
     public void resetState() {
         arenaInitialized = false;
+        pvpDoNotEndApplied = false;
         noSeatLogged = false;
         firstSpawnLogged = false;
         noSpawnWarned = false;
@@ -758,7 +773,11 @@ public final class CoopLiveCombatClient {
             return null;
         }
         try {
-            CombatFleetManagerAPI fm = engine.getFleetManager(sp.owner() == 1 ? 1 : 0);
+            // R5: in a PvP arena the authority's side 1 is the guest's own fleet, so the puppet must
+            // be built on the local side 0 and the host's hulls on side 1 - otherwise vanilla draws
+            // (and collides) both players inverted. Not PvP keeps the streamed side exactly.
+            int localSide = session.localEngineSideFor(sp.owner() == 1 ? 1 : 0);
+            CombatFleetManagerAPI fm = engine.getFleetManager(localSide);
             if (fm == null) {
                 return "fleet-manager-null";
             }
@@ -805,7 +824,7 @@ public final class CoopLiveCombatClient {
             configurePuppetShip(spawned, sp);
             shipsByNetId.put(sp.netId(), spawned);
             ownerPlayerIdByNetId.put(sp.netId(), sp.ownerPlayerId());
-            teamByNetId.put(sp.netId(), sp.owner());
+            teamByNetId.put(sp.netId(), session.localEngineSideFor(sp.owner() == 1 ? 1 : 0));
             spawnFailureLogged.remove(sp.netId());
             noteOwnerMismatchOnce(spawned, sp);
             if (!firstSpawnLogged) {
@@ -1077,11 +1096,15 @@ public final class CoopLiveCombatClient {
         }
         try {
             int engineOwner = spawned.getOwner();
-            if (engineOwner != sp.owner()) {
+            // R5: in a PvP arena the expected side is the *local* one (own hull 0, opponent 1), not
+            // the authority's numbering. Comparing against the raw stream would warn once on every
+            // correctly flipped duel hull.
+            int expectedOwner = session.localEngineSideFor(sp.owner() == 1 ? 1 : 0);
+            if (engineOwner != expectedOwner) {
                 ownerMismatchLogged = true;
                 CoopLog.warn(CoopLiveCombatClient.class, "Coop puppet arena: the engine put streamed"
                         + " hull netId=" + sp.netId() + " (" + sp.hullId() + ") on side "
-                        + engineOwner + " while the stream says side " + sp.owner()
+                        + engineOwner + " while the stream says side " + expectedOwner
                         + "; the puppet is drawn on the arena's side, not the authority's");
             }
         } catch (RuntimeException | LinkageError ignored) {
@@ -1785,7 +1808,22 @@ public final class CoopLiveCombatClient {
                 } catch (RuntimeException | LinkageError ignored) {
                 }
             }
+            case CoopCombatNetCodec.EVT_PVP_RESULT -> {
+                // R5: the duel's verdict, not its end. The arena stays up so the player can read the
+                // result; the result overlay ends it when they acknowledge, or after its own timeout.
+                CoopPvpResult result = new CoopPvpResult(ev.argInt1(), ev.text(),
+                        Math.max(0, ev.argInt2()));
+                session.setPvpResult(result);
+                CoopLog.info(CoopLiveCombatClient.class, "Coop PvP arena ended: " + result.describe()
+                        + " (localTeam=" + session.pvpLocalTeam() + ")");
+            }
             case CoopCombatNetCodec.EVT_COMBAT_END -> {
+                // A duel that already has a verdict is allowed to finish reading it: the authority's
+                // end-of-battle frame and the verdict travel on the same link, and the verdict is the
+                // one the player must see. The overlay is the exit path in that case.
+                if (session.pvpResult() != null) {
+                    return false;
+                }
                 forceExit(engine);
                 return true;
             }
