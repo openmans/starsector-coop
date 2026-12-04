@@ -353,6 +353,13 @@ public final class CoopCampaignReplicator
     private final CoopColonyManagement.Poll colonyMgmtPoll = new CoopColonyManagement.Poll();
     /** Report-id suffix for the canonical state a host sends back to a stale edit. */
     private long colonyCanonicalReports;
+
+    /**
+     * Marker in a repair founding's event id (R8.8). A re-sent {@code COLONY_FOUNDED} exists to
+     * rebuild a colony on an engine that never had it; on an engine that already has it, applying
+     * the same founding is a no-op in world terms, so the tally must not count it a second time.
+     */
+    static final String CANONICAL_FOUNDED_MARKER = ":canonical-founded:";
     /**
      * The engine write for one inbound {@code COLONY_MGMT}, as a seam. Production is
      * {@code CoopColonyManagement::applyToEngine}; a test swaps in an apply that fails, because the
@@ -3898,9 +3905,11 @@ public final class CoopCampaignReplicator
         CoopColonySync.Event event = CoopColonySync.decode(
                 CoopMessages.requiredPayloadString(message, "colony"));
         boolean firstApply = colonyLedger.apply(event);
-        if (firstApply && event.kind() == CoopColonySync.Kind.FOUNDED) {
+        if (firstApply && event.kind() == CoopColonySync.Kind.FOUNDED && !isCanonicalRepair(event)) {
             // Phase 21 stats, same ledger and same guarantee as onColonyLifecycleCaptured: this is
-            // the peer's founding arriving once, credited to the peer.
+            // the peer's founding arriving once, credited to the peer. R8.8's re-sent founding is
+            // excluded: it exists to rebuild a colony one engine never had, and on an engine that
+            // already has it the world does not change, so it must not add a tally entry.
             tally(sink -> sink.onColonyFounded(event.actingPlayerId()));
         }
         if (firstApply) {
@@ -3922,6 +3931,12 @@ public final class CoopCampaignReplicator
         }
         CoopLog.info(CoopCampaignReplicator.class, "Coop COLONY_" + event.kind() + " planet="
                 + event.planetId() + " id=" + event.eventId() + " firstApply=" + firstApply);
+    }
+
+    /** True for the R8.8 re-send, whose founding must not be counted as a new colony. */
+    private static boolean isCanonicalRepair(CoopColonySync.Event event) {
+        return event != null && event.eventId() != null
+                && event.eventId().contains(CANONICAL_FOUNDED_MARKER);
     }
 
     // ---- Phase 24 M3: colony management --------------------------------------------------------
@@ -4122,20 +4137,104 @@ public final class CoopCampaignReplicator
      * Host: answer a refused edit with the version this engine actually holds. The reply carries no
      * base fingerprint, so the sender applies it unconditionally and its losing edit is rolled back;
      * {@link #sendColonyMgmt} takes the ledger entry and the synced hash in the same step.
+     *
+     * @return true when the canonical state was captured and put on the wire
      */
-    private void sendCanonicalColonyMgmt(String marketId) {
+    private boolean sendCanonicalColonyMgmt(String marketId) {
         CoopColonyManagement.State canonical = CoopColonyManagement.captureLocal(
                 CoopColonyManagement.BASELINE_REPORT_ID, session.localPlayerId(), marketId);
         if (canonical == null) {
             CoopLog.warn(CoopCampaignReplicator.class, "Coop COLONY_MGMT cannot capture the canonical"
                     + " state to answer a refused edit market=" + marketId);
-            return;
+            return false;
         }
         canonical = canonical.withReportId(session.localPlayerId() + ":canonical:"
                 + (++colonyCanonicalReports));
         CoopLog.info(CoopCampaignReplicator.class, "Coop COLONY_MGMT sending canonical state market="
                 + marketId + " id=" + canonical.reportId() + " after refusing a stale edit");
         sendColonyMgmt(canonical, "conflict");
+        return true;
+    }
+
+    /**
+     * R8.8: host, re-send the canonical management state of every player-owned colony.
+     *
+     * <p>The same per-market reply a refused edit gets, applied wholesale instead of to one market:
+     * a diverged {@code colonies} fingerprint means the guest's set of colony facts no longer matches
+     * this engine's, and the only honest repair is "here is my state again" for each market. Nothing
+     * is merged and markets that already agree simply re-apply the same values.
+     *
+     * @return how many markets were captured and sent
+     */
+    public int resendCanonicalColonies() {
+        if (!isHost() || !isActive()) {
+            return 0;
+        }
+        int sent = 0;
+        try {
+            SectorAPI sector = Global.getSector();
+            if (sector == null || sector.getEconomy() == null
+                    || sector.getEconomy().getMarketsCopy() == null) {
+                return 0;
+            }
+            for (MarketAPI market : sector.getEconomy().getMarketsCopy()) {
+                if (market == null || !market.isPlayerOwned() || market.isPlanetConditionMarketOnly()) {
+                    continue;
+                }
+                String marketId = market.getId();
+                if (marketId == null || marketId.trim().isEmpty()) {
+                    continue;
+                }
+                boolean touched = false;
+                // A colony that only one engine has needs more than COLONY_MGMT: that message
+                // applies to a market the receiver already has. The founding event is what turns
+                // the seed-locked planet-condition market into the colony, and applyFounded is
+                // idempotent on a colony that already exists (industries and submarkets are added
+                // only when missing, the queue is reconciled), so re-sending it is safe on both.
+                try {
+                    com.fs.starfarer.api.campaign.SectorEntityToken primary = market.getPrimaryEntity();
+                    String planetId = primary == null ? "" : primary.getId();
+                    if (planetId != null && !planetId.trim().isEmpty()) {
+                        CoopColonySync.Event founded = CoopColonySync.captureFounded(
+                                session.localPlayerId() + CANONICAL_FOUNDED_MARKER
+                                        + (++colonyCanonicalReports),
+                                session.localPlayerId(), planetId.trim(), market);
+                        send(CoopMessages.colonyFounded(session.sessionId(), service.nextSeq(), now(),
+                                founded.encode()));
+                        touched = true;
+                    }
+                } catch (RuntimeException | LinkageError ex) {
+                    CoopLog.warn(CoopCampaignReplicator.class,
+                            "Coop could not re-send the founding of market=" + marketId, ex);
+                }
+                if (sendCanonicalColonyMgmt(marketId)) {
+                    touched = true;
+                }
+                if (touched) {
+                    sent++;
+                }
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopCampaignReplicator.class,
+                    "Coop could not re-send the canonical colony state", ex);
+        }
+        CoopLog.info(CoopCampaignReplicator.class, "Coop R8.8 canonical colonies re-sent markets=" + sent);
+        return sent;
+    }
+
+    /**
+     * R8.8: host, pull the player-reputation snapshot forward to now and send it. The same method the
+     * periodic drift net uses; the timestamp is cleared first so the call cannot be a no-op.
+     *
+     * @return true when this side is the active host and the send path ran
+     */
+    public boolean resendCanonicalReputation() {
+        if (!isHost() || !isActive()) {
+            return false;
+        }
+        lastPlayerRepSyncMillis = 0L;
+        tickPlayerRepSync();
+        return true;
     }
 
     // ---- Phase 24 M3: colony income ------------------------------------------------------------

@@ -33,16 +33,23 @@ public final class CoopWorldFingerprintReport {
     /**
      * The campaign-feed line. Russian is the mod's second UI language and the phrase "миры разошлись"
      * is the one the player-facing half is specified with; English says the same thing.
+     *
+     * <p>R8.8: the line now points at the repair control instead of stopping at "nothing was
+     * repaired". The detector itself still repairs nothing - the host re-sends on an explicit press
+     * - but a player who reads the line has to know there is a press to make, or the feature is a
+     * warning with no next step.
      */
     public static String feedLine(boolean russian, String component, String localHash, String remoteHash) {
         String local = abbreviate(localHash);
         String remote = abbreviate(remoteHash);
         if (russian) {
             return "Кооп: миры разошлись - " + labelRu(component)
-                    + " (" + local + " != " + remote + "). Это только предупреждение, игра не исправлена.";
+                    + " (" + local + " != " + remote + "). Это предупреждение: каноническое"
+                    + " состояние можно переслать в Coop Session.";
         }
         return "Co-op: worlds diverged - " + labelEn(component)
-                + " (" + local + " != " + remote + "). Warning only; nothing was repaired.";
+                + " (" + local + " != " + remote + "). Warning only: Coop Session can re-send"
+                + " the canonical state.";
     }
 
     /**

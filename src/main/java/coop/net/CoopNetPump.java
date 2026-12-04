@@ -66,6 +66,7 @@ import coop.ui.CoopIntelPages;
 import coop.ui.CoopCampaignNotice;
 import coop.ui.CoopFeed;
 import coop.ui.CoopHudState;
+import coop.ui.CoopPausePlace;
 import coop.ui.CoopSessionStatus;
 import coop.ui.CoopUiLang;
 import coop.util.CoopDebug;
@@ -769,6 +770,14 @@ public class CoopNetPump implements EveryFrameScript {
     private String worldFingerprintSessionId;
     private final coop.desync.CoopWorldFingerprintMonitor worldFingerprintMonitor =
             new coop.desync.CoopWorldFingerprintMonitor();
+    /**
+     * R8.8: the component of the last reported divergence, or {@code ""} once a matching sample has
+     * healed it. The Coop Session page shows its repair button only while this is set; the monitor's
+     * own throttle decides what goes to the log, not whether the button exists.
+     */
+    private volatile String lastDesyncComponent = "";
+    /** Wall clock of that report, for the page's "how long ago" and for the log. */
+    private volatile long lastDesyncAtMillis;
 
     // ---- ally economy panel -----------------------------------------------------------------------
     /**
@@ -1393,6 +1402,10 @@ public class CoopNetPump implements EveryFrameScript {
         // R8.4: the "copy report" button's text, built once per press from the handshake manifest,
         // the live session reading and CoopLog's own ring.
         this.intelFeed.setReportHook(this::buildSessionReport);
+        // R8.8: the repair control behind a COOP-DESYNC line. Availability is read live so the
+        // section disappears on the first matching sample; the press re-sends or asks the host.
+        this.intelFeed.setDesyncRepairHook(this::isDesyncRepairAvailable,
+                this::desyncRepairComponent, this::requestCanonicalResend);
         this.sessionState.setMaxGuests(this.service.peerCapacity());
         coop.ui.CoopSessionIntelFeed.install(this.intelFeed);
         // Phase 28: same static-handle argument. The options page is constructed by the intel screen
@@ -2447,6 +2460,9 @@ public class CoopNetPump implements EveryFrameScript {
             worldFingerprintSessionId = sessionId;
             worldFingerprintMonitor.reset();
             nextWorldFingerprintAtMillis = now;
+            // R8.8: a divergence belongs to the session that reported it.
+            lastDesyncComponent = "";
+            lastDesyncAtMillis = 0L;
         }
         if (sessionId == null || !isSessionPlayable() || !service.isConnected()
                 || !peerProvenForOutbound()) {
@@ -2494,6 +2510,13 @@ public class CoopNetPump implements EveryFrameScript {
                     received.fingerprint(), received.systemId(),
                     clockMillis.getAsLong());
             if (!decision.reported()) {
+                // R8.8: a sample that agrees is what closes the repair section. A suppressed
+                // non-match leaves the previous component standing, which is correct - the worlds
+                // are still apart even if the log is being spared another line.
+                if (decision.status() == CoopWorldFingerprintMonitor.Status.MATCH) {
+                    lastDesyncComponent = "";
+                    lastDesyncAtMillis = 0L;
+                }
                 return;
             }
             reportWorldDivergence(decision);
@@ -2509,6 +2532,8 @@ public class CoopNetPump implements EveryFrameScript {
      */
     private void reportWorldDivergence(CoopWorldFingerprintMonitor.Decision decision) {
         String component = decision.component();
+        lastDesyncComponent = component == null ? "" : component;
+        lastDesyncAtMillis = clockMillis.getAsLong();
         CoopLog.warn(CoopNetPump.class, CoopWorldFingerprintReport.warnLine(component,
                 decision.localHash(), decision.remoteHash()));
         CoopLog.warn(CoopNetPump.class, CoopWorldFingerprintReport.markerLine(
@@ -2519,9 +2544,145 @@ public class CoopNetPump implements EveryFrameScript {
                 FEED_WARN_COLOR);
     }
 
+    // ---- R8.8: re-send the canonical state --------------------------------------------------------
+
+    /**
+     * Whether the Coop Session page should draw the repair control. A divergence the page can act on
+     * is one that is still open (no matching sample since) in a playable session; the component is
+     * whatever the detector blamed last.
+     */
+    public boolean isDesyncRepairAvailable() {
+        return isSessionPlayable() && service.isConnected()
+                && lastDesyncComponent != null && !lastDesyncComponent.isEmpty();
+    }
+
+    /** The open divergence's component token, or {@code ""}. Read by the page and its test seam. */
+    public String desyncRepairComponent() {
+        String component = lastDesyncComponent;
+        return component == null ? "" : component;
+    }
+
+    /** Wall clock of the last reported divergence; 0 when there is none. */
+    public long lastDesyncAtMillis() {
+        return lastDesyncAtMillis;
+    }
+
+    /**
+     * The repair press. On the host it re-sends directly; on a guest it asks the host, because the
+     * canonical copy is the host's. Everything else about the request - which component, which
+     * channel, what the words say - is the same on both sides.
+     *
+     * @return true when a request was actually put on the wire
+     */
+    public boolean requestCanonicalResend() {
+        if (!isDesyncRepairAvailable()) {
+            return false;
+        }
+        String component = desyncRepairComponent();
+        try {
+            if (service.role() == CoopConnectionRole.HOST) {
+                boolean sent = resendCanonicalState(component);
+                if (sent) {
+                    // Ask for a fresh sample on the next tick instead of waiting up to 30 s: the
+                    // whole point of the press is to find out whether it was enough.
+                    nextWorldFingerprintAtMillis = 0L;
+                    CoopLog.info(CoopNetPump.class, "Coop R8.8: host re-sent canonical component="
+                            + component);
+                    postFeed(FEED_DESYNC, clockMillis.getAsLong(),
+                            CoopUiLang.tr("Co-op: re-sent the canonical " + component + ".",
+                                    "Кооп: каноническое состояние отправлено заново (" + component + ")."),
+                            FEED_WARN_COLOR);
+                }
+                return sent;
+            }
+            CoopMessages.Message request = CoopMessages.canonicalRequest(
+                    sessionState.sessionId(), service.nextSeq(), clockMillis.getAsLong(), component);
+            service.send(request);
+            log("outbound", request);
+            CoopLog.info(CoopNetPump.class, "Coop R8.8: guest asked the host for canonical component="
+                    + component);
+            postFeed(FEED_DESYNC, clockMillis.getAsLong(),
+                    CoopUiLang.tr("Co-op: asked the host to re-send the canonical " + component + ".",
+                            "Кооп: попросили хоста переслать каноническое состояние (" + component + ")."),
+                    FEED_WARN_COLOR);
+            return true;
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop R8.8 could not request a canonical re-send", ex);
+            return false;
+        }
+    }
+
+    /**
+     * Host: re-send one component through the channel that already owns it.
+     *
+     * <p>No new repair message and no merging: the colony manager re-captures each player-owned
+     * market and sends it as a canonical {@code COLONY_MGMT}, the reputation sync sends a fresh
+     * {@code PLAYER_REP_SNAPSHOT}, the clock sends a {@code TIME_SNAPSHOT} and the NPC replicator
+     * forgets its hash so the next tick sends the full set. The next fingerprint sample then says
+     * whether that was enough.
+     */
+    private boolean resendCanonicalState(String component) {
+        if (service.role() != CoopConnectionRole.HOST || !isSessionPlayable()) {
+            return false;
+        }
+        switch (component == null ? "" : component) {
+            case coop.desync.CoopWorldFingerprint.COMPONENT_COLONIES -> {
+                int sent = campaignReplicator.resendCanonicalColonies();
+                CoopLog.info(CoopNetPump.class, "Coop R8.8: canonical colonies sent for " + sent
+                        + " market(s)");
+                return true;
+            }
+            case coop.desync.CoopWorldFingerprint.COMPONENT_REPUTATION -> {
+                return campaignReplicator.resendCanonicalReputation();
+            }
+            case coop.desync.CoopWorldFingerprint.COMPONENT_DAY -> {
+                nextTimeSnapshotAtMillis = 0L;
+                return true;
+            }
+            case coop.desync.CoopWorldFingerprint.COMPONENT_NPC -> {
+                npcFleetReplicator.forceResendSet();
+                return true;
+            }
+            default -> {
+                CoopLog.warn(CoopNetPump.class, "Coop R8.8 ignoring a canonical re-send for unknown"
+                        + " component=" + component);
+                return false;
+            }
+        }
+    }
+
+    /**
+     * Host: a guest pressed the repair button. The component is validated against the four names
+     * the fingerprint can blame, so a stranger's frame cannot make this host walk its economy for an
+     * arbitrary string.
+     */
+    private void handleCanonicalRequest(CoopMessages.Message message) {
+        if (service.role() != CoopConnectionRole.HOST || !isGameplaySessionActive()) {
+            return;
+        }
+        try {
+            CoopMessages.CanonicalRequest request = CoopMessages.parseCanonicalRequest(message);
+            String component = request.component();
+            if (!coop.desync.CoopWorldFingerprint.isComponent(component)) {
+                CoopLog.warn(CoopNetPump.class, "Coop ignoring CANONICAL_REQUEST for component="
+                        + component + ": not a fingerprint component");
+                return;
+            }
+            resendCanonicalState(component);
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Failed to handle CANONICAL_REQUEST", ex);
+        }
+    }
+
     /** Test seam: the monitor behind the three-strike and throttle rules. */
     CoopWorldFingerprintMonitor worldFingerprintMonitorForTest() {
         return worldFingerprintMonitor;
+    }
+
+    /** Test seam: pretend the last sample reported this component, without a socket or a sector. */
+    void noteWorldDivergenceForTest(String component) {
+        lastDesyncComponent = component == null ? "" : component;
+        lastDesyncAtMillis = component == null || component.isEmpty() ? 0L : clockMillis.getAsLong();
     }
 
     /** Test seam: when the next outbound sample is due. */
@@ -5854,6 +6015,10 @@ public class CoopNetPump implements EveryFrameScript {
                  ALLY_BATTLE_JOIN, ALLY_BATTLE_RESULT,
                  // Extended sync: guest restore, contacts, story flags, chat, Nexerelin events.
                  GUEST_SNAPSHOT_RESTORE, STORY_STATE, CHAT_MSG,
+                 // R8.8: a request queued a frame before the socket died still asks for a state the
+                 // resume rebroadcasts anyway; honouring it costs one duplicate send, and a reliable
+                 // one-shot may not be dropped at the edge.
+                 CANONICAL_REQUEST,
                  // 0.1.1, and the one member of isConnectionScopedControl that survives: a pre-drop
                  // ack is the partner saying it applied those seqs, which stays true after the drop.
                  // Honouring it is what stops the resume replaying messages that already landed.
@@ -6754,6 +6919,7 @@ public class CoopNetPump implements EveryFrameScript {
             case ALLY_ECONOMY -> handleAllyEconomy(message);
             case SHIP_LOST -> handleShipLost(message);
             case WORLD_FINGERPRINT -> handleWorldFingerprint(message);
+            case CANONICAL_REQUEST -> handleCanonicalRequest(message);
             case OPTIONS_SNAPSHOT -> handleOptionsSnapshot(message);
             case OPTIONS_APPLIED -> handleOptionsApplied(message);
             case LOBBY_STATUS -> handleLobbyStatus(message);
@@ -8135,7 +8301,8 @@ public class CoopNetPump implements EveryFrameScript {
             if (changed || pauseCoordinator.guestScreenIntentDue(now)) {
                 PauseExplanation why = describeGuestPause();
                 pauseCoordinator.markGuestScreenLevelSent(now);
-                sendPauseIntent(CoopMessages.PauseSource.SCREEN, screenOpen, why.reason(), why.target());
+                sendPauseIntent(CoopMessages.PauseSource.SCREEN, screenOpen, why.reason(), why.target(),
+                        why.place());
             }
         } catch (RuntimeException | LinkageError ex) {
             // No sector / UI yet; leave the screen level as-is.
@@ -8176,6 +8343,12 @@ public class CoopNetPump implements EveryFrameScript {
      */
     private void sendPauseIntent(CoopMessages.PauseSource source, boolean paused,
                                  CoopMessages.PauseReason reason, String target) {
+        sendPauseIntent(source, paused, reason, target, null);
+    }
+
+    /** R8.5: the same intent with the holder's location token; see {@link CoopPausePlace}. */
+    private void sendPauseIntent(CoopMessages.PauseSource source, boolean paused,
+                                 CoopMessages.PauseReason reason, String target, String place) {
         CoopMessages.Message message = CoopMessages.pauseIntent(
                 sessionState.sessionId(),
                 service.nextSeq(),
@@ -8184,15 +8357,16 @@ public class CoopNetPump implements EveryFrameScript {
                 paused,
                 pauseCoordinator.nextLocalSeq(),
                 reason,
-                target);
+                target,
+                place);
         service.send(message);
         log("outbound", message);
     }
 
     /** What the guest is looking at, as the {@code PAUSE_INTENT} explanation: reason plus named target. */
-    private record PauseExplanation(CoopMessages.PauseReason reason, String target) {
+    private record PauseExplanation(CoopMessages.PauseReason reason, String target, String place) {
         static PauseExplanation none() {
-            return new PauseExplanation(CoopMessages.PauseReason.NONE, "");
+            return new PauseExplanation(CoopMessages.PauseReason.NONE, "", "");
         }
     }
 
@@ -8203,6 +8377,9 @@ public class CoopNetPump implements EveryFrameScript {
      * throws must cost the explanation, never the pause itself. Order matches what the player would
      * say out loud — a fight first, then the conversation or market they have open, then the menu,
      * then the core tab.
+     *
+     * <p>R8.5 adds the location to every answer, including the ones with no reason: a screen the
+     * engine will not name still leaves "Артур · Al Gebbar" as the answer to "where is he".
      */
     private static PauseExplanation describeGuestPause() {
         try {
@@ -8217,34 +8394,89 @@ public class CoopNetPump implements EveryFrameScript {
             } catch (RuntimeException | LinkageError ignored) {
                 // No fleet to ask, or no battle: the dialog/menu/tab below is the answer instead.
             }
-            if (!opponent.isEmpty()) {
-                return new PauseExplanation(CoopMessages.PauseReason.COMBAT, opponent);
-            }
             com.fs.starfarer.api.campaign.InteractionDialogAPI dialog =
                     ui == null ? null : ui.getCurrentInteractionDialog();
+            com.fs.starfarer.api.campaign.econ.MarketAPI dockedMarket = null;
             if (dialog != null) {
                 com.fs.starfarer.api.campaign.SectorEntityToken target = dialog.getInteractionTarget();
-                com.fs.starfarer.api.campaign.econ.MarketAPI market =
-                        target == null ? null : target.getMarket();
+                dockedMarket = target == null ? null : target.getMarket();
+            }
+            String place = pausePlace(dockedMarket, sector.getPlayerFleet());
+            if (!opponent.isEmpty()) {
+                return new PauseExplanation(CoopMessages.PauseReason.COMBAT, opponent, place);
+            }
+            if (dialog != null) {
                 // A docked market dialog is a trade screen to the player, and saying "торговля со
                 // станцией «Jangala»" is more use than "диалог с «Jangala»".
-                if (market != null && market.getName() != null && !market.getName().trim().isEmpty()) {
-                    return new PauseExplanation(CoopMessages.PauseReason.TRADE, market.getName().trim());
+                if (dockedMarket != null && dockedMarket.getName() != null
+                        && !dockedMarket.getName().trim().isEmpty()) {
+                    return new PauseExplanation(CoopMessages.PauseReason.TRADE,
+                            dockedMarket.getName().trim(), place);
                 }
+                com.fs.starfarer.api.campaign.SectorEntityToken target = dialog.getInteractionTarget();
                 String name = target == null || target.getName() == null ? "" : target.getName().trim();
-                return new PauseExplanation(CoopMessages.PauseReason.DIALOG, name);
+                return new PauseExplanation(CoopMessages.PauseReason.DIALOG, name, place);
             }
             if (ui != null && ui.isShowingMenu()) {
-                return new PauseExplanation(CoopMessages.PauseReason.SCREEN, "MENU");
+                return new PauseExplanation(CoopMessages.PauseReason.SCREEN, "MENU", place);
             }
             com.fs.starfarer.api.campaign.CoreUITabId tab = ui == null ? null : ui.getCurrentCoreTab();
             if (tab != null) {
-                return new PauseExplanation(CoopMessages.PauseReason.SCREEN, tab.name());
+                return new PauseExplanation(CoopMessages.PauseReason.SCREEN, tab.name(), place);
+            }
+            // No reason the engine can name, but the place is still true and is the whole answer
+            // R8.5 asks for: "Пауза · клиент Артур · Al Gebbar".
+            if (!place.isEmpty()) {
+                return new PauseExplanation(CoopMessages.PauseReason.NONE, "", place);
             }
         } catch (RuntimeException | LinkageError ignored) {
             // A description that cannot be read is not a reason to lose the pause.
         }
         return PauseExplanation.none();
+    }
+
+    /**
+     * R8.5: the holder's location as a wire token. A docked market wins over the system, because
+     * "станция «Кумовская верфь»" is a better answer than the name of the system it orbits; then
+     * hyperspace, which is its own place; then the system name.
+     *
+     * <p>Returns {@code ""} when nothing readable is available, never a guessed name.
+     */
+    private static String pausePlace(com.fs.starfarer.api.campaign.econ.MarketAPI dockedMarket,
+                                     com.fs.starfarer.api.campaign.CampaignFleetAPI fleet) {
+        try {
+            if (dockedMarket != null && dockedMarket.getName() != null
+                    && !dockedMarket.getName().trim().isEmpty()) {
+                return CoopPausePlace.station(dockedMarket.getName().trim()).toWire();
+            }
+            com.fs.starfarer.api.campaign.LocationAPI location =
+                    fleet == null ? null : fleet.getContainingLocation();
+            if (location == null) {
+                return "";
+            }
+            if (location.isHyperspace()) {
+                return CoopPausePlace.hyperspace().toWire();
+            }
+            String name = location.getName();
+            return name == null || name.trim().isEmpty()
+                    ? "" : CoopPausePlace.system(name.trim()).toWire();
+        } catch (RuntimeException | LinkageError ignored) {
+            return "";
+        }
+    }
+
+    /**
+     * The local player's location token, for the host's own pause banner. The same capture as the
+     * guest side, minus the docked-market case: a host holding the pause manually or in combat has
+     * no interaction dialog to read a station from, and its system or hyperspace is the honest answer.
+     */
+    private static String localPausePlace() {
+        try {
+            SectorAPI sector = Global.getSector();
+            return sector == null ? "" : pausePlace(null, sector.getPlayerFleet());
+        } catch (RuntimeException | LinkageError ignored) {
+            return "";
+        }
     }
 
     /** The name of the fleet the local player is fighting, or {@code ""} when not in a battle. */
@@ -8350,17 +8582,20 @@ public class CoopNetPump implements EveryFrameScript {
         CoopMessages.PauseReason reason = CoopMessages.parsePauseReason(
                 payload.optionalString("reason", ""));
         String target = payload.optionalString("target", "");
+        // R8.5: optional location token; absent on every frame from a build that predates it.
+        String where = payload.optionalString("where", "");
         boolean applied = source == CoopMessages.PauseSource.SCREEN
                 ? pauseCoordinator.applyGuestScreenPauseIntent(
                         message.senderId(), paused, intentSeq,
                         // NONE is stored as no explanation at all: it is what an older peer's frame
                         // decodes to, and "NONE" would read as a reason in the HUD.
-                        reason == CoopMessages.PauseReason.NONE ? "" : reason.name(), target)
+                        reason == CoopMessages.PauseReason.NONE ? "" : reason.name(), target, where)
                 : pauseCoordinator.applyGuestKeyPauseToggle(message.senderId(), paused, intentSeq);
         if (applied) {
             CoopLog.info(CoopNetPump.class, "Coop guest pause intent applied source=" + source
                     + " paused=" + paused + " intentSeq=" + intentSeq
-                    + (reason == CoopMessages.PauseReason.NONE ? "" : " reason=" + reason + " target=" + target));
+                    + (reason == CoopMessages.PauseReason.NONE ? "" : " reason=" + reason + " target=" + target)
+                    + (where.isEmpty() ? "" : " where=" + where));
             // One feed line per CHANGE of who holds the pause and why — never one per message. Since
             // the guest repeats its screen level once a second, keying on the message would write a
             // line a second into the log; keying on the description writes one when the story changes.
@@ -8465,6 +8700,7 @@ public class CoopNetPump implements EveryFrameScript {
 
         CoopMessages.PauseReason reason;
         String target = "";
+        String where = "";
         switch (holder) {
             case CoopHudState.HOLDER_GUEST_SCREEN -> {
                 reason = CoopMessages.parsePauseReason(pauseCoordinator.guestScreenReason());
@@ -8473,12 +8709,22 @@ public class CoopNetPump implements EveryFrameScript {
                     reason = CoopMessages.PauseReason.SCREEN;
                 }
                 target = pauseCoordinator.guestScreenTarget();
+                where = pauseCoordinator.guestScreenPlace();
             }
             case CoopHudState.HOLDER_GUEST -> reason = CoopMessages.PauseReason.KEY;
-            case CoopHudState.HOLDER_COMBAT -> reason = CoopMessages.PauseReason.COMBAT;
+            case CoopHudState.HOLDER_COMBAT -> {
+                reason = CoopMessages.PauseReason.COMBAT;
+                where = localPausePlace();
+            }
             default -> reason = CoopMessages.PauseReason.NONE;
         }
-        return coop.ui.CoopSessionStatus.formatPauseBanner(author, reason, target, " · ");
+        if (where.isEmpty() && hostSide) {
+            // R8.5: the host's own manual pause has no dialog to read a station from, but the
+            // system it sits in is still the answer to "where is he".
+            where = localPausePlace();
+        }
+        return coop.ui.CoopSessionStatus.formatPauseBanner(author, reason, target,
+                CoopPausePlace.fromWire(where), " · ");
     }
 
     /**

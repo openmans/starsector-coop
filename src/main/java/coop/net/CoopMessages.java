@@ -474,7 +474,22 @@ public final class CoopMessages {
          * {@link coop.net.CoopSaveStatus}). A peer built before this type existed counts the frame as
          * invalid (one WARN, no disconnect), which the handshake's build pin makes acceptable.
          */
-        SAVE_STATUS
+        SAVE_STATUS,
+        /**
+         * R8.8, guest &rarr; host: "we are looking at different worlds, re-send your canonical
+         * &lt;component&gt;".
+         *
+         * <p>Body: {@code {"component":"colonies"}} (also {@code day}, {@code rep}, {@code npc}).
+         * The host answers through the ordinary snapshot channels for that component - a
+         * {@code COLONY_MGMT} per player-owned market, a {@code PLAYER_REP_SNAPSHOT}, a
+         * {@code TIME_SNAPSHOT}, an {@code NPC_FLEET_SET} - so no new repair vocabulary exists: the
+         * button asks the authority to say its state again, and the existing handlers do the rest.
+         *
+         * <p><b>Reliable and one-shot.</b> A press is a request nothing else re-derives, and losing
+         * it leaves the player staring at a divergence with a button that did nothing. A duplicate
+         * is harmless: the host simply re-sends the same canonical state.
+         */
+        CANONICAL_REQUEST
     }
 
     /**
@@ -545,7 +560,10 @@ public final class CoopMessages {
                   GUEST_SNAPSHOT_RESTORE, CHAT_MSG,
                   // One order, no repeat: if it is lost the partner keeps playing a campaign that
                   // has just been abandoned, which is exactly the divergence it exists to prevent.
-                  SESSION_LOAD -> true;
+                  SESSION_LOAD,
+                  // R8.8: one press, one request. Nothing re-derives "the player asked the host to
+                  // re-send its colonies", and a lost request leaves the button looking broken.
+                  CANONICAL_REQUEST -> true;
              case LOBBY_HELLO, LOBBY_CHALLENGE, LOBBY_ACCEPT, LOBBY_REJECT, LOBBY_STATUS,
                   HANDSHAKE_MANIFEST, HANDSHAKE_RESULT,
                   SEED_LOCK_REQUEST, SEED_LOCK_ACK, SEED_LOCK_REJECT,
@@ -1058,6 +1076,20 @@ public final class CoopMessages {
     public static Message pauseIntent(String sessionId, long seq, long sentAtMillis,
                                       PauseSource source, boolean paused, long intentSeq,
                                       PauseReason reason, String target) {
+        return pauseIntent(sessionId, seq, sentAtMillis, source, paused, intentSeq, reason, target, null);
+    }
+
+    /**
+     * R8.5: the same intent carrying the holder's location as the optional {@code where} field.
+     *
+     * <p>The value is a language-free token ({@code station:&lt;name&gt;}, {@code system:&lt;name&gt;},
+     * {@code hyperspace}) decoded by {@code CoopPausePlace}; the receiver's own locale decides the
+     * words. Appended after the reason/target pair and only when non-blank, so an older peer's frame
+     * - or a caller with no location - is byte-for-byte the shipped shape.
+     */
+    public static Message pauseIntent(String sessionId, long seq, long sentAtMillis,
+                                      PauseSource source, boolean paused, long intentSeq,
+                                      PauseReason reason, String target, String where) {
         Objects.requireNonNull(source, "source");
         StringBuilder body = new StringBuilder(96);
         body.append("{\"source\":\"").append(source.name()).append("\",")
@@ -1070,6 +1102,10 @@ public final class CoopMessages {
             if (!name.isEmpty()) {
                 body.append(",\"target\":\"").append(escapeJson(name)).append('"');
             }
+        }
+        String place = where == null ? "" : where.trim();
+        if (!place.isEmpty()) {
+            body.append(",\"where\":\"").append(escapeJson(place)).append('"');
         }
         body.append('}');
         return new Message(Type.PAUSE_INTENT, requireText(sessionId, "sessionId"), seq, sentAtMillis,
@@ -3386,6 +3422,28 @@ public final class CoopMessages {
                 payload.requiredString("rep"),
                 payload.requiredString("npc"));
         return new WorldFingerprint(fingerprint, payload.optionalString("systemId", ""));
+    }
+
+    /**
+     * R8.8: guest &rarr; host, "re-send your canonical state for this component". See
+     * {@link Type#CANONICAL_REQUEST}.
+     */
+    public static Message canonicalRequest(String sessionId, long seq, long sentAtMillis,
+                                           String component) {
+        return new Message(Type.CANONICAL_REQUEST, requireText(sessionId, "sessionId"), seq,
+                sentAtMillis, "{\"component\":\""
+                        + escapeJson(requireText(component, "component")) + "\"}");
+    }
+
+    /** Decoded {@link Type#CANONICAL_REQUEST}. The component is validated by the pump, not here. */
+    public record CanonicalRequest(String component) {
+        public CanonicalRequest {
+            component = component == null ? "" : component.trim();
+        }
+    }
+
+    public static CanonicalRequest parseCanonicalRequest(Message message) {
+        return new CanonicalRequest(payload(message).optionalString("component", ""));
     }
 
     /**

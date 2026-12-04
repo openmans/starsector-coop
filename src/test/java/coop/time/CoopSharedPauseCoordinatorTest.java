@@ -428,6 +428,43 @@ class CoopSharedPauseCoordinatorTest {
     }
 
     @Test
+    void theLocationRidesTheScreenIntentAndDiesWithIt() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+
+        assertTrue(coordinator.applyGuestScreenPauseIntent("guest-1", true, 1L,
+                "SCREEN", "FLEET", "system:Al Gebbar"));
+        assertEquals("system:Al Gebbar", coordinator.guestScreenPlace());
+
+        // A later heartbeat at a station moves the place with the reason, not independently of it.
+        assertTrue(coordinator.applyGuestScreenPauseIntent("guest-1", true, 2L,
+                "TRADE", "Kumovskaya Verf", "station:Kumovskaya Verf"));
+        assertEquals("station:Kumovskaya Verf", coordinator.guestScreenPlace());
+        assertEquals("TRADE", coordinator.guestScreenReason());
+
+        // An older peer's frame carries no place; it must clear the previous one rather than leave a
+        // stale system attached to a new pause.
+        assertTrue(coordinator.applyGuestScreenPauseIntent("guest-1", true, 3L, "KEY", ""));
+        assertEquals("", coordinator.guestScreenPlace());
+
+        assertTrue(coordinator.applyGuestScreenPauseIntent("guest-1", true, 4L,
+                "KEY", "", "hyperspace"));
+        assertEquals("hyperspace", coordinator.guestScreenPlace());
+        assertTrue(coordinator.applyGuestScreenPauseIntent("guest-1", false, 5L,
+                "KEY", "", "hyperspace"));
+        assertEquals("", coordinator.guestScreenPlace(), "the place dies with the pause");
+    }
+
+    @Test
+    void forceClearingOneGuestAlsoClearsItsPlace() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.applyGuestScreenPauseIntent("guest-1", true, 1L,
+                "SCREEN", "FLEET", "system:Corvus");
+        coordinator.forceClearGuestScreenPauseIntent("guest-1");
+        assertEquals("", coordinator.guestScreenPlace());
+        assertFalse(coordinator.guestScreenPauseIntent());
+    }
+
+    @Test
     void theAbandonedPauseDecisionNeedsBothTheScreenHoldAndTheSilence() {
         assertFalse(CoopSharedPauseCoordinator.shouldReleaseAbandonedScreenPause(false, 60_000L),
                 "nobody is on a screen, so there is nothing to release");

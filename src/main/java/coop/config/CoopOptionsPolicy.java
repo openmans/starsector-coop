@@ -51,14 +51,24 @@ import java.util.function.Supplier;
  * {@code false} while the guest is reading the map does not yank the pause out from under it. The
  * guest's pump advances that boundary only when no screen is open.
  *
- * <h2>Inert keys</h2>
+ * <h2>Where every policy key is read</h2>
  *
- * <p>Four policy keys have no consumer in this build - {@code coop.lootSplit},
- * {@code coop.incomeSplit}, {@code coop.allowMidSessionJoin} and {@code coop.allowGuestPause}. They are stored, synced and displayed so the page and the file
- * are a complete reference, and the owning phase (22/24/25/27) wires the consumer when it builds.
- * {@code coop.maxGuests} and {@code coop.reconnectGraceSeconds} are a different kind of inert: they
- * are read at launch by {@code CoopNetStartupConfig}, before any campaign policy exists, and
- * deliberately stay there (see the milestone 2 notes in the plan).
+ * <p>Every policy key has a consumer in this build; none is inert. The four this comment used to
+ * call inert are wired where the mechanism that owns them lives:
+ * {@code coop.lootSplit} in {@code CoopNetPump.lootSharesFor} (battle loot, through
+ * {@code CoopRewardSplitter}), {@code coop.incomeSplit} in
+ * {@code CoopCampaignReplicator.onColonyMonthEnd} (monthly colony income),
+ * {@code coop.allowMidSessionJoin} in {@code CoopNetPump}'s lobby gate, and
+ * {@code coop.allowGuestPause} in {@code CoopSharedPauseCoordinator}'s manual-pause path.
+ * {@code CoopOptionsView.INERT_KEYS} is empty for the same reason: the page has no row that does
+ * nothing.
+ *
+ * <p>{@code coop.maxGuests} and {@code coop.reconnectGraceSeconds} are a different case, and still
+ * a real one: they are read at launch by {@code CoopNetStartupConfig}, before any campaign policy
+ * exists. They are stored, synced and displayed so both players can see what the session was
+ * configured with, but the value in force is each install's launch setting (see
+ * {@code CoopOptionsView.LAUNCH_READ_POLICY_KEYS}). That is a documented limitation, not an
+ * unwired consumer.
  *
  * <h2>Failure policy</h2>
  *

@@ -25,13 +25,13 @@ import java.util.List;
 public final class CoopSessionHelp {
 
     /**
-     * The roadmap's floor and ceiling for this list. Held here rather than in a test so the page and
-     * the test agree on what "short" means; a growing list is a decision, not an accident. Thirteen
-     * since R8.4 added the copy-report button — the one control a player is told to press before
-     * asking for help.
+     * <p>The roadmap's floor and ceiling for this list. Held here rather than in a test so the page and
+     * the test agree on what "short" means; a growing list is a decision, not an accident. Fourteen
+     * since R4's help line for the Coop Session page itself joined R8.4's copy-report button — the
+     * page a player is told to open before asking for help now explains itself.
      */
     public static final int MIN_ITEMS = 8;
-    public static final int MAX_ITEMS = 13;
+    public static final int MAX_ITEMS = 14;
 
     private CoopSessionHelp() {
     }
@@ -59,8 +59,11 @@ public final class CoopSessionHelp {
     public static List<String> items() {
         return List.of(
                 CoopUiLang.tr(
-                        "F7 - host / join: opens the co-op host-or-join lobby; F8 - chat: Enter sends, Esc closes.",
-                        "F7 - хост / подключение: лобби \"хост или подключиться\"; F8 - чат: Enter отправляет, Esc закрывает."),
+                        "F7 - host / join: the title screen's green CO-OP button or F7 in a campaign opens the host-or-join lobby; F8 - chat: Enter sends, Esc closes.",
+                        "F7 - хост / подключение: зелёная кнопка CO-OP на титуле или F7 в кампании открывает лобби \"хост или подключиться\"; F8 - чат: Enter отправляет, Esc закрывает."),
+                CoopUiLang.tr(
+                        "Coop Session (Intel, Coop tag): this page - role, link, partner, pause release, partner rights, desync repair, Copy Report and Help.",
+                        "Coop Session (Intel, вкладка Coop): эта страница - роль, связь, напарник, снятие паузы, права напарника, починка десинка, «Скопировать отчёт» и «Помощь»."),
                 CoopUiLang.tr(
                         "F9 - partner's fleet: the game's own ship cards for the other player (hull, weapons, mods, CR); no trade, no battle.",
                         "F9 - флот напарника: родные карточки кораблей второго игрока (корпус, оружие, моды, CR); без торговли и боя."),

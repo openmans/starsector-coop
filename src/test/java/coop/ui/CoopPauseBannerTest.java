@@ -131,4 +131,66 @@ class CoopPauseBannerTest {
         assertEquals("Пауза | хост | экран флота", banner);
         assertTrue(banner.indexOf('·') < 0, "no middle dot in the fallback form");
     }
+
+    // ---- R8.5: the location segment -------------------------------------------------------------
+
+    @Test
+    void aSystemIsNamedBetweenTheHolderAndTheReason() {
+        CoopUiLang.setRussian(true);
+        assertEquals("Пауза · клиент Артур · Al Gebbar · экран флота",
+                CoopSessionStatus.formatPauseBanner("клиент Артур",
+                        CoopMessages.PauseReason.SCREEN, "FLEET",
+                        CoopPausePlace.system("Al Gebbar"), DOT));
+
+        CoopUiLang.setRussian(false);
+        assertEquals("Paused · guest Artur · Al Gebbar · fleet screen",
+                CoopSessionStatus.formatPauseBanner("guest Artur",
+                        CoopMessages.PauseReason.SCREEN, "FLEET",
+                        CoopPausePlace.system("Al Gebbar"), DOT));
+    }
+
+    @Test
+    void aStationAtATradePauseIsTheWholeAnswerAndIsNotRepeated() {
+        CoopUiLang.setRussian(true);
+        assertEquals("Пауза · клиент Артур · станция «Кумовская верфь»",
+                CoopSessionStatus.formatPauseBanner("клиент Артур",
+                        CoopMessages.PauseReason.TRADE, "Кумовская верфь",
+                        CoopPausePlace.station("Кумовская верфь"), DOT));
+
+        CoopUiLang.setRussian(false);
+        assertEquals("Paused · guest Artur · station \"Kumovskaya Verf\"",
+                CoopSessionStatus.formatPauseBanner("guest Artur",
+                        CoopMessages.PauseReason.TRADE, "Kumovskaya Verf",
+                        CoopPausePlace.station("Kumovskaya Verf"), DOT));
+    }
+
+    @Test
+    void hyperspaceIsItsOwnPlaceAndKeepsTheReason() {
+        CoopUiLang.setRussian(true);
+        assertEquals("Пауза · клиент Артур · гиперпространство · ручная пауза",
+                CoopSessionStatus.formatPauseBanner("клиент Артур",
+                        CoopMessages.PauseReason.KEY, "",
+                        CoopPausePlace.hyperspace(), DOT));
+    }
+
+    @Test
+    void aLocationWithNoReasonStillAnswersWhereHeIs() {
+        assertEquals("Пауза · клиент Артур · Al Gebbar",
+                CoopSessionStatus.formatPauseBanner("клиент Артур",
+                        CoopMessages.PauseReason.NONE, "",
+                        CoopPausePlace.system("Al Gebbar"), DOT));
+    }
+
+    @Test
+    void anUnknownPlaceChangesNothingAboutTheOldShapes() {
+        CoopUiLang.setRussian(true);
+        assertEquals("Пауза · клиент Артур · экран флота",
+                CoopSessionStatus.formatPauseBanner("клиент Артур",
+                        CoopMessages.PauseReason.SCREEN, "FLEET",
+                        CoopPausePlace.unknown(), DOT));
+        assertEquals(CoopSessionStatus.formatPauseBanner("клиент Артур",
+                        CoopMessages.PauseReason.SCREEN, "FLEET", DOT),
+                CoopSessionStatus.formatPauseBanner("клиент Артур",
+                        CoopMessages.PauseReason.SCREEN, "FLEET", CoopPausePlace.unknown(), DOT));
+    }
 }

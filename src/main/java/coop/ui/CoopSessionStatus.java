@@ -76,11 +76,13 @@ public record CoopSessionStatus(boolean active,
      *
      * <p>Shapes (RU / EN):
      * <pre>
-     * Пауза · клиент Артур · бой с «Пиратский крейсер»     Paused · guest Artur · fighting "Pirate Cruiser"
-     * Пауза · клиент Артур · торговля со станцией «X»      Paused · guest Artur · trade at "X"
-     * Пауза · клиент Артур · экран флота                   Paused · guest Artur · fleet screen
-     * Пауза · хост · ручная пауза                          Paused · host · manual pause
-     * Пауза · хост                                          Paused · host
+     * Пауза · клиент Артур · Al Gebbar · бой с «Пиратский крейсер»     Paused · guest Artur · Al Gebbar · fighting "Pirate Cruiser"
+     * Пауза · клиент Артур · станция «Кумовская верфь»                 Paused · guest Artur · station "Kumovskaya Verf"
+     * Пауза · клиент Артур · гиперпространство · экран флота           Paused · guest Artur · hyperspace · fleet screen
+     * Пауза · клиент Артур · торговля со станцией «X»                  Paused · guest Artur · trade at "X"
+     * Пауза · клиент Артур · экран флота                               Paused · guest Artur · fleet screen
+     * Пауза · хост · ручная пауза                                      Paused · host · manual pause
+     * Пауза · хост                                                     Paused · host
      * </pre>
      *
      * @param authorLabel the already-localized holder ("хост", "клиент Артур"); blank means nobody
@@ -94,6 +96,23 @@ public record CoopSessionStatus(boolean active,
      */
     public static String formatPauseBanner(String authorLabel, CoopMessages.PauseReason reason,
                                            String target, String separator) {
+        return formatPauseBanner(authorLabel, reason, target, null, separator);
+    }
+
+    /**
+     * The same banner with R8.5's location segment: {@code Пауза · клиент Артур · Al Gebbar · экран
+     * флота}. The place follows the holder and precedes the reason, so the four shapes above read as
+     * one sentence.
+     *
+     * <p>When the place already names the reason's target - a trade pause at
+     * {@code Jangala} carries both {@code station:Jangala} and {@code target=Jangala} - the reason
+     * phrase is dropped rather than repeated. The station is the answer; "торговля со станцией
+     * «Jangala»" after it would be the same words twice.
+     *
+     * @param place the location read on the holder's side, or null/unknown for none
+     */
+    public static String formatPauseBanner(String authorLabel, CoopMessages.PauseReason reason,
+                                           String target, CoopPausePlace place, String separator) {
         String author = authorLabel == null ? "" : authorLabel.trim();
         CoopMessages.PauseReason why = reason == null ? CoopMessages.PauseReason.NONE : reason;
         if (author.isEmpty() && why == CoopMessages.PauseReason.NONE) {
@@ -108,7 +127,13 @@ public record CoopSessionStatus(boolean active,
         if (!author.isEmpty()) {
             line.append(sep).append(author);
         }
-        String phrase = pausePhrase(why, name);
+        CoopPausePlace where = place == null ? CoopPausePlace.unknown() : place;
+        if (where.known()) {
+            line.append(sep).append(where.label());
+        }
+        boolean repeatedByPlace = where.namesSameAs(name)
+                && (why == CoopMessages.PauseReason.TRADE || why == CoopMessages.PauseReason.DIALOG);
+        String phrase = repeatedByPlace ? "" : pausePhrase(why, name);
         if (!phrase.isEmpty()) {
             line.append(sep).append(phrase);
         }
