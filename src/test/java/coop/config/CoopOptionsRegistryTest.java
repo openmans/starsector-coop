@@ -107,7 +107,10 @@ class CoopOptionsRegistryTest {
                 // game reads neither.
                 "coop.launcher.bridgeEnabled",
                 "coop.launcher.bridgePort",
-                "coop.launcher.modJarDigests"), dOnly);
+                "coop.launcher.modJarDigests",
+                // R2 auto-update: a launcher preference, stored in the same file because the
+                // launcher has no other channel. The game never reads it.
+                "coop.autoUpdate"), dOnly);
     }
 
     /**

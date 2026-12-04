@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.stream.Stream;
 
@@ -36,7 +37,9 @@ public final class CoopModJarDigester {
         }
         List<Path> jarPaths = new ArrayList<>();
         try (Stream<Path> modDirs = Files.list(modsDir)) {
-            modDirs.filter(Files::isDirectory).forEach(modDir -> {
+            modDirs.filter(Files::isDirectory)
+                    .filter(dir -> !isUpdateSideFolder(dir.getFileName().toString()))
+                    .forEach(modDir -> {
                 Path jarsDir = modDir.resolve("jars");
                 if (Files.isDirectory(jarsDir)) {
                     try (Stream<Path> jars = Files.list(jarsDir)) {
@@ -74,6 +77,21 @@ public final class CoopModJarDigester {
 
     private static String normalizeRelative(Path modsDir, Path jar) {
         return modsDir.relativize(jar).toString().replace('\\', '/');
+    }
+
+    /**
+     * True for the launcher's own update folders - {@code coop.new} and {@code coop.bak-<version>}.
+     * Neither is a mod the game loads, so including their jars would make the handshake compare
+     * files that are not part of anyone's install (and differ between players who updated at
+     * different times).
+     */
+    static boolean isUpdateSideFolder(String folderName) {
+        if (folderName == null) {
+            return false;
+        }
+        String lower = folderName.toLowerCase(Locale.ROOT);
+        return lower.endsWith(CoopUpdatePlan.STAGING_SUFFIX)
+                || lower.contains(CoopUpdatePlan.BACKUP_PREFIX);
     }
 
     static String sha256File(Path file) throws IOException {

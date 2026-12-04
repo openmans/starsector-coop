@@ -68,7 +68,8 @@ final class CoopLauncherI18n {
 
         // Update banner
         put("Update available", "Доступно обновление");
-        put("Update now", "Обновить");
+        put("Update now", "Обновить сейчас");
+        put("Update on exit", "Установить при выходе");
         put("Later", "Позже");
 
         // Install / Update mode
@@ -95,6 +96,8 @@ final class CoopLauncherI18n {
                 "Автопрокрутка приостановлена — нажмите, чтобы вернуться к новым строкам.");
         put("Also update the game's Russian translation",
                 "Также обновлять русский перевод игры");
+        put("Install updates automatically after the game exits",
+                "Ставить обновления автоматически после выхода из игры");
         put("Host & Join are inside the game (green CO-OP button & F7).",
                 "Хост и подключение внутри игры (зелёная кнопка CO-OP и F7).");
         put("Press Play in Starsector's launcher, then use the green CO-OP button.",

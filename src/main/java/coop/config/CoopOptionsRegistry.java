@@ -306,6 +306,12 @@ public final class CoopOptionsRegistry {
     public static final String LAUNCHER_BRIDGE_PORT = "coop.launcher.bridgePort";
     /** Launcher-computed SHA-256 digests of mod JAR binaries (computed outside Starsector's sandbox). */
     public static final String LAUNCHER_MOD_JAR_DIGESTS = "coop.launcher.modJarDigests";
+    /**
+     * Launcher only: download a newer release in the background and swap it into {@code mods/coop}
+     * when the game exits, keeping the previous folder as {@code coop.bak-<version>}. The game
+     * never reads this key; it exists here so the launcher's settings file has no unknown entry.
+     */
+    public static final String AUTO_UPDATE = "coop.autoUpdate";
     /** Optional AES-256-GCM transport encryption mode (off | aes-gcm). */
     public static final String ENCRYPTION = "coop.encryption";
     /** Optional relay server address (host:port) for CGNAT traversal. */
@@ -534,6 +540,13 @@ public final class CoopOptionsRegistry {
         options.add(dOnly(LAUNCHER_MOD_JAR_DIGESTS, Type.STRING, "", "Handshake",
                 "next launch", ApplyBoundary.NEXT_CONNECTION,
                 "Launcher-computed SHA-256 digests of mod JAR binaries, verified during handshake."));
+        options.add(dOnly(AUTO_UPDATE, Type.BOOL, "false", "R2",
+                "next launcher update check", ApplyBoundary.NEXT_CONNECTION,
+                "Launcher only. Download a newer release in the background and swap it into"
+                        + " mods/coop when Starsector exits, keeping the previous folder as"
+                        + " coop.bak-<version>. Off by default: an automatic swap can leave one"
+                        + " player on a build their partner cannot join, so it has to be chosen."
+                        + " The game ignores this key."));
         options.add(dOnly(DEBUG_WIRETAP, Type.BOOL, "false", "Phase 20.1",
                 "immediately", ApplyBoundary.IMMEDIATE,
                 "Datagram wiretap: per-type size histograms against the 1200 B WAN budget."));

@@ -100,6 +100,9 @@ class CoopLauncherLayoutTest {
             assertNotNull(find(frame, "modVersion"), "Separate mod version label must be present");
             assertNotNull(find(frame, "launchButton"), "Launch button must be visible");
             assertNotNull(find(frame, "installRussianBox"), "Optional Russian translation checkbox must be present");
+            assertNotNull(find(frame, "autoUpdateBox"), "Auto-update switch must be present");
+            assertFalse(field("autoUpdateBox", JCheckBox.class).isSelected(),
+                    "Auto-update is off by default: an automatic swap must be chosen");
             assertNull(find(frame, "hostSegment"), "Host tab must not clutter the minimal external launcher");
             assertNull(find(frame, "guestSegment"), "Join tab must not clutter the minimal external launcher");
 
@@ -197,6 +200,10 @@ class CoopLauncherLayoutTest {
             assertTrue(banner.isVisible(), "Update banner must appear when an update is available");
             assertTrue(bannerLabel.getText().contains("0.2.6"), bannerLabel.getText());
             assertEquals("Update available", field("updateChip", JButton.class).getText());
+            assertEquals("Update now", field("updateNowButton", JButton.class).getText(),
+                    "The banner carries the one-button update");
+            assertEquals("Update on exit", field("updateOnExitButton", JButton.class).getText(),
+                    "And the option to queue the same download for the end of the session");
 
             app.applyUpdateOutcome(
                     new CoopUpdateCheck.Outcome(CoopUpdateCheck.Kind.UP_TO_DATE, "0.2.5",
