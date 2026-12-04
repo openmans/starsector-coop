@@ -504,6 +504,10 @@ public final class CoopOptionsStore {
      * {@code coop.sectorAge}, and {@code coop.expectedCampaignId}) into
      * {@code saves/common/coop_options.json.data} so Title Screen Host/Join works identically to
      * the external desktop launcher.
+     *
+     * <p>{@code coop.maxGuests} is accepted here although it is registry tier POLICY: the capacity
+     * of the session being launched is a launch key, and the in-game Host tab's Guests button is
+     * one of the two places a player sets it. Every other policy key is still refused.
      */
     public boolean writeSessionLaunchSettings(Map<String, String> values) {
         if (values == null || values.isEmpty()) {
@@ -513,7 +517,12 @@ public final class CoopOptionsStore {
         for (Map.Entry<String, String> entry : values.entrySet()) {
             String key = entry.getKey();
             CoopOptionsRegistry.Option option = CoopOptionsRegistry.require(key);
-            if (option.tier() == CoopOptionsRegistry.Tier.POLICY) {
+            // coop.maxGuests is registry tier POLICY because the host's campaign owns the value a
+            // running session uses, but capacity is fixed when the socket opens: the launcher is
+            // where a player sets "this session seats two more people", and the in-game window has
+            // to be able to persist it for the next launch. Every other policy key stays refused.
+            if (option.tier() == CoopOptionsRegistry.Tier.POLICY
+                    && !CoopOptionsRegistry.MAX_GUESTS.equals(key)) {
                 continue;
             }
             if (option.dOnly()

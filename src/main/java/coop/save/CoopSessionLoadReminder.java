@@ -48,6 +48,8 @@ public final class CoopSessionLoadReminder {
     private String saveLabel = "";
     private long nextNudgeAtMillis;
     private int nudgesSent;
+    /** True once the nudge budget ran out with the guest still not loading. */
+    private boolean timedOut;
 
     /** Arms (or re-arms, replacing the previous campaign) the nudge for one SESSION_LOAD. */
     public void arm(String campaignId, String saveLabel, long now) {
@@ -56,6 +58,7 @@ public final class CoopSessionLoadReminder {
         this.armed = !this.campaignId.isEmpty();
         this.nextNudgeAtMillis = now + DELAY_MILLIS;
         this.nudgesSent = 0;
+        this.timedOut = false;
     }
 
     /** Forgets the nudge, e.g. when the session it belongs to ends. Safe to call when not armed. */
@@ -65,10 +68,21 @@ public final class CoopSessionLoadReminder {
         saveLabel = "";
         nextNudgeAtMillis = 0L;
         nudgesSent = 0;
+        timedOut = false;
     }
 
     public boolean armed() {
         return armed;
+    }
+
+    /**
+     * True when the guest was nudged {@link #MAX_NUDGES} times and still did not load. This is the
+     * SESSION_LOAD timeout: the session is over, the last line stays in the feed and the intel log,
+     * and nothing more will be said. It is not the same as "not armed" - a cleared reminder never
+     * timed out.
+     */
+    public boolean timedOut() {
+        return timedOut;
     }
 
     /** The campaign this nudge is about, or {@code ""} when not armed. */
@@ -94,6 +108,7 @@ public final class CoopSessionLoadReminder {
         if (nudgesSent >= MAX_NUDGES) {
             // The last nudge this SESSION_LOAD gets; the line stays in the feed and the intel log.
             armed = false;
+            timedOut = true;
         }
         nextNudgeAtMillis = now + REPEAT_MILLIS;
         return CoopSaveLoadSync.reminderText(campaignId, saveLabel);

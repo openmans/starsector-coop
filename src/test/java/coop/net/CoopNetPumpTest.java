@@ -5635,6 +5635,113 @@ class CoopNetPumpTest {
         }
     }
 
+    /**
+     * R2: the host is the one that announces a load, and it does so on the socket that is still
+     * open (the load itself tears the session down). Nothing tested this send before.
+     */
+    @Test
+    void theHostAnnouncesTheCampaignItLoadedBeforeTheSessionTearsDown() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        AtomicLong now = new AtomicLong(400_000L);
+        CoopNetPump pump = activeHostPump(service, now::get);
+        pump.advance(0f);
+
+        pump.notifyHostLoadedCampaign("camp-abc-123", "Kaz Alba", "save_Host_9");
+
+        CoopMessages.Message load = service.sent.stream()
+                .filter(message -> message.type() == CoopMessages.Type.SESSION_LOAD)
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("the host never sent SESSION_LOAD: "
+                        + service.sent));
+        CoopMessages.SessionLoad parsed = CoopMessages.parseSessionLoad(load);
+        assertEquals("camp-abc-123", parsed.campaignId());
+        assertEquals("Kaz Alba", parsed.characterName());
+        assertEquals("save_Host_9", parsed.saveDirName());
+        assertTrue(service.flushed.stream()
+                        .anyMatch(message -> message.type() == CoopMessages.Type.SESSION_LOAD),
+                "the notice has to leave the socket before shutdown, not sit in the queue");
+    }
+
+    /**
+     * The same call on a guest, or with no campaign id, is a no-op: a guest has no campaign to tell
+     * the host about, and an empty id is not a campaign.
+     */
+    @Test
+    void onlyAHostWithACampaignIdAnnouncesALoad() {
+        RecordingNetService guestService = new RecordingNetService(CoopConnectionRole.GUEST);
+        CoopNetPump guestPump = activeGuestPump(guestService, () -> 400_000L);
+        guestPump.advance(0f);
+        guestPump.notifyHostLoadedCampaign("camp-abc-123", "Kaz Alba", "save_Host_9");
+        assertTrue(guestService.sent.stream()
+                        .noneMatch(message -> message.type() == CoopMessages.Type.SESSION_LOAD),
+                "a guest has no loaded campaign to announce");
+
+        RecordingNetService hostService = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopNetPump hostPump = activeHostPump(hostService, () -> 400_000L);
+        hostPump.advance(0f);
+        hostPump.notifyHostLoadedCampaign("", "Kaz Alba", "save_Host_9");
+        assertTrue(hostService.sent.stream()
+                        .noneMatch(message -> message.type() == CoopMessages.Type.SESSION_LOAD),
+                "a blank campaign id is not an announcement");
+    }
+
+    /**
+     * R2: the timeout half of SESSION_LOAD. A guest that was told which campaign to load and still
+     * has not loaded gets the line in the feed after the delay, three times at most, and then the
+     * reminder times out instead of nagging for the rest of the session.
+     */
+    @Test
+    void aSessionLoadNudgesTheFeedAndTimesOutWhenTheGuestNeverLoads() {
+        coop.save.CoopSaveLoadSync.setRowSourceForTests(() -> List.of(
+                new coop.save.CoopSaveIndexSchema.Row("camp-abc-123", "save_Kaz_1", "Kaz Alba", 7,
+                        1_000L, "Cycle 206, Kerenth 12", 100L, null, "HOST", "MN-42", "small", "young")));
+        try {
+            RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
+            AtomicLong now = new AtomicLong(400_000L);
+            CoopNetPump pump = activeGuestPump(service, now::get);
+            pump.advance(0f);
+
+            service.inbound.add(CoopMessages.sessionLoad("session-a", 1L, now.get(),
+                    "camp-abc-123", "Kaz Alba", "save_Host_9"));
+            pump.advance(0f);
+            assertTrue(sessionLoadEvents(pump).isEmpty(),
+                    "nothing is posted on the frame SESSION_LOAD arrives");
+            assertTrue(pump.sessionLoadReminderForTests().armed());
+
+            // The guest is still in its old campaign one millisecond before the delay is up.
+            now.addAndGet(coop.save.CoopSessionLoadReminder.DELAY_MILLIS - 1L);
+            pump.advance(0f);
+            assertTrue(sessionLoadEvents(pump).isEmpty(), "the player gets the delay to load");
+
+            for (int i = 1; i <= coop.save.CoopSessionLoadReminder.MAX_NUDGES; i++) {
+                now.addAndGet(coop.save.CoopSessionLoadReminder.REPEAT_MILLIS);
+                pump.advance(0f);
+                assertEquals(i, sessionLoadEvents(pump).size(),
+                        "nudge " + i + " reaches the feed on its own frame");
+            }
+
+            assertTrue(pump.sessionLoadReminderForTests().timedOut(),
+                    "after the last nudge the reminder is a timeout, not an armed nudge");
+            assertFalse(pump.sessionLoadReminderForTests().armed());
+
+            now.addAndGet(coop.save.CoopSessionLoadReminder.REPEAT_MILLIS * 10L);
+            pump.advance(0f);
+            assertEquals(coop.save.CoopSessionLoadReminder.MAX_NUDGES, sessionLoadEvents(pump).size(),
+                    "a timed-out SESSION_LOAD never posts again");
+        } finally {
+            coop.save.CoopSaveLoadSync.setRowSourceForTests(null);
+        }
+    }
+
+    /** Feed events the SESSION_LOAD reminder posted, oldest first. */
+    private static java.util.List<coop.ui.CoopSessionIntelFeed.BridgeEvent> sessionLoadEvents(
+            CoopNetPump pump) {
+        return pump.intelFeedForBridge().bridgeEvents(coop.ui.CoopSessionIntelFeed.MAX_BRIDGE_EVENTS)
+                .stream()
+                .filter(event -> "sessionLoad".equals(event.kind()))
+                .toList();
+    }
+
     private static CoopNetPump activeHostPump(RecordingNetService service, java.util.function.LongSupplier clock) {
         CoopSessionState session = new CoopSessionState(
                 new SequencedIds("lobby-a", "host-player", "session-a", "session-b"));

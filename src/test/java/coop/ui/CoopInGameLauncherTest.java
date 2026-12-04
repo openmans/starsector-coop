@@ -21,6 +21,7 @@ class CoopInGameLauncherTest {
     void clearSeedProp() {
         System.clearProperty(CoopOptionsRegistry.NEW_GAME_SEED);
         System.clearProperty(CoopOptionsRegistry.ADOPT_CAMPAIGN_ID);
+        System.clearProperty(CoopOptionsRegistry.MAX_GUESTS);
         CoopUiLang.resetForTests();
     }
 
@@ -315,6 +316,13 @@ class CoopInGameLauncherTest {
     private static final class InMemoryJsonSource implements CoopOptionsStore.JsonSource {
         private JSONObject common;
 
+        InMemoryJsonSource() {
+        }
+
+        InMemoryJsonSource(JSONObject initial) {
+            this.common = initial;
+        }
+
         @Override
         public JSONObject shipped() {
             return null;
@@ -330,5 +338,141 @@ class CoopInGameLauncherTest {
             this.common = json;
             return true;
         }
+    }
+
+    /**
+     * R2: an empty nickname is "User" on both sides. It used to be the role literal, so a host with
+     * no name showed up as "Хост" and its partner as "Гость" - two different placeholder words for
+     * the same absence, and neither of them the default the docs promise.
+     */
+    @Test
+    void anEmptyNicknameIsUserForBothTheHostAndTheGuest() {
+        CoopInGameLauncherSession host = new CoopInGameLauncherSession();
+        host.setPlayerName("");
+        assertEquals("User", host.lobbyName());
+        assertEquals(CoopInGameLauncherSession.DEFAULT_PLAYER_NAME, "User");
+
+        CoopInGameLauncherSession guest = new CoopInGameLauncherSession();
+        guest.setPlayerName("   ");
+        assertEquals("User", guest.lobbyName());
+
+        host.setPlayerName("Артур");
+        assertEquals("Артур", host.lobbyName());
+    }
+
+    /** The name reaches the roster, not just the accessor: the host's own row is the lobby name. */
+    @Test
+    void theHostLobbySeatsTheConfiguredNameAndNotARoleLiteral() throws Exception {
+        int freePort;
+        try (java.net.ServerSocket probe = new java.net.ServerSocket(0)) {
+            freePort = probe.getLocalPort();
+        }
+        CoopInGameLauncherSession session = new CoopInGameLauncherSession();
+        session.setPlayerName("");
+        session.setHostPort(String.valueOf(freePort));
+        session.setHostSeed("MN-3333333");
+        try {
+            assertTrue(session.openHostLobby(null));
+            assertEquals("User", session.preGameLobby().members().get(0).name());
+        } finally {
+            session.leavePreGameLobby();
+        }
+    }
+
+    /**
+     * R2: a guest that arrives at a full lobby is told so in words. Before this the host closed the
+     * socket silently and the guest's status said "Host closed the lobby" - indistinguishable from
+     * a crash.
+     */
+    @Test
+    void aFullLobbyTellsTheRefusedGuestInWords() throws Exception {
+        String previous = System.getProperty(CoopOptionsRegistry.MAX_GUESTS);
+        System.setProperty(CoopOptionsRegistry.MAX_GUESTS, "1");
+        int freePort;
+        try (java.net.ServerSocket probe = new java.net.ServerSocket(0)) {
+            freePort = probe.getLocalPort();
+        }
+        CoopInGameLauncherSession host = new CoopInGameLauncherSession();
+        CoopInGameLauncherSession first = new CoopInGameLauncherSession();
+        CoopInGameLauncherSession second = new CoopInGameLauncherSession();
+        host.setRussian(false);
+        try {
+            host.setPlayerName("Host");
+            host.setHostPort(String.valueOf(freePort));
+            host.setHostSeed("MN-4444444");
+            host.setLobbyPortMapperFactoryForTests((port, enabled) ->
+                    CoopPortMapper.start(port, false, System::currentTimeMillis));
+            assertTrue(host.openHostLobby(null));
+
+            first.setPlayerName("First");
+            first.setGuestHost("127.0.0.1");
+            first.setGuestPort(String.valueOf(freePort));
+            assertTrue(first.joinHostLobby(null));
+
+            second.setPlayerName("Second");
+            second.setGuestHost("127.0.0.1");
+            second.setGuestPort(String.valueOf(freePort));
+            assertTrue(second.joinHostLobby(null));
+
+            for (int i = 0; i < 40; i++) {
+                host.tickPreGameLobby(null);
+                first.tickPreGameLobby(null);
+                second.tickPreGameLobby(null);
+                if (second.statusText().toLowerCase().contains("full")) {
+                    break;
+                }
+                Thread.sleep(10);
+            }
+
+            assertTrue(second.statusText().toLowerCase().contains("full"),
+                    "the refused guest must read why, not 'Host closed the lobby': "
+                            + second.statusText());
+            assertTrue(second.statusText().contains("1"),
+                    "the line names the capacity that was reached: " + second.statusText());
+        } finally {
+            host.leavePreGameLobby();
+            first.leavePreGameLobby();
+            second.leavePreGameLobby();
+            if (previous == null) {
+                System.clearProperty(CoopOptionsRegistry.MAX_GUESTS);
+            } else {
+                System.setProperty(CoopOptionsRegistry.MAX_GUESTS, previous);
+            }
+        }
+    }
+
+    /**
+     * R2: the Guest stepper is a real setting - it clamps to the 1..3 the wire supports, reaches the
+     * live property the lobby and the next session read, and is persisted for the next launch.
+     */
+    @Test
+    void theGuestsStepperClampsPersistsAndIsReadableWithoutRestart() {
+        InMemoryJsonSource source = new InMemoryJsonSource(new JSONObject());
+        CoopOptionsStore store = new CoopOptionsStore(source, new Properties()::getProperty);
+        CoopInGameLauncherSession session = new CoopInGameLauncherSession();
+        session.syncFromStore(store);
+
+        assertEquals(1, session.guestSlots(), "the registry default seats one guest");
+        assertEquals("1", store.string(CoopOptionsRegistry.MAX_GUESTS),
+                "the launcher reads the capacity from the same store the session will");
+
+        session.setGuestSlots(3, store);
+        assertEquals(3, session.guestSlots());
+        assertEquals("3", System.getProperty(CoopOptionsRegistry.MAX_GUESTS),
+                "the property layer is live: the next accept and the next session see it");
+        assertEquals("3", source.common().optString(CoopOptionsRegistry.MAX_GUESTS),
+                "the choice is kept in the settings file for the next launch");
+
+        session.setGuestSlots(9, store);
+        assertEquals(3, session.guestSlots(), "4..9 is clamped to the Phase 27 cap");
+        session.setGuestSlots(0, store);
+        assertEquals(1, session.guestSlots(), "below one is clamped to one");
+
+        session.cycleGuestSlots();
+        assertEquals(2, session.guestSlots(), "1 -> 2 -> 3 -> 1, never a fourth slot");
+        session.cycleGuestSlots();
+        assertEquals(3, session.guestSlots());
+        session.cycleGuestSlots();
+        assertEquals(1, session.guestSlots());
     }
 }

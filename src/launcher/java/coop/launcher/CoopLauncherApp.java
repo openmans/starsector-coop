@@ -175,6 +175,7 @@ public final class CoopLauncherApp {
     private CoopUpdateCheck.Outcome latestUpdateOutcome;
     private JTextField hostPortField;
     private JPasswordField hostPasswordField;
+    private JSpinner maxGuestsSpinner;
     private JTextField hostSeedField;
     private JButton hostSeedGenerateButton;
     private JTextField publicAddressField;
@@ -850,6 +851,12 @@ public final class CoopLauncherApp {
         networkForm.full("Address your partner connects to",
                 CoopLauncherUi.beside(publicAddressField, publicLookupButton));
         networkForm.pair("Port", hostPortField, "Password", hostPasswordField);
+        // R2: capacity is read when the host's socket opens, so this window is where it is chosen.
+        // 1..3 comes from the registry bounds; no stepper exists for it in the in-game options page.
+        maxGuestsSpinner = spinner(CoopLauncherConfig.MAX_GUESTS, 1);
+        maxGuestsSpinner.setToolTipText("How many guests this host will seat (1-3). Applies when the"
+                + " session starts; a running session keeps its capacity.");
+        networkForm.full("Max guests (1-3)", maxGuestsSpinner);
         invitePreviewField = CoopTheme.textField("An address and valid seed are needed");
         invitePreviewField.setEditable(false);
         networkForm.full("Full invite", invitePreviewField);
@@ -1459,6 +1466,7 @@ public final class CoopLauncherApp {
                 DEFAULT_STAR_AGE));
 
         setSpinner(reconnectGraceSpinner, CoopLauncherConfig.RECONNECT_GRACE_SECONDS);
+        setSpinner(maxGuestsSpinner, CoopLauncherConfig.MAX_GUESTS);
         setFlag(bridgeEnabledBox, CoopLauncherConfig.LAUNCHER_BRIDGE_ENABLED);
         setSpinner(bridgePortSpinner, CoopLauncherConfig.LAUNCHER_BRIDGE_PORT);
         bridgePortSpinner.setEnabled(bridgeEnabledBox.isSelected());
@@ -3310,6 +3318,10 @@ public final class CoopLauncherApp {
             append(advice);
         }
         owned.put(CoopLauncherConfig.PORT_MAPPING, selected(portMappingBox));
+        // R2: capacity for the session this launch opens. Written for both roles because the file can
+        // be edited by whichever side hosts next; the guest's own peer table is always one slot.
+        owned.put(CoopLauncherConfig.MAX_GUESTS,
+                String.valueOf(maxGuestsSpinner.getValue()));
         owned.put(CoopLauncherConfig.RECONNECT_GRACE_SECONDS,
                 String.valueOf(reconnectGraceSpinner.getValue()));
         owned.put(CoopLauncherConfig.HUD_CORNER, selected(hudCornerBox));

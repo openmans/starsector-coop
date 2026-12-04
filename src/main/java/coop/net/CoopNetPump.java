@@ -9968,7 +9968,9 @@ public class CoopNetPump implements EveryFrameScript {
                 lobbyName = sessionState.localName();
             }
             if (lobbyName == null || lobbyName.trim().isEmpty()) {
-                lobbyName = "Guest";
+                // Same fallback the title-screen lobby uses on both roles: "User", never the role
+                // literal - a guest's vault record under "Guest" would hide a later one under "User".
+                lobbyName = "User";
             }
             int totalChunks = (zip.length + LIVE_SAVE_SYNC_CHUNK_BYTES - 1) / LIVE_SAVE_SYNC_CHUNK_BYTES;
             if (totalChunks <= 0 || totalChunks > LIVE_SAVE_SYNC_MAX_CHUNKS) {
@@ -10274,6 +10276,14 @@ public class CoopNetPump implements EveryFrameScript {
         String line = sessionLoadReminder.dueText(now);
         if (line != null) {
             postFeed(FEED_SESSION_LOAD, now, line, FEED_WARN_COLOR);
+            if (sessionLoadReminder.timedOut()) {
+                // R2c timeout: the guest was told three times and is still in its old campaign, so
+                // the session is over. Nothing more is said in the feed; the log keeps the fact.
+                CoopLog.warn(CoopNetPump.class, "Coop load follow timed out: the partner never loaded"
+                        + " campaign " + sessionLoadReminder.campaignId()
+                        + " after " + coop.save.CoopSessionLoadReminder.MAX_NUDGES
+                        + " notices; this side stays in its own campaign");
+            }
         }
     }
 

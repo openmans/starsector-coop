@@ -79,6 +79,31 @@ class CoopLauncherConfigTest {
                 "blank drops the key so the shipped F11 default applies again");
     }
 
+    /**
+     * R2: {@code coop.maxGuests} is tier POLICY in the registry (the campaign owns the value in
+     * force) but it is still a launch key: the desktop launcher has a spinner for it and must write
+     * it, or the field would apply only until the next launch.
+     */
+    @Test
+    void theGuestsCapacityRoundTripsThroughTheLauncherOwnedKeys() {
+        CoopLauncherConfig config = CoopLauncherConfig.parse("{}");
+
+        JSONObject written = reparse(config.compose(true, owned(
+                CoopLauncherConfig.HOST_PORT, "7777",
+                CoopLauncherConfig.MAX_GUESTS, "3")));
+        assertEquals("3", written.optString(CoopLauncherConfig.MAX_GUESTS),
+                "the launcher writes the capacity it shows");
+
+        CoopLauncherConfig reread = CoopLauncherConfig.parse(written.toString());
+        assertEquals("3", reread.value(CoopLauncherConfig.MAX_GUESTS));
+
+        JSONObject blanked = reparse(reread.compose(true, owned(
+                CoopLauncherConfig.HOST_PORT, "7777",
+                CoopLauncherConfig.MAX_GUESTS, "")));
+        assertFalse(blanked.has(CoopLauncherConfig.MAX_GUESTS),
+                "blank drops the key so the shipped default of one guest applies again");
+    }
+
     @Test
     void aPasswordALegacyLauncherLeftInTheFileIsDroppedOnTheNextWrite() {
         // R2c: the launcher stopped writing coop.password; the secret goes to the game in its
