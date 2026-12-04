@@ -174,4 +174,64 @@ class CoopSandboxArenaTest {
         assertFalse(new CoopSandboxArena("a", "host", "host").hasTwoPilots());
         assertFalse(new CoopSandboxArena("a", "", "guest").hasTwoPilots());
     }
+
+    // ---- R11.2: freeze, invulnerability, the neutral side and scene lines -----------------------
+
+    @Test
+    void freezingAHullIsRefusedWhileItIsFlownAndRecordedOtherwise() {
+        CoopSandboxArena arena = arena();
+        CoopSandboxShip ship = add(arena, "Wolf #1", 0);
+        CoopSandboxShip frozen = arena.setFrozen(ship.id(), true, "host", 2_000L);
+        assertNotNull(frozen);
+        assertTrue(frozen.frozen());
+        assertTrue(arena.setFrozen(ship.id(), true, "host", 2_100L).frozen(), "idempotent");
+        arena.seat(ship.id(), "guest", 2_200L);
+        assertNull(arena.setFrozen(ship.id(), true, "host", 2_300L),
+                "a flown hull cannot be frozen");
+        CoopSandboxShip released = arena.setFrozen(ship.id(), false, "host", 2_400L);
+        assertNotNull(released);
+        assertFalse(released.frozen());
+    }
+
+    @Test
+    void invulnerabilityAppliesEvenToAFlownHullAndSurvivesARefit() {
+        CoopSandboxArena arena = arena();
+        CoopSandboxShip ship = add(arena, "Wolf #1", 0);
+        arena.seat(ship.id(), "host", 2_000L);
+        CoopSandboxShip made = arena.setInvulnerable(ship.id(), true, "host", 2_100L);
+        assertNotNull(made);
+        assertTrue(made.invulnerable());
+        CoopSandboxShip refit = arena.noteRefit(ship.id(), "wolf_Alt", "host", "vents 10", 2_200L);
+        assertNotNull(refit);
+        assertTrue(refit.invulnerable(), "the hull, not the fit, keeps the property");
+    }
+
+    @Test
+    void theNeutralSideIsAThirdTeamTheRosterKeeps() {
+        CoopSandboxArena arena = arena();
+        CoopSandboxShip ship = add(arena, "Wolf #1", 0);
+        CoopSandboxShip neutral = arena.setTeam(ship.id(), CoopSandboxShip.TEAM_NEUTRAL,
+                "host", 2_000L);
+        assertNotNull(neutral);
+        assertEquals(CoopSandboxShip.TEAM_NEUTRAL, neutral.team());
+        assertTrue(neutral.isNeutral());
+        assertTrue(neutral.describe().contains("neutral"));
+        CoopSandboxShip flipped = arena.setTeam(neutral.id(), CoopSandboxShip.TEAM_ENEMY,
+                "host", 2_100L);
+        assertNotNull(flipped);
+        assertEquals(CoopSandboxShip.TEAM_ENEMY, flipped.team());
+    }
+
+    @Test
+    void sceneAndPresetLinesReachTheFeedTail() {
+        CoopSandboxArena arena = arena();
+        add(arena, "Wolf #1", 0);
+        arena.noteScene("guest", "paused the arena", 2_000L);
+        arena.notePreset("guest", "placed the \"shield\" preset (3 hulls)", 2_100L);
+        List<CoopSandboxArena.Event> events = arena.recentEvents(2);
+        assertEquals(2, events.size());
+        assertEquals(CoopSandboxArena.EventKind.SCENE, events.get(0).kind());
+        assertEquals(CoopSandboxArena.EventKind.PRESET, events.get(1).kind());
+        assertTrue(events.get(0).line().contains("paused"));
+    }
 }

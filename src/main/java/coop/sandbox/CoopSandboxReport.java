@@ -68,6 +68,31 @@ public final class CoopSandboxReport {
     }
 
     /**
+     * R11.2: the same section plus the scene and the session counters. A report that says what the
+     * arena was doing (paused, which speed, where hulls spawn) and how busy it was is the difference
+     * between "the shield test did not work" and "the shield test was run with two hits in ten
+     * seconds at quarter speed".
+     */
+    public static String section(CoopSandboxArena arena, CoopSandboxDiagnostics diagnostics,
+                                 CoopSandboxState.Flags flags) {
+        String base = section(arena);
+        if (base.isEmpty()) {
+            return base;
+        }
+        List<String> extra = new ArrayList<>();
+        extra.add("scene: " + (flags == null ? CoopSandboxState.Flags.NONE : flags).describe());
+        if (diagnostics != null) {
+            extra.addAll(diagnostics.reportLines());
+        }
+        int endIndex = base.lastIndexOf("== end sandbox ==");
+        if (endIndex < 0) {
+            return base + "\n" + String.join("\n", extra);
+        }
+        return base.substring(0, endIndex) + String.join("\n", extra) + "\n"
+                + base.substring(endIndex);
+    }
+
+    /**
      * The guest's version of the same section: it has a snapshot, not an arena, so the counters a
      * host keeps are replaced by the roster and the event tail the snapshot carries.
      */
@@ -79,15 +104,20 @@ public final class CoopSandboxReport {
         lines.add("== sandbox (guest view) ==");
         lines.add("arena: " + CoopReport.scrub(state.arenaId()));
         lines.add("ships: " + state.ships().size() + " revision: " + state.revision());
+        lines.add("scene: " + state.flags().describe());
         if (!state.status().isEmpty()) {
             lines.add("status: " + CoopReport.scrub(state.status()));
         }
+        lines.add("counters: " + state.counters().line());
         for (CoopSandboxState.Entry entry : state.ships()) {
             lines.add("  #" + entry.netId() + " " + CoopReport.scrub(entry.name())
-                    + " (" + (entry.team() == 1 ? "enemy" : "ally")
+                    + " (" + CoopSandboxControls.teamLabel(entry.team())
                     + (entry.aiEnabled() ? "" : ", AI off")
+                    + (entry.frozen() ? ", frozen" : "")
+                    + (entry.invulnerable() ? ", invulnerable" : "")
                     + (entry.seatPlayerId().isEmpty() ? "" : ", flown by " + entry.seatPlayerId())
-                    + ")");
+                    + ") hp " + CoopSandboxControls.percent(entry.hpFraction())
+                    + " cr " + CoopSandboxControls.percent(entry.crFraction()));
         }
         lines.add("events (last " + state.events().size() + "):");
         if (state.events().isEmpty()) {
