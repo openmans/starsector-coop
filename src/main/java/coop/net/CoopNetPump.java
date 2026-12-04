@@ -820,6 +820,19 @@ public class CoopNetPump implements EveryFrameScript {
     private final java.util.Map<String, Hull> preBattleRoster = new java.util.LinkedHashMap<>();
     /** True between a battle concluding and the first frame with no screen open to diff on. */
     private boolean shipLossDiffPending;
+    /**
+     * R9.4: the engaged fleets' hulls at battle start - fleet id to member id to the hull's base
+     * value - so the ordinary-loot split can price what the battle destroyed. Empty outside a battle.
+     */
+    private final java.util.Map<String, java.util.Map<String, Long>> preBattleEnemyHulls =
+            new java.util.LinkedHashMap<>();
+    /**
+     * R9.4: the partner's fleet was pulled into <em>this</em> client's battle as an ally, so the loot
+     * policy applies to it. Set when {@code ALLY_BATTLE_JOIN} goes out, consumed at the battle's end.
+     */
+    private boolean allyJoinedLocalBattle;
+    /** R9.4: the loot split armed by a concluded local battle, waiting for the salvage UI to close. */
+    private boolean lootSplitPending;
     private boolean lobbyNoUiReleaseLogged;
     /** Consecutive lobby frames with no campaign UI to show the gate on; see {@link #tickLobby()}. */
     private int lobbyNoUiFrames;
@@ -2200,6 +2213,7 @@ public class CoopNetPump implements EveryFrameScript {
                 return;
             }
             maybeSettleShipLosses(stats, sector, statsDay());
+            maybeSettleLootSplit(sector, clockMillis.getAsLong());
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopNetPump.class, "Coop could not settle the guest's hull losses", ex);
         }
@@ -2294,6 +2308,7 @@ public class CoopNetPump implements EveryFrameScript {
             }
 
             maybeSettleShipLosses(stats, sector, day);
+            maybeSettleLootSplit(sector, now);
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopNetPump.class, "Coop session stats sample failed", ex);
         }
@@ -2679,6 +2694,173 @@ public class CoopNetPump implements EveryFrameScript {
         } finally {
             preBattleRoster.clear();
         }
+    }
+
+    // ---- R9.4: ordinary post-battle loot split ---------------------------------------------------
+
+    /**
+     * R9.4: prices the fleets this client is about to fight, so the ordinary loot the battle destroys
+     * can be shared when it ends.
+     *
+     * <p>Read at battle start because that is the last moment the other side's roster exists: vanilla
+     * removes the wrecked members as the engagement is resolved, and a fleet that is destroyed
+     * outright leaves the sector entirely. Each member is priced at its hull's
+     * {@code getBaseValue()} - the same figure the wreck-recovery split has always used for "salvage
+     * credit value" - so both halves of {@code coop.lootSplit} price loot the same way.
+     */
+    private void captureEnemyHullsForLoot(List<String> coopFleetIds) {
+        preBattleEnemyHulls.clear();
+        if (coopFleetIds == null || coopFleetIds.isEmpty()) {
+            return;
+        }
+        try {
+            SectorAPI sector = sectorOrNull();
+            if (sector == null) {
+                return;
+            }
+            java.util.Set<String> wanted = new java.util.HashSet<>(coopFleetIds);
+            java.util.Map<String, CampaignFleetAPI> fleets = enemyFleetsById(sector, wanted);
+            for (java.util.Map.Entry<String, CampaignFleetAPI> entry : fleets.entrySet()) {
+                java.util.Map<String, Long> members = new java.util.LinkedHashMap<>();
+                java.util.List<com.fs.starfarer.api.fleet.FleetMemberAPI> roster =
+                        entry.getValue().getFleetData() == null ? null
+                                : entry.getValue().getFleetData().getMembersListCopy();
+                if (roster == null) {
+                    continue;
+                }
+                for (com.fs.starfarer.api.fleet.FleetMemberAPI member : roster) {
+                    if (member == null || member.getId() == null) {
+                        continue;
+                    }
+                    members.put(member.getId(), hullBaseValueOf(member));
+                }
+                preBattleEnemyHulls.put(entry.getKey(), members);
+            }
+            if (!preBattleEnemyHulls.isEmpty()) {
+                CoopLog.info(CoopNetPump.class, "Coop loot split: priced "
+                        + preBattleEnemyHulls.size() + " engaged fleet(s) before the battle");
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            preBattleEnemyHulls.clear();
+            CoopLog.warn(CoopNetPump.class,
+                    "Coop could not price the engaged fleets for the loot split", ex);
+        }
+    }
+
+    /**
+     * R9.4: settles the ordinary-loot split of a battle the partner's fleet fought in.
+     *
+     * <p>Same gate as the hull-loss diff and for the same reason: the post-battle salvage and recovery
+     * screens are what the player uses to take (and reclaim) the aftermath, so the diff is taken on
+     * the first frame where none of them is open. Under {@code coop.lootSplit=equal} the fighting
+     * player pays the partner their share of the destroyed hulls' base value through the ordinary
+     * credit transfer; under {@code pilot-keeps} nothing moves.
+     */
+    private void maybeSettleLootSplit(SectorAPI sector, long nowMillis) {
+        if (!lootSplitPending || isVanillaBlockingScreenOpen(sector)) {
+            return;
+        }
+        lootSplitPending = false;
+        try {
+            long lootValue = destroyedEnemyHullValue(sector);
+            preBattleEnemyHulls.clear();
+            if (lootValue <= 0L) {
+                return;
+            }
+            String policy = coop.rewards.CoopLootShare.policyName(
+                    optionsPolicy.applied(CoopOptionsRegistry.LOOT_SPLIT));
+            coop.rewards.CoopLootShare.Share share = coop.rewards.CoopLootShare.split(
+                    lootValue, participantCount(), policy);
+            int amount = coop.rewards.CoopLootShare.grantAmount(share.partnerShare(),
+                    coop.campaign.CoopCreditTransfer.MAX_AMOUNT);
+            if (amount <= 0) {
+                CoopLog.info(CoopNetPump.class, "Coop loot split: ordinary battle loot value="
+                        + lootValue + " credits policy=" + policy
+                        + " partner share=0; nothing to send");
+                return;
+            }
+            coop.campaign.CoopCreditTransfer transfer = coop.campaign.CoopCreditTransfer.active();
+            if (transfer == null) {
+                CoopLog.warn(CoopNetPump.class, "Coop loot split: " + amount
+                        + " credits are owed to the partner but no credit transfer is installed");
+                return;
+            }
+            coop.campaign.CoopCreditTransfer.Result result = transfer.send(amount);
+            CoopLog.info(CoopNetPump.class, "Coop loot split: ordinary battle loot value=" + lootValue
+                    + " credits policy=" + policy + " sent=" + amount
+                    + " (fighting share=" + share.fightingShare() + ") result=" + result);
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class,
+                    "Coop could not settle the ordinary-loot split of a battle", ex);
+        }
+    }
+
+    /**
+     * The base value of every engaged member the battle did not leave alive. A fleet that is no longer
+     * in the sector contributes all of its priced members: a destroyed fleet is removed outright.
+     */
+    private long destroyedEnemyHullValue(SectorAPI sector) {
+        if (preBattleEnemyHulls.isEmpty()) {
+            return 0L;
+        }
+        java.util.Map<String, CampaignFleetAPI> fleets =
+                enemyFleetsById(sector, preBattleEnemyHulls.keySet());
+        java.util.List<Long> destroyed = new java.util.ArrayList<>();
+        for (java.util.Map.Entry<String, java.util.Map<String, Long>> entry
+                : preBattleEnemyHulls.entrySet()) {
+            CampaignFleetAPI fleet = fleets.get(entry.getKey());
+            java.util.Set<String> survivors = new java.util.HashSet<>();
+            if (fleet != null && fleet.getFleetData() != null) {
+                java.util.List<com.fs.starfarer.api.fleet.FleetMemberAPI> roster =
+                        fleet.getFleetData().getMembersListCopy();
+                if (roster != null) {
+                    for (com.fs.starfarer.api.fleet.FleetMemberAPI member : roster) {
+                        if (member != null && member.getId() != null) {
+                            survivors.add(member.getId());
+                        }
+                    }
+                }
+            }
+            for (java.util.Map.Entry<String, Long> hull : entry.getValue().entrySet()) {
+                if (!survivors.contains(hull.getKey())) {
+                    destroyed.add(hull.getValue());
+                }
+            }
+        }
+        return coop.rewards.CoopLootShare.totalValue(destroyed);
+    }
+
+    /** The engaged fleets that are still in the sector, by engine id. */
+    private java.util.Map<String, CampaignFleetAPI> enemyFleetsById(SectorAPI sector,
+                                                                    java.util.Set<String> wanted) {
+        java.util.Map<String, CampaignFleetAPI> out = new java.util.LinkedHashMap<>();
+        if (sector == null || wanted == null || wanted.isEmpty()) {
+            return out;
+        }
+        coop.fleet.CoopLocations.forEach(sector, location -> {
+            java.util.List<CampaignFleetAPI> fleets = location == null ? null : location.getFleets();
+            if (fleets == null) {
+                return;
+            }
+            for (CampaignFleetAPI fleet : fleets) {
+                if (fleet != null && fleet.getId() != null && wanted.contains(fleet.getId())) {
+                    out.put(fleet.getId(), fleet);
+                }
+            }
+        });
+        return out;
+    }
+
+    /** A member's hull base value in credits, or 0 when the engine will not price it. */
+    private static long hullBaseValueOf(com.fs.starfarer.api.fleet.FleetMemberAPI member) {
+        try {
+            if (member.getHullSpec() != null) {
+                return Math.max(0L, Math.round(member.getHullSpec().getBaseValue()));
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // An unpriceable hull contributes nothing: the split must not invent credits.
+        }
+        return 0L;
     }
 
     private void sendShipLost(String playerId, String hullName, String hullClass, String systemName,
@@ -12022,6 +12204,9 @@ public class CoopNetPump implements EveryFrameScript {
 
     private void sendAllyBattleJoin(coop.combat.CoopAllyBattleJoin join) {
         long now = clockMillis.getAsLong();
+        // R9.4: the partner's fleet is fighting on this side, so this battle's ordinary loot is
+        // shared under coop.lootSplit when it ends.
+        allyJoinedLocalBattle = true;
         CoopMessages.Message message = CoopMessages.allyBattleJoin(sessionState.sessionId(),
                 service.nextSeq(), now, join.ownerPlayerId(), sessionState.localPlayerId(),
                 join.enemySummary());
@@ -14039,6 +14224,8 @@ public class CoopNetPump implements EveryFrameScript {
         // Phase 21, both roles: the pre-battle roster is the only unambiguous point to read the
         // fleet from, and the host fights its own battles here too.
         captureRosterBeforeBattle();
+        // R9.4: and the other side's roster, priced, for the ordinary-loot split.
+        captureEnemyHullsForLoot(coopFleetIds);
         if (service.role() == CoopConnectionRole.HOST) {
             return;
         }
@@ -14068,6 +14255,13 @@ public class CoopNetPump implements EveryFrameScript {
         // Phase 21: arm the hull-loss diff. It settles on a later frame, once the recovery screen is
         // gone -- see maybeSettleShipLosses.
         armShipLossDiff();
+        // R9.4: if the partner's fleet fought on this side, the loot policy applies to what this
+        // battle destroyed. Armed here and settled with the same "screen closed" gate as the hull-loss
+        // diff, because post-battle salvage is exactly what changes between the two moments.
+        if (localBattle && allyJoinedLocalBattle) {
+            lootSplitPending = true;
+        }
+        allyJoinedLocalBattle = false;
         boolean host = service.role() == CoopConnectionRole.HOST;
         if (!host && !localBattle) {
             return;

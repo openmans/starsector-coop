@@ -29,6 +29,7 @@ import com.fs.starfarer.api.fleet.FleetMemberAPI;
 import com.fs.starfarer.api.fleet.FleetMemberType;
 import com.fs.starfarer.api.input.InputEventAPI;
 import com.fs.starfarer.api.loading.VariantSource;
+import com.fs.starfarer.api.loading.WeaponSlotAPI;
 import coop.combat.live.CoopCombatNetCodec.ArmorCell;
 import coop.combat.live.CoopCombatNetCodec.ArmorDelta;
 import coop.combat.live.CoopCombatNetCodec.BeamStateBatch;
@@ -152,6 +153,20 @@ public final class CoopLiveCombatClient {
     private final CoopSpawnLedger spawns = new CoopSpawnLedger();
     /** Last reason a spawn failed, printed once per netId so a stubborn hull is one line, not a flood. */
     private final Set<Integer> spawnFailureLogged = new HashSet<>();
+    /**
+     * R9.1: module frames held because their parent station has not arrived yet, keyed by the module's
+     * own netId. Cleared per arena. The ledger holds the same frames out of its retry path (see
+     * {@link CoopSpawnLedger#defer}), so a module is not built as a stray hull while it waits.
+     */
+    private final Map<Integer, CoopSpawnPlan.PendingModule> pendingModules = new HashMap<>();
+    /** Per parent netId: child-module indices already bound to a streamed module frame. */
+    private final Map<Integer, Set<Integer>> claimedChildModules = new HashMap<>();
+    /** One line per arena when the engine's own station deployment supplied the modules. */
+    private boolean moduleAttachLogged;
+    /** One line per module built without its parent, so a stray hull always has a reason in the log. */
+    private final Set<Integer> moduleFallbackLogged = new HashSet<>();
+    /** One line per fighter that had to keep the wing shape; see {@link #spawnSingleFighterCraft}. */
+    private final Set<Integer> fighterWingFallbackLogged = new HashSet<>();
     /** NetIds whose state samples arrived with no puppet and no spawn frame: only a replay fixes those. */
     private boolean replayWarned;
     /** One line per arena if the engine and the stream ever disagree about a hull's side. */
@@ -238,13 +253,20 @@ public final class CoopLiveCombatClient {
                 initPuppetArena(engine);
             }
 
-            // 1. Spawn any newly arrived ships/fighters, and retry the ones the engine refused
+            // 1. Spawn any newly arrived ships/fighters/modules, and retry the ones the engine refused.
+            //    R9.1: the whole batch is drained first and ordered parents-before-modules, so a module
+            //    frame can bind to the station the same frame created instead of waiting for the next.
+            List<ShipSpawn> arrived = new ArrayList<>();
             ShipSpawn sp;
             while ((sp = session.pollSpawn()) != null) {
                 if (spawns.accept(sp, nowMillis) == CoopSpawnLedger.Decision.CREATE) {
-                    createPuppet(engine, sp, nowMillis);
+                    arrived.add(sp);
                 }
             }
+            for (ShipSpawn frame : CoopSpawnPlan.creationOrder(arrived)) {
+                createPuppet(engine, frame, nowMillis);
+            }
+            flushPendingModules(engine, nowMillis);
             retryRefusedSpawns(engine, nowMillis);
             requestSpawnReplay(nowMillis);
             noteEmptyArena(engine, nowMillis);
@@ -445,6 +467,11 @@ public final class CoopLiveCombatClient {
         teamByNetId.clear();
         spawns.clear();
         spawnFailureLogged.clear();
+        pendingModules.clear();
+        claimedChildModules.clear();
+        moduleAttachLogged = false;
+        moduleFallbackLogged.clear();
+        fighterWingFallbackLogged.clear();
         replayWarned = false;
         ownerMismatchLogged = false;
         observerFocusNetId = CoopObserverFocus.OVERVIEW;
@@ -710,9 +737,23 @@ public final class CoopLiveCombatClient {
      * "half the enemy fleet never appears and the log says nothing at all". The caller keeps the
      * spawn frame and retries it (see {@link CoopSpawnLedger}).
      *
+     * <p>R9.1/R9.2: a frame that declares itself a module is attached to the parent hull the stream
+     * already put in the arena instead of standing next to it, and a fighter frame builds exactly one
+     * craft instead of a whole wing.
+     *
      * @return {@code null} when the puppet exists, otherwise a short machine-readable reason
      */
     private String spawnShipFromNet(CombatEngineAPI engine, ShipSpawn sp, long nowMillis) {
+        return spawnShipFromNet(engine, sp, nowMillis, false);
+    }
+
+    /**
+     * @param moduleMayStandAlone true only for a module whose wait for its parent has run out (or a
+     *                            ledger retry, which is the same moment): the hull is then built as
+     *                            an ordinary ship and the log says why, rather than staying absent
+     */
+    private String spawnShipFromNet(CombatEngineAPI engine, ShipSpawn sp, long nowMillis,
+                                    boolean moduleMayStandAlone) {
         if (shipsByNetId.containsKey(sp.netId())) {
             return null;
         }
@@ -721,49 +762,44 @@ public final class CoopLiveCombatClient {
             if (fm == null) {
                 return "fleet-manager-null";
             }
-            ShipAPI spawned;
             Vector2f loc = new Vector2f(sp.x(), sp.y());
-            if (sp.fighter()) {
-                String vId = !sp.variantId().isEmpty() ? sp.variantId() : sp.hullId() + "_wing";
-                spawned = fm.spawnShipOrWing(vId, loc, sp.facing(), 0f);
+            ShipAPI spawned;
+            if (CoopSpawnPlan.isModule(sp)) {
+                ShipAPI parent = shipsByNetId.get(sp.parentNetId());
+                if (parent == null && !moduleMayStandAlone) {
+                    return "module-parent-missing:" + sp.parentNetId();
+                }
+                spawned = parent == null ? null : claimEngineChildModule(parent, sp);
+                if (spawned != null) {
+                    noteModuleAttachedOnce(parent, sp);
+                } else {
+                    spawned = spawnProjectedHull(engine, fm, sp, loc);
+                    if (spawned == null) {
+                        return parent == null
+                                ? "module-parent-missing-and-hull-refused"
+                                : "module-hull-refused";
+                    }
+                    if (parent != null) {
+                        attachModuleToParent(spawned, parent, sp);
+                    } else if (moduleFallbackLogged.add(sp.netId())) {
+                        // R9.1's honest fallback: the parent frame never arrived, so the module is a
+                        // ship of its own. One line, with the reason, instead of a silent stray hull.
+                        CoopLog.warn(CoopLiveCombatClient.class, "Coop puppet arena: module netId="
+                                + sp.netId() + " hull=" + sp.hullId() + " waited "
+                                + CoopSpawnPlan.MODULE_WAIT_MILLIS + " ms for parent netId="
+                                + sp.parentNetId() + " and it never arrived; spawning it as an"
+                                + " ordinary hull");
+                    }
+                }
+            } else if (sp.fighter()) {
+                spawned = spawnSingleFighterCraft(fm, sp, loc);
                 if (spawned == null) {
-                    return "wing-spawn-null";
+                    return "fighter-refused";
                 }
             } else {
-                FleetMemberAPI member = buildSyncedMember(sp);
-                if (member == null) {
-                    // Second route: the fleet manager builds the member itself from the variant id.
-                    // A projected FleetMember is refused by the engine for some hulls (skins, modded
-                    // stations, variants whose source is not the one the engine expects), and a hull
-                    // that the arena can still show is worth more than a hull that obeys the letter
-                    // of the member path.
-                    String vId = !sp.variantId().isEmpty() ? sp.variantId() : sp.hullId();
-                    if (vId.isEmpty()) {
-                        return "member-null-no-variant";
-                    }
-                    spawned = fm.spawnShipOrWing(vId, loc, sp.facing(), 0f);
-                    if (spawned == null) {
-                        return "member-null-and-variant-refused";
-                    }
-                    CoopLog.info(CoopLiveCombatClient.class, "Coop puppet arena: hull netId="
-                            + sp.netId() + " owner=" + sp.owner() + " hull=" + sp.hullId()
-                            + " could not be built as a fleet member; spawned from its variant id \""
-                            + vId + "\" instead");
-                } else {
-                    spawned = fm.spawnFleetMember(member, loc, sp.facing(), 0f);
-                    if (spawned == null) {
-                        // Same second route, for an engine that accepts the member but refuses to
-                        // deploy it (a hull whose fleet member fails the deployment check).
-                        String vId = !sp.variantId().isEmpty() ? sp.variantId() : sp.hullId();
-                        spawned = vId.isEmpty() ? null : fm.spawnShipOrWing(vId, loc, sp.facing(), 0f);
-                        if (spawned == null) {
-                            return "engine-refused-member";
-                        }
-                        CoopLog.info(CoopLiveCombatClient.class, "Coop puppet arena: hull netId="
-                                + sp.netId() + " owner=" + sp.owner() + " hull=" + sp.hullId()
-                                + " was refused as a fleet member; spawned from its variant id \""
-                                + vId + "\" instead");
-                    }
+                spawned = spawnProjectedHull(engine, fm, sp, loc);
+                if (spawned == null) {
+                    return "engine-refused";
                 }
             }
             configurePuppetShip(spawned, sp);
@@ -807,6 +843,230 @@ public final class CoopLiveCombatClient {
     }
 
     /**
+     * Builds an ordinary hull the way this client always has: a projected fleet member first, then the
+     * variant id when the engine refuses the member (skins, modded stations, variants whose source is
+     * not the one the engine expects).
+     */
+    private ShipAPI spawnProjectedHull(CombatEngineAPI engine, CombatFleetManagerAPI fm,
+                                       ShipSpawn sp, Vector2f loc) {
+        FleetMemberAPI member = buildSyncedMember(sp);
+        if (member != null) {
+            ShipAPI spawned = fm.spawnFleetMember(member, loc, sp.facing(), 0f);
+            if (spawned != null) {
+                return spawned;
+            }
+            String vId = !sp.variantId().isEmpty() ? sp.variantId() : sp.hullId();
+            spawned = vId.isEmpty() ? null : fm.spawnShipOrWing(vId, loc, sp.facing(), 0f);
+            if (spawned == null) {
+                return null;
+            }
+            CoopLog.info(CoopLiveCombatClient.class, "Coop puppet arena: hull netId="
+                    + sp.netId() + " owner=" + sp.owner() + " hull=" + sp.hullId()
+                    + " was refused as a fleet member; spawned from its variant id \""
+                    + vId + "\" instead");
+            return spawned;
+        }
+        String vId = !sp.variantId().isEmpty() ? sp.variantId() : sp.hullId();
+        if (vId.isEmpty()) {
+            return null;
+        }
+        ShipAPI spawned = fm.spawnShipOrWing(vId, loc, sp.facing(), 0f);
+        if (spawned != null) {
+            CoopLog.info(CoopLiveCombatClient.class, "Coop puppet arena: hull netId="
+                    + sp.netId() + " owner=" + sp.owner() + " hull=" + sp.hullId()
+                    + " could not be built as a fleet member; spawned from its variant id \""
+                    + vId + "\" instead");
+        }
+        return spawned;
+    }
+
+    /**
+     * R9.2: one fighter craft, one hull.
+     *
+     * <p>{@code spawnShipOrWing} treats any id ending in {@code _wing} as a whole wing, and a fighter
+     * craft's variant id always does - so the old path built a wing of four craft for every craft the
+     * authority streamed. A {@code FleetMember} of type {@code SHIP} carrying the craft's variant goes
+     * through the engine's ordinary single-ship deployment instead, which is exactly one craft (a
+     * wing is only created for a {@code FIGHTER_WING} member).
+     *
+     * <p>If the member cannot be built (no engine settings in a test, a variant the client cannot
+     * read), the old wing call still puts something in the arena: the wing's leader is the hull the
+     * netId then drives, and the line says the wing shape stayed.
+     */
+    private ShipAPI spawnSingleFighterCraft(CombatFleetManagerAPI fm, ShipSpawn sp, Vector2f loc) {
+        return spawnSingleFighterCraft(fm, sp, loc, CoopLiveCombatClient::buildSyncedMember,
+                fighterWingFallbackLogged);
+    }
+
+    /** Package-private seam: the member builder is injected so the single-craft path is testable. */
+    static ShipAPI spawnSingleFighterCraft(CombatFleetManagerAPI fm, ShipSpawn sp, Vector2f loc,
+                                           java.util.function.Function<ShipSpawn, FleetMemberAPI> memberBuilder) {
+        return spawnSingleFighterCraft(fm, sp, loc, memberBuilder, null);
+    }
+
+    private static ShipAPI spawnSingleFighterCraft(CombatFleetManagerAPI fm, ShipSpawn sp,
+                                                   Vector2f loc,
+                                                   java.util.function.Function<ShipSpawn, FleetMemberAPI> memberBuilder,
+                                                   Set<Integer> fallbackLogged) {
+        FleetMemberAPI member = memberBuilder == null ? null : memberBuilder.apply(sp);
+        if (member != null) {
+            try {
+                ShipAPI single = fm.spawnFleetMember(member, loc, sp.facing(), 0f);
+                if (single != null) {
+                    return single;
+                }
+            } catch (RuntimeException | LinkageError ex) {
+                // The member route is the preferred one, not the only one: a hull the engine throws
+                // on must still end up in the arena through the wing call below.
+                CoopLog.warn(CoopLiveCombatClient.class, "Coop puppet arena: fighter netId="
+                        + sp.netId() + " hull=" + sp.hullId()
+                        + " threw while being deployed as a single craft; trying its wing", ex);
+            }
+        }
+        String vId = !sp.variantId().isEmpty() ? sp.variantId() : sp.hullId() + "_wing";
+        ShipAPI wing = fm.spawnShipOrWing(vId, loc, sp.facing(), 0f);
+        if (wing == null) {
+            return null;
+        }
+        if (fallbackLogged == null || fallbackLogged.add(sp.netId())) {
+            CoopLog.warn(CoopLiveCombatClient.class, "Coop puppet arena: fighter netId=" + sp.netId()
+                    + " hull=" + sp.hullId() + " could not be built as a single craft; spawned its"
+                    + " wing instead, so the extra craft in it are drawn but not streamed"
+                    + " (variant \"" + vId + "\")");
+        }
+        return wing;
+    }
+
+    /**
+     * R9.1: the child module the engine already built when it deployed the parent station.
+     *
+     * <p>The authority's station hull came from a real variant, and that variant carries the
+     * slot-to-module-variant map ({@code ShipVariantAPI.getStationModules()}). The client clones the
+     * same variant id, so when {@code spawnFleetMember} deploys the parent the engine's own station
+     * deployment builds every child module, hangs it on the station slot and adds it to the parent's
+     * child list. Those children then arrive as their own {@code COMBAT_SPAWN} frames; binding the
+     * frame to the existing child is what keeps one module from being drawn twice.
+     *
+     * @return the engine-built child for this frame, or {@code null} when the engine built none
+     */
+    private ShipAPI claimEngineChildModule(ShipAPI parent, ShipSpawn sp) {
+        try {
+            List<ShipAPI> children = parent.getChildModulesCopy();
+            if (children == null || children.isEmpty()) {
+                return null;
+            }
+            List<CoopSpawnPlan.ChildModule> candidates = new ArrayList<>(children.size());
+            for (int i = 0; i < children.size(); i++) {
+                ShipAPI child = children.get(i);
+                candidates.add(new CoopSpawnPlan.ChildModule(i, hullIdOf(child), variantIdOf(child)));
+            }
+            Set<Integer> claimed = claimedChildModules.computeIfAbsent(sp.parentNetId(),
+                    ignored -> new HashSet<>());
+            int index = CoopSpawnPlan.matchChild(candidates, sp, claimed);
+            if (index < 0 || index >= children.size()) {
+                return null;
+            }
+            ShipAPI child = children.get(index);
+            if (child == null) {
+                return null;
+            }
+            claimed.add(index);
+            return child;
+        } catch (RuntimeException | LinkageError ex) {
+            return null;
+        }
+    }
+
+    /** One line per arena: the modules are the engine's, not stray hulls. */
+    private void noteModuleAttachedOnce(ShipAPI parent, ShipSpawn sp) {
+        if (moduleAttachLogged) {
+            return;
+        }
+        moduleAttachLogged = true;
+        CoopLog.info(CoopLiveCombatClient.class, "Coop puppet arena: module netId=" + sp.netId()
+                + " hull=" + sp.hullId() + " bound to the module the engine built for parent netId="
+                + sp.parentNetId() + " (" + safeHullIdOf(parent) + "); it is drawn and damaged as"
+                + " part of the station");
+    }
+
+    /**
+     * R9.1 fallback: the engine did not build this module (the parent was spawned from a variant the
+     * client could not read, or the frame arrived too late), so the hull is spawned on its own and
+     * then hung on the parent with the public module API. The parent's own child list stays empty -
+     * that list is package-private - which is what the log line says: the module follows the stream's
+     * position but the engine does not move it with the station.
+     */
+    private void attachModuleToParent(ShipAPI module, ShipAPI parent, ShipSpawn sp) {
+        try {
+            module.setParentStation(parent);
+            WeaponSlotAPI slot = moduleSlotFor(parent, sp);
+            if (slot != null) {
+                module.setStationSlot(slot);
+            }
+            CoopLog.info(CoopLiveCombatClient.class, "Coop puppet arena: module netId=" + sp.netId()
+                    + " hull=" + sp.hullId() + " attached to parent netId=" + sp.parentNetId()
+                    + (slot == null ? " without a station slot (the parent's variant names no module"
+                    + " for this hull)" : " at station slot " + slot.getId())
+                    + "; the station's own child list is engine-private, so the module follows the"
+                    + " stream's position rather than the slot");
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopLiveCombatClient.class, "Coop puppet arena: module netId=" + sp.netId()
+                    + " could not be attached to parent netId=" + sp.parentNetId()
+                    + "; it stays an ordinary hull", ex);
+        }
+    }
+
+    /** The parent's module slot whose variant is the module this frame describes, or null. */
+    private static WeaponSlotAPI moduleSlotFor(ShipAPI parent, ShipSpawn sp) {
+        try {
+            if (sp.variantId().isEmpty() || parent.getVariant() == null
+                    || parent.getHullSpec() == null) {
+                return null;
+            }
+            java.util.Map<String, String> modules = parent.getVariant().getStationModules();
+            if (modules == null || modules.isEmpty()) {
+                return null;
+            }
+            List<WeaponSlotAPI> slots = parent.getHullSpec().getAllWeaponSlotsCopy();
+            if (slots == null) {
+                return null;
+            }
+            for (WeaponSlotAPI slot : slots) {
+                if (slot != null && slot.isStationModule()
+                        && sp.variantId().equals(modules.get(slot.getId()))) {
+                    return slot;
+                }
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // No readable slot: the module still attaches, just without a slot id.
+        }
+        return null;
+    }
+
+    private static String hullIdOf(ShipAPI ship) {
+        try {
+            return ship.getHullSpec() != null && ship.getHullSpec().getHullId() != null
+                    ? ship.getHullSpec().getHullId() : "";
+        } catch (RuntimeException | LinkageError ex) {
+            return "";
+        }
+    }
+
+    private static String safeHullIdOf(ShipAPI ship) {
+        String id = hullIdOf(ship);
+        return id.isEmpty() ? "unknown hull" : id;
+    }
+
+    private static String variantIdOf(ShipAPI ship) {
+        try {
+            return ship.getVariant() != null && ship.getVariant().getHullVariantId() != null
+                    ? ship.getVariant().getHullVariantId() : "";
+        } catch (RuntimeException | LinkageError ex) {
+            return "";
+        }
+    }
+
+    /**
      * The engine decides which side a spawned hull belongs to from the fleet manager it went into.
      * If the two ever disagree the client is drawing (and colliding) the enemy as its own ship - a
      * different bug from a missing one, and worth naming once per arena instead of guessing.
@@ -831,7 +1091,26 @@ public final class CoopLiveCombatClient {
 
     /** Builds a puppet and books the outcome in the ledger (created, or failed and to be retried). */
     private void createPuppet(CombatEngineAPI engine, ShipSpawn sp, long nowMillis) {
-        String failure = spawnShipFromNet(engine, sp, nowMillis);
+        createPuppet(engine, sp, nowMillis, false);
+    }
+
+    /**
+     * @param moduleMayStandAlone true only after a module's wait for its parent has run out, or on a
+     *                            ledger retry of such a frame: the module is then built as an ordinary
+     *                            hull and the log names the parent that never came
+     */
+    private void createPuppet(CombatEngineAPI engine, ShipSpawn sp, long nowMillis,
+                              boolean moduleMayStandAlone) {
+        if (!moduleMayStandAlone && CoopSpawnPlan.awaitsParent(sp, shipsByNetId.keySet())) {
+            // R9.1: hold the frame instead of building a second copy of the module beside the station.
+            // The ledger is told to keep its retry away until the same deadline; flushPendingModules
+            // builds it the moment the parent exists, or as an ordinary hull when the wait runs out.
+            CoopSpawnPlan.PendingModule pending = CoopSpawnPlan.PendingModule.of(sp, nowMillis);
+            pendingModules.putIfAbsent(sp.netId(), pending);
+            spawns.defer(sp.netId(), pending.deadlineMillis());
+            return;
+        }
+        String failure = spawnShipFromNet(engine, sp, nowMillis, moduleMayStandAlone);
         if (failure == null) {
             spawns.markCreated(sp.netId(), nowMillis);
             return;
@@ -848,13 +1127,37 @@ public final class CoopLiveCombatClient {
     }
 
     /**
+     * R9.1: module frames whose parent has now appeared are created; the ones whose wait ran out are
+     * built as ordinary hulls (the fallback logs itself in {@link #spawnShipFromNet}).
+     */
+    private void flushPendingModules(CombatEngineAPI engine, long nowMillis) {
+        if (pendingModules.isEmpty()) {
+            return;
+        }
+        for (CoopSpawnPlan.PendingModule pending : new ArrayList<>(pendingModules.values())) {
+            boolean parentKnown = shipsByNetId.containsKey(pending.parentNetId());
+            boolean waitedOut = nowMillis >= pending.deadlineMillis();
+            CoopSpawnPlan.Route route = CoopSpawnPlan.route(pending.spawn(), parentKnown, waitedOut);
+            if (route == CoopSpawnPlan.Route.MODULE_ATTACH) {
+                pendingModules.remove(pending.netId());
+                createPuppet(engine, pending.spawn(), nowMillis);
+            } else if (route == CoopSpawnPlan.Route.MODULE_FALLBACK) {
+                pendingModules.remove(pending.netId());
+                createPuppet(engine, pending.spawn(), nowMillis, true);
+            }
+        }
+    }
+
+    /**
      * Retries the spawns the engine refused, on the ledger's backoff. Bounded by the number of
      * failed hulls (a handful), and cheap: the retry is one fleet-manager call, not a map walk.
      */
     private void retryRefusedSpawns(CombatEngineAPI engine, long nowMillis) {
         List<ShipSpawn> due = spawns.dueRetries(nowMillis);
         for (ShipSpawn sp : due) {
-            String failure = spawnShipFromNet(engine, sp, nowMillis);
+            // A module only reaches this path after its hold expired (see CoopSpawnLedger.defer), so
+            // the retry is allowed the standalone fallback the wait was holding back.
+            String failure = spawnShipFromNet(engine, sp, nowMillis, CoopSpawnPlan.isModule(sp));
             if (failure == null) {
                 spawns.markCreated(sp.netId(), nowMillis);
                 CoopLog.info(CoopLiveCombatClient.class, "Coop puppet arena: the retry created ship"

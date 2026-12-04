@@ -114,6 +114,21 @@ public final class CoopSpawnLedger {
         return Decision.CREATE;
     }
 
+    /**
+     * Holds a frame that cannot be built yet - a station module waiting for its parent's frame - for
+     * {@code untilMillis}. The entry stays in the ledger (received, not live), but the retry path
+     * leaves it alone until the hold runs out: without this, {@link #dueRetries} would treat the
+     * fresh entry as immediately due and build the module as a standalone hull on the same frame the
+     * client decided to wait for its parent.
+     */
+    public void defer(int netId, long untilMillis) {
+        Entry entry = entries.get(netId);
+        if (entry == null || entry.live || entry.gone) {
+            return;
+        }
+        entry.nextAttemptAtMillis = Math.max(entry.nextAttemptAtMillis, untilMillis);
+    }
+
     /** The puppet exists in the arena now. */
     public void markCreated(int netId, long nowMillis) {
         Entry entry = entries.get(netId);
