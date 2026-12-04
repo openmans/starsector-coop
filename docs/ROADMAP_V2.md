@@ -89,36 +89,38 @@
 
 ## R0. Правда в документации (P0, до следующего релиза) — ВЫПОЛНЕНО (0.2.32)
 
+> Галочки ниже проставлены по итогам 0.2.32 (доки сверены с кодом); в 0.4.6 они не перепроверялись заново.
+
 Доки врут игроку в обе стороны: обещают удалённое (Wingman, headless, 4 игрока) и отрицают
 работающее (совместный бой, трейд, чат, шифрование, обломки). Это дешевле всего исправить и
 дороже всего оставить.
 
-- [ ] `docs/player/LISTING.md` — переписать с нуля: это документ эпохи до 0.2.6. Он отрицает
+- [x] `docs/player/LISTING.md` — переписать с нуля: это документ эпохи до 0.2.6. Он отрицает
       совместное пилотирование, трейд, чат, AES-GCM, 3–4 игроков и общие баунти, и утверждает,
       что бой ставит напарника на паузу.
-- [ ] Wingman: убрать из README/LIMITATIONS/INSTALL обещания «legacy-путь за `coop.wingmanBattles`»,
+- [x] Wingman: убрать из README/LIMITATIONS/INSTALL обещания «legacy-путь за `coop.wingmanBattles`»,
       «проброс 24816 TCP+UDP», «лаунчер ставит The Wingman Project для ручного пилотирования».
       В коде `tickWingmanPortMapper` — пустой no-op (`CoopNetPump.java:3983-3985`), `WINGMAN_HELLO`
       игнорируется (`:10629-10632`), опция в `HIDDEN_KEYS` (`CoopOptionsView.java:96-98`).
-- [ ] Пауза: README:26, LIMITATIONS:44-50, LISTING:46-48/77, INSTALL:570 утверждают, что бой
+- [x] Пауза: README:26, LIMITATIONS:44-50, LISTING:46-48/77, INSTALL:570 утверждают, что бой
       ставит мир на паузу. Факт: `coop.liveWorldInCombat=true` по умолчанию, и мир НЕ встаёт
       (`CoopSharedPauseCoordinator.java:213`). Переписать или честно описать опцию.
-- [ ] LIMITATIONS:68-70 «союзный обломок восстановить нельзя» — 0.2.25 добавил
+- [x] LIMITATIONS:68-70 «союзный обломок восстановить нельзя» — 0.2.25 добавил
       `CoopAllyRecoveryDialogPlugin`; заменить на фактическое поведение (25% корпуса, 15% CR, 2 D-мода,
       цена в supplies, `coop.lootSplit`).
-- [ ] INSTALL:455-468 — семь строк «no effect in this build» и опция `guestColonizationConsent`
+- [x] INSTALL:455-468 — семь строк «no effect in this build» и опция `guestColonizationConsent`
       больше не существуют (`INERT_KEYS` пуст, ключ удалён в 0.2.25). INSTALL:473-477 — «у maxGuests
       нет кнопок» неверно, степпер есть (`CoopOptionsView.java:145`).
-- [ ] «Один гость, clamp к 1» (LIMITATIONS:334-335, LISTING:135-136) — неверно, `maxGuests` 1..3
+- [x] «Один гость, clamp к 1» (LIMITATIONS:334-335, LISTING:135-136) — неверно, `maxGuests` 1..3
       (`CoopNetStartupConfig.java:457-466`).
-- [ ] Headless/Nexerelin: `roadmap.data.json:41` и CHANGELOG 0.2.20 обещают то, что удалено в 0.2.24
+- [x] Headless/Nexerelin: `roadmap.data.json:41` и CHANGELOG 0.2.20 обещают то, что удалено в 0.2.24
       и 0.2.25. Добавить в CHANGELOG пропущенные разделы 0.2.22–0.2.24.
-- [ ] Версии: README/LISTING/INSTALL/TEST-CHECKLIST застряли на 0.2.30 (чек-лист — на 0.2.25).
-- [ ] `docs/CODEBASE_MAP.md`: 95/113 констант вместо 115, ~9.5k строк вместо 13 480, 31 класс
+- [x] Версии: README/LISTING/INSTALL/TEST-CHECKLIST застряли на 0.2.30 (чек-лист — на 0.2.25).
+- [x] `docs/CODEBASE_MAP.md`: 95/113 констант вместо 115, ~9.5k строк вместо 13 480, 31 класс
       вместо 36, пакет `coop.combat.live` (7 классов) вообще отсутствует, Wingman описан как рабочий.
-- [ ] INSTALL не документирует `coop.liveWorldInCombat` и `coop.allyJoinRange`; player-доки не
+- [x] INSTALL не документирует `coop.liveWorldInCombat` и `coop.allyJoinRange`; player-доки не
       описывают титульный лобби-экран (F7) и per-player save vault.
-- [ ] Тултип пароля в лаунчере «Generated for you and included in the invite»
+- [x] Тултип пароля в лаунчере «Generated for you and included in the invite»
       (`CoopLauncherApp.java:736`) — генерация убрана в 0.2.26/0.2.28.
 - [ ] Решить судьбу `Coop Launcher.sh`: README обещает Linux/macOS, `package-release.ps1:373-375`
       его в zip не кладёт.
@@ -132,33 +134,33 @@ TEST-CHECKLIST нет версий ниже текущей; `node docs/roadmap_g
 
 Аудит B: 14 done, 10 partial, 3 missing. Поток сообщений на уровне типов полный — рвётся внутри.
 
-- [ ] **Корабли-призраки.** `detectShipLifecycleEvents` ходит только по текущему `engine.getShips()`
+- [x] **Корабли-призраки.** `detectShipLifecycleEvents` ходит только по текущему `engine.getShips()`
       (`CoopLiveCombatAuthority.java:459-483`): корабль, исчезнувший без перехода alive→dead
       (истребитель в ангаре, убранный хулк, снятая станция), остаётся на клиенте навсегда.
       Добавить set-difference по `shipToNetId` → `EVT_SHIP_REMOVED`, чистить карты.
-- [ ] **Застывшая арена при обрыве.** `CoopBattleBridge.java:534` не тикает кадр клиента, если
+- [x] **Застывшая арена при обрыве.** `CoopBattleBridge.java:534` не тикает кадр клиента, если
       `!isConnected`; `forceExit` доступен только по событию, которого уже не будет. Нужен watchdog
       «N секунд без `COMBAT_STATE`» → баннер + выход в кампанию/реконнект, и он должен работать при
       мёртвом сокете.
-- [ ] **Mid-battle join не отмечает зеркальный флот.** `handleMidBattleAllyJoinReply`
+- [x] **Mid-battle join не отмечает зеркальный флот.** `handleMidBattleAllyJoinReply`
       (`CoopNetPump.java:10935-10988`) не вызывает `notePartnerMirrorFleet` — единственный вызов на
       предбоевом пути (`:10912`). Итог: `partnerMirrorMemberIds` пуст → ни один корабль не считается
       партнёрским → `initialPilotNetId=0` → «подключился, но не летит». Плюс static-набор никогда
       не очищается (`CoopBattleBridge.java:386-405`).
-- [ ] **Guard повторного `COMBAT_INIT`** (`CoopNetPump.java:12205-12219`): сейчас сбрасывает клиент
+- [x] **Guard повторного `COMBAT_INIT`** (`CoopNetPump.java:12205-12219`): сейчас сбрасывает клиент
       и перевзводит запуск арены; следующий кадр удалит все уже стримленные корабли как «маркеры».
-- [ ] **Таймаут запуска арены** (`CoopNetPump.java:12294-12300`, `CoopLiveCombatSession.java:169-186`):
+- [x] **Таймаут запуска арены** (`CoopNetPump.java:12294-12300`, `CoopLiveCombatSession.java:169-186`):
       если `ui.startBattle` не дал боевого кадра, роль остаётся CLIENT с `clientArenaActive=true`
       навсегда — и следующий НАСТОЯЩИЙ бой трактуется как арена (не уходят `BATTLE_BEGIN/STATUS`,
       подавляется экран развёртывания).
-- [ ] **Доставка приказов.** `BATTLE_ORDER` обрабатывается только в боевом дреине
+- [x] **Доставка приказов.** `BATTLE_ORDER` обрабатывается только в боевом дреине
       (`CoopNetPump.java:5644-5647`); пришедший вне его — молча теряется, ACK не уходит
       (`CoopBattleBridge.java:815-826`), панель вечно показывает «KIND…» (`CoopTacticalMapPanel.java:412-425`).
       Нужен ACK-таймаут + ретрай + обработка вне боя (или явный отказ).
-- [ ] **Тайминг потерь союзника.** `ALLY_BATTLE_JOIN/RESULT` шлются только из кампанийного тика
+- [x] **Тайминг потерь союзника.** `ALLY_BATTLE_JOIN/RESULT` шлются только из кампанийного тика
       (`CoopNetPump.java:3805→10576`), замороженного на время боя пилота → приходят после боя, а при
       выходе в меню/обрыве теряются. Нужна отправка из боевого контекста или очередь на выход.
-- [ ] **Флаги состояния.** Клиент читает 4 из 8 (`CoopLiveCombatClient.java:509-542`):
+- [x] **Флаги состояния.** Клиент читает 4 из 8 (`CoopLiveCombatClient.java:509-542`):
       `FLAG_HULK/DEAD/RETREATED/FIGHTER` уходят в каждом семпле и не применяются — добивать
       корабли по ним, а не только по событиям.
 - [x] **Под-события боя.** `EVT_EMP_ARC`/`EVT_EXPLOSION` обрабатываются клиентом
@@ -167,12 +169,12 @@ TEST-CHECKLIST нет версий ниже текущей; `node docs/roadmap_g
 - [x] **Модули станций и истребители.** `ShipSpawn.module/parentNetId` на клиенте не читаются —
       модуль спавнится отдельным кораблём (`CoopLiveCombatClient.java:357-407`); истребитель с
       wing-идентификатором разворачивается целым звеном (`:368-371`).
-- [ ] **Пауза 3.5 с выбивает пилота.** `CoopRemotePilotShipAI.advance` не тикает на паузе, и первый
+- [x] **Пауза 3.5 с выбивает пилота.** `CoopRemotePilotShipAI.advance` не тикает на паузе, и первый
       кадр после снятия даёт `now-lastInput > INPUT_TIMEOUT_MILLIS` → `resetDefaultAI`
       (`CoopRemotePilotShipAI.java:33,77-88`). Считать таймаут по игровому времени.
-- [ ] **`coop.lootSplit` только на обломках.** Дележ считается лишь для восстановленных союзных
+- [x] **`coop.lootSplit` только на обломках.** Дележ считается лишь для восстановленных союзных
       обломков (`CoopNetPump.java:11313-11345`); послебоевой салвейдж пилота не делится вовсе.
-- [ ] **`EVT_PILOT_SWITCH` 1/-1** трактуется как дельта, а не netId (`CoopLiveCombatAuthority.java:441`);
+- [x] **`EVT_PILOT_SWITCH` 1/-1** трактуется как дельта, а не netId (`CoopLiveCombatAuthority.java:441`);
       netId начинается с 1 — латентная коллизия при переключении.
 
 **Приёмка:** (1) в бою с носителем после гибели истребителей `engine.getShips()` на клиенте и на
