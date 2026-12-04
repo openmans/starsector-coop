@@ -34,10 +34,11 @@ public final class CoopSandboxPanel {
         FIT
     }
 
-    /** Inside the fit tab, either the fit itself or the weapons for one slot. */
+    /** Inside the fit tab: the fit itself, the weapons for one slot, or the wing for one bay. */
     public enum Screen {
         LIST,
-        WEAPONS
+        WEAPONS,
+        WINGS
     }
 
     /** What a row or a key asks for. Selection acts stay inside the panel; the rest reach the caller. */
@@ -49,6 +50,10 @@ public final class CoopSandboxPanel {
         SELECT_SLOT,
         PICK_WEAPON,
         CLEAR_SLOT,
+        /** Open the wing picker for one launch bay. */
+        SELECT_BAY,
+        PICK_WING,
+        CLEAR_WING,
         /** Cycle the picked slot's weapon group 1-5. */
         CYCLE_SLOT_GROUP,
         /** Flip the picked slot's group between linked and alternating. */
@@ -152,6 +157,32 @@ public final class CoopSandboxPanel {
         }
     }
 
+    /** One launch bay of the ship being fitted, with the wing currently in it. */
+    public record BayRow(String slotId, String label, String wingId, String wingName) {
+
+        public BayRow {
+            slotId = slotId == null ? "" : slotId.trim();
+            label = label == null ? "" : label.trim();
+            wingId = wingId == null ? "" : wingId.trim();
+            wingName = wingName == null ? "" : wingName.trim();
+        }
+
+        public String rowLabel() {
+            String fitted = wingId.isEmpty()
+                    ? "(empty)" : (wingName.isEmpty() ? wingId : wingName);
+            return label + "  ->  " + fitted;
+        }
+    }
+
+    /** One wing in the wing-picking screen. */
+    public record WingRow(String wingId, String label) {
+
+        public WingRow {
+            wingId = wingId == null ? "" : wingId.trim();
+            label = label == null ? "" : label.trim();
+        }
+    }
+
     /** One hullmod in the fit screen. */
     public record ModRow(String modId, String label, boolean on) {
 
@@ -169,7 +200,18 @@ public final class CoopSandboxPanel {
                        List<CoopSandboxVariants.Choice> variants, String variantId,
                        List<CoopSandboxShip> ships, CoopSandboxShip ship,
                        List<String> factions, List<SlotRow> slots, List<WeaponRow> weapons,
-                       List<ModRow> mods, int vents, int caps, String status) {
+                       List<ModRow> mods, int vents, int caps, String status,
+                       List<BayRow> bays, List<WingRow> wings) {
+
+        /** Kept for callers that predate the fighter-wing section. */
+        public View(List<CoopSandboxHull> hulls, CoopSandboxHull hull,
+                    List<CoopSandboxVariants.Choice> variants, String variantId,
+                    List<CoopSandboxShip> ships, CoopSandboxShip ship, List<String> factions,
+                    List<SlotRow> slots, List<WeaponRow> weapons, List<ModRow> mods,
+                    int vents, int caps, String status) {
+            this(hulls, hull, variants, variantId, ships, ship, factions, slots, weapons, mods,
+                    vents, caps, status, List.of(), List.of());
+        }
 
         public View {
             hulls = hulls == null ? List.of() : List.copyOf(hulls);
@@ -181,12 +223,14 @@ public final class CoopSandboxPanel {
             weapons = weapons == null ? List.of() : List.copyOf(weapons);
             mods = mods == null ? List.of() : List.copyOf(mods);
             status = status == null ? "" : status.trim();
+            bays = bays == null ? List.of() : List.copyOf(bays);
+            wings = wings == null ? List.of() : List.copyOf(wings);
         }
 
         /** An empty view, for a panel that has no world yet. */
         public static View empty() {
             return new View(List.of(), null, List.of(), "", List.of(), null, List.of(), List.of(),
-                    List.of(), List.of(), 0, 0, "");
+                    List.of(), List.of(), 0, 0, "", List.of(), List.of());
         }
     }
 
@@ -237,6 +281,7 @@ public final class CoopSandboxPanel {
     private int variantIndex;
     private long shipId;
     private String pickSlot = "";
+    private String pickBay = "";
     private CoopSandboxFit draft = CoopSandboxFit.empty();
 
     private String search = "";
@@ -309,6 +354,10 @@ public final class CoopSandboxPanel {
         return pickSlot;
     }
 
+    public String pickBay() {
+        return pickBay;
+    }
+
     public CoopSandboxFit draftFit() {
         return draft;
     }
@@ -330,6 +379,7 @@ public final class CoopSandboxPanel {
         tab = value == null ? Tab.SPAWN : value;
         screen = Screen.LIST;
         pickSlot = "";
+        pickBay = "";
         rowIndex = 0;
         scroll = 0;
     }
@@ -345,6 +395,7 @@ public final class CoopSandboxPanel {
     public void endFit() {
         draft = CoopSandboxFit.empty();
         pickSlot = "";
+        pickBay = "";
         screen = Screen.LIST;
     }
 
@@ -437,9 +488,10 @@ public final class CoopSandboxPanel {
         }
         switch (key) {
             case org.lwjgl.input.Keyboard.KEY_ESCAPE -> {
-                if (screen == Screen.WEAPONS) {
+                if (screen != Screen.LIST) {
                     screen = Screen.LIST;
                     pickSlot = "";
+                    pickBay = "";
                     rowIndex = 0;
                     scroll = 0;
                     return Action.NONE;
@@ -570,6 +622,29 @@ public final class CoopSandboxPanel {
                 scroll = 0;
                 return Action.NONE;
             }
+            case SELECT_BAY -> {
+                pickBay = action.text();
+                screen = Screen.WINGS;
+                rowIndex = 0;
+                scroll = 0;
+                return Action.NONE;
+            }
+            case PICK_WING -> {
+                if (!pickBay.isEmpty()) {
+                    draft = draft.withWing(pickBay, action.text());
+                }
+                screen = Screen.LIST;
+                rowIndex = 0;
+                scroll = 0;
+                return Action.NONE;
+            }
+            case CLEAR_WING -> {
+                if (!pickBay.isEmpty()) {
+                    draft = draft.withWing(pickBay, "");
+                }
+                screen = Screen.LIST;
+                return Action.NONE;
+            }
             case PICK_WEAPON -> {
                 if (!pickSlot.isEmpty()) {
                     draft = action.text().isEmpty() ? draft.withWeapon(pickSlot, "")
@@ -634,9 +709,10 @@ public final class CoopSandboxPanel {
                 return Action.NONE;
             }
             case BACK -> {
-                if (screen == Screen.WEAPONS) {
+                if (screen != Screen.LIST) {
                     screen = Screen.LIST;
                     pickSlot = "";
+                    pickBay = "";
                     rowIndex = 0;
                 } else {
                     setTab(Tab.SHIPS);
@@ -852,6 +928,18 @@ public final class CoopSandboxPanel {
     private List<Spec> fitSpecs(View view) {
         List<Spec> out = new ArrayList<>();
         CoopSandboxShip ship = selectedShip(view);
+        if (screen == Screen.WINGS) {
+            out.add(Spec.header("Wings for bay " + pickBay));
+            out.add(Spec.action("Clear this bay", new Action(Act.CLEAR_WING, 0L, 0, pickBay)));
+            if (view.wings().isEmpty()) {
+                out.add(Spec.disabled("(no compatible wing)"));
+            }
+            for (WingRow row : view.wings()) {
+                out.add(Spec.action(row.label(), new Action(Act.PICK_WING, 0L, 0, row.wingId())));
+            }
+            out.add(Spec.action("Back to the fit", Action.of(Act.BACK)));
+            return out;
+        }
         if (screen == Screen.WEAPONS) {
             out.add(Spec.header("Weapons for slot " + pickSlot));
             CoopSandboxFit.Group group = draft.groupOf(pickSlot);
@@ -898,6 +986,14 @@ public final class CoopSandboxPanel {
         for (ModRow mod : view.mods()) {
             out.add(Spec.toggle((mod.on() ? "[X] " : "[ ] ") + mod.label(),
                     new Action(Act.TOGGLE_MOD, 0L, 0, mod.modId()), mod.on()));
+        }
+        out.add(Spec.header("Fighter wings (" + view.bays().size() + ")"));
+        if (view.bays().isEmpty()) {
+            out.add(Spec.disabled("(this hull has no launch bay)"));
+        }
+        for (BayRow bay : view.bays()) {
+            out.add(Spec.action(bay.rowLabel(),
+                    new Action(Act.SELECT_BAY, 0L, 0, bay.slotId())));
         }
         out.add(Spec.header("Flux"));
         out.add(Spec.action("Vents: " + view.vents() + "  (Enter +1, Left/Right -/+)",

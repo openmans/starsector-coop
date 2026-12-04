@@ -6,6 +6,7 @@ import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.combat.ShipAPI;
 import com.fs.starfarer.api.combat.ShipHullSpecAPI;
 import com.fs.starfarer.api.combat.ShipVariantAPI;
+import com.fs.starfarer.api.loading.FighterWingSpecAPI;
 import com.fs.starfarer.api.loading.HullModSpecAPI;
 import com.fs.starfarer.api.loading.VariantSource;
 import com.fs.starfarer.api.loading.WeaponGroupSpec;
@@ -48,6 +49,8 @@ public final class CoopSandboxCatalog {
     private final Map<String, List<CoopSandboxFitRules.Slot>> slotCache = new HashMap<>();
     private final Map<String, List<CoopSandboxFitRules.Mod>> modCache = new HashMap<>();
     private final Map<String, List<CoopSandboxFitRules.Weapon>> weaponCache = new HashMap<>();
+    private final Map<String, List<CoopSandboxWings.Bay>> bayCache = new HashMap<>();
+    private final Map<String, List<CoopSandboxWings.Choice>> wingChoiceCache = new HashMap<>();
     private final Map<String, CoopSandboxFit> stockFitCache = new HashMap<>();
     private final Map<String, String> weaponNameCache = new HashMap<>();
     private List<CoopSandboxHull> hullCache;
@@ -294,6 +297,7 @@ public final class CoopSandboxCatalog {
             }
             variant.setNumFluxVents(value.vents());
             variant.setNumFluxCapacitors(value.caps());
+            applyWings(variant, value);
             applyWeaponGroups(variant, value);
             return variant;
         } catch (RuntimeException | LinkageError ex) {
@@ -323,7 +327,8 @@ public final class CoopSandboxCatalog {
             List<String> sMods = variant.getSMods() == null ? List.of()
                     : new ArrayList<>(variant.getSMods());
             return new CoopSandboxFit(weapons, mods, sMods, variant.getNumFluxVents(),
-                    variant.getNumFluxCapacitors(), captureWeaponGroups(variant));
+                    variant.getNumFluxCapacitors(), captureWeaponGroups(variant),
+                    captureWings(variant));
         } catch (RuntimeException | LinkageError ex) {
             return CoopSandboxFit.empty();
         }
@@ -360,6 +365,64 @@ public final class CoopSandboxCatalog {
                     "Coop sandbox: could not read the variant's weapon groups");
         }
         return out;
+    }
+
+    /**
+     * The variant's wings as bay assignments. The engine order of {@code getWings()} matches
+     * {@code getLaunchBaysSlotIds()}; pairing them here is what lets a refit re-create the same wing
+     * in the same bay instead of losing it. Never null.
+     */
+    static List<CoopSandboxFit.Wing> captureWings(ShipVariantAPI variant) {
+        List<CoopSandboxFit.Wing> out = new ArrayList<>();
+        try {
+            List<String> bayIds = variant == null ? null : variant.getLaunchBaysSlotIds();
+            List<String> wingIds = variant == null ? null : variant.getWings();
+            if (bayIds == null || wingIds == null) {
+                return out;
+            }
+            int count = Math.min(bayIds.size(), wingIds.size());
+            for (int index = 0; index < count; index++) {
+                String bay = bayIds.get(index);
+                String wing = wingIds.get(index);
+                if (bay != null && !bay.isBlank() && wing != null && !wing.isBlank()) {
+                    out.add(new CoopSandboxFit.Wing(bay, wing));
+                }
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.info(CoopSandboxCatalog.class,
+                    "Coop sandbox: could not read the variant's fighter wings");
+        }
+        return out;
+    }
+
+    /**
+     * Puts the fit's wings into the variant's bays. Every launch bay is written explicitly, so a bay
+     * the fit leaves empty really is empty after a refit and cannot inherit a stock wing; the cabin
+     * a hull builds in itself is untouched because {@code getLaunchBaysSlotIds} only lists real bays.
+     */
+    static void applyWings(ShipVariantAPI variant, CoopSandboxFit fit) {
+        if (variant == null) {
+            return;
+        }
+        try {
+            List<String> bayIds = variant.getLaunchBaysSlotIds();
+            if (bayIds == null || bayIds.isEmpty()) {
+                return;
+            }
+            for (int index = 0; index < bayIds.size(); index++) {
+                String bay = bayIds.get(index);
+                String wingId = fit == null ? "" : fit.wingOf(bay);
+                try {
+                    variant.setWingId(index, wingId.isEmpty() ? null : wingId);
+                } catch (RuntimeException | LinkageError ex) {
+                    // A variant that insists on a string still gets "empty", not a stale wing.
+                    variant.setWingId(index, wingId);
+                }
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopSandboxCatalog.class,
+                    "Coop sandbox: could not apply the fit's fighter wings", ex);
+        }
     }
 
     /**
@@ -603,6 +666,97 @@ public final class CoopSandboxCatalog {
         return out;
     }
 
+    // ---- fighter wings --------------------------------------------------------------------------
+
+    /** Every launch bay of a hull, in hull order. Never null. */
+    public List<CoopSandboxWings.Bay> bays(String hullId) {
+        String id = hullId == null ? "" : hullId.trim();
+        if (id.isEmpty()) {
+            return List.of();
+        }
+        List<CoopSandboxWings.Bay> cached = bayCache.get(id);
+        if (cached != null) {
+            return cached;
+        }
+        List<CoopSandboxWings.Bay> out = new ArrayList<>();
+        for (CoopSandboxFitRules.Slot slot : slots(id)) {
+            if (!CoopSandboxWings.LAUNCH_BAY.equals(slot.type()) || slot.builtIn()
+                    || slot.decorative() || slot.system()) {
+                continue;
+            }
+            out.add(new CoopSandboxWings.Bay(slot.slotId(), slot.size(), slot.type()));
+        }
+        bayCache.put(id, List.copyOf(out));
+        return bayCache.get(id);
+    }
+
+    /** The wings the dialog may offer for one bay, by name. Never null. */
+    public List<CoopSandboxWings.Choice> wings(String hullId, String baySlotId) {
+        String hull = hullId == null ? "" : hullId.trim();
+        String bayId = baySlotId == null ? "" : baySlotId.trim();
+        String key = hull + "|" + bayId;
+        List<CoopSandboxWings.Choice> cached = wingChoiceCache.get(key);
+        if (cached != null) {
+            return cached;
+        }
+        List<CoopSandboxWings.Choice> all = new ArrayList<>();
+        try {
+            SettingsAPI settings = Global.getSettings();
+            if (settings != null && settings.getAllFighterWingSpecs() != null) {
+                for (FighterWingSpecAPI spec : settings.getAllFighterWingSpecs()) {
+                    if (spec == null || spec.getId() == null || spec.getId().isBlank()) {
+                        continue;
+                    }
+                    String size = "";
+                    try {
+                        ShipVariantAPI variant = spec.getVariant();
+                        if (variant != null && variant.getHullSize() != null) {
+                            size = variant.getHullSize().name();
+                        }
+                    } catch (RuntimeException | LinkageError ignored) {
+                    }
+                    boolean hidden = false;
+                    try {
+                        hidden = spec.hasTag("hide_in_codex");
+                    } catch (RuntimeException | LinkageError ignored) {
+                    }
+                    all.add(new CoopSandboxWings.Choice(spec.getId(), spec.getWingName(),
+                            spec.getRoleDesc(), size, hidden));
+                }
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopSandboxCatalog.class,
+                    "Coop sandbox: could not read the fighter wing catalog", ex);
+        }
+        CoopSandboxWings.Bay bay = null;
+        for (CoopSandboxWings.Bay candidate : bays(hull)) {
+            if (candidate.slotId().equals(bayId)) {
+                bay = candidate;
+                break;
+            }
+        }
+        List<CoopSandboxWings.Choice> out = CoopSandboxWings.compatible(bay, all);
+        wingChoiceCache.put(key, out);
+        return out;
+    }
+
+    /** A wing's display name, or its id when the catalog cannot name it. */
+    public String wingName(String wingId) {
+        String id = wingId == null ? "" : wingId.trim();
+        if (id.isEmpty()) {
+            return "";
+        }
+        try {
+            SettingsAPI settings = Global.getSettings();
+            FighterWingSpecAPI spec = settings == null ? null : settings.getFighterWingSpec(id);
+            if (spec != null && spec.getWingName() != null && !spec.getWingName().isBlank()) {
+                return spec.getWingName();
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+        }
+        return id;
+    }
+
     /** A weapon's display name, or its id when the catalog cannot name it. Cached. */
     public String weaponName(String weaponId) {
         String id = weaponId == null ? "" : weaponId.trim();
@@ -632,6 +786,8 @@ public final class CoopSandboxCatalog {
         slotCache.clear();
         modCache.clear();
         weaponCache.clear();
+        bayCache.clear();
+        wingChoiceCache.clear();
         stockFitCache.clear();
         weaponNameCache.clear();
         hullCache = null;

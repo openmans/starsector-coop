@@ -743,6 +743,13 @@ public class CoopNetPump implements EveryFrameScript {
     private String sandboxSlotsKey = "";
     private java.util.List<coop.sandbox.CoopSandboxPanel.SlotRow> sandboxSlots =
             java.util.List.of();
+    /** The fighter-wing cache: the hull's bays, and the wings for one picked bay. */
+    private String sandboxBaysKey = "";
+    private java.util.List<coop.sandbox.CoopSandboxPanel.BayRow> sandboxBays =
+            java.util.List.of();
+    private String sandboxWingChoicesKey = "";
+    private java.util.List<coop.sandbox.CoopSandboxPanel.WingRow> sandboxWingChoices =
+            java.util.List.of();
     /** Baldur's Gate 3-style live dialog spectator window (auto-pulls partner into Host/Guest dialogs). */
     private final coop.ui.CoopDialogController dialogSpectatorDialogs =
             new coop.ui.CoopDialogController("dialogSpectator", this::nowMillis);
@@ -14472,6 +14479,8 @@ public class CoopNetPump implements EveryFrameScript {
         java.util.List<coop.sandbox.CoopSandboxPanel.SlotRow> slots = java.util.List.of();
         java.util.List<coop.sandbox.CoopSandboxPanel.WeaponRow> weapons = java.util.List.of();
         java.util.List<coop.sandbox.CoopSandboxPanel.ModRow> mods = java.util.List.of();
+        java.util.List<coop.sandbox.CoopSandboxPanel.BayRow> bays = java.util.List.of();
+        java.util.List<coop.sandbox.CoopSandboxPanel.WingRow> wings = java.util.List.of();
         int vents = sandboxPanel.draftFit().vents();
         int caps = sandboxPanel.draftFit().caps();
         if (ship != null && sandboxPanel.tab() == coop.sandbox.CoopSandboxPanel.Tab.FIT) {
@@ -14516,6 +14525,34 @@ public class CoopNetPump implements EveryFrameScript {
                         sandboxPanel.draftFit().hasHullMod(row.modId())));
             }
             mods = modRows;
+            String bayKey = fitHull + "\u0001" + sandboxPanel.draftFit().hashCode();
+            if (!bayKey.equals(sandboxBaysKey)) {
+                java.util.List<coop.sandbox.CoopSandboxPanel.BayRow> rows =
+                        new java.util.ArrayList<>();
+                for (coop.sandbox.CoopSandboxWings.Bay bay : sandboxCatalog.bays(fitHull)) {
+                    String wingId = sandboxPanel.draftFit().wingOf(bay.slotId());
+                    rows.add(new coop.sandbox.CoopSandboxPanel.BayRow(bay.slotId(), bay.describe(),
+                            wingId, wingId.isEmpty() ? "" : sandboxCatalog.wingName(wingId)));
+                }
+                sandboxBays = rows;
+                sandboxBaysKey = bayKey;
+            }
+            bays = sandboxBays;
+            if (sandboxPanel.screen() == coop.sandbox.CoopSandboxPanel.Screen.WINGS) {
+                String wingKey = fitHull + "\u0001" + sandboxPanel.pickBay();
+                if (!wingKey.equals(sandboxWingChoicesKey)) {
+                    java.util.List<coop.sandbox.CoopSandboxPanel.WingRow> rows =
+                            new java.util.ArrayList<>();
+                    for (coop.sandbox.CoopSandboxWings.Choice choice
+                            : sandboxCatalog.wings(fitHull, sandboxPanel.pickBay())) {
+                        rows.add(new coop.sandbox.CoopSandboxPanel.WingRow(choice.wingId(),
+                                choice.label()));
+                    }
+                    sandboxWingChoices = rows;
+                    sandboxWingChoicesKey = wingKey;
+                }
+                wings = sandboxWingChoices;
+            }
             if (sandboxPanel.screen() == coop.sandbox.CoopSandboxPanel.Screen.WEAPONS) {
                 String pickKey = fitHull + "\u0001" + sandboxPanel.pickSlot();
                 if (!pickKey.equals(sandboxWeaponsKey)) {
@@ -14543,7 +14580,7 @@ public class CoopNetPump implements EveryFrameScript {
         }
         return new coop.sandbox.CoopSandboxPanel.View(sandboxHulls, hull, sandboxVariants, variantId, ships,
                 ship, coop.sandbox.CoopSandboxFilters.factions(sandboxCatalog.hulls()),
-                slots, weapons, mods, vents, caps, status);
+                slots, weapons, mods, vents, caps, status, bays, wings);
     }
 
     /**
@@ -14954,6 +14991,10 @@ public class CoopNetPump implements EveryFrameScript {
         sandboxMods = java.util.List.of();
         sandboxSlotsKey = "";
         sandboxSlots = java.util.List.of();
+        sandboxBaysKey = "";
+        sandboxBays = java.util.List.of();
+        sandboxWingChoicesKey = "";
+        sandboxWingChoices = java.util.List.of();
         sandboxCatalog.resetCaches();
     }
 

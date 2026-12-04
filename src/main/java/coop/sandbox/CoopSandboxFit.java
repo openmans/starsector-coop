@@ -33,9 +33,13 @@ import java.util.TreeSet;
  * type and autofire default are therefore stored here and rebuilt explicitly by the catalog. A slot
  * with no assignment is group 1, linked, autofire on - the engine's own default - so an old wire
  * body without a {@code G} section keeps the behaviour it had.
+ *
+ * <p><b>Fighter wings are part of the fit too.</b> Each entry names a launch bay by slot id, not by
+ * index, so a refit that re-creates the hull cannot shuffle the wing into another bay; the catalog
+ * resolves the slot to the bay index the engine wants.
  */
 public record CoopSandboxFit(List<Fitted> weapons, List<String> hullMods, List<String> sMods,
-                             int vents, int caps, List<Group> groups) {
+                             int vents, int caps, List<Group> groups, List<Wing> wings) {
 
     /** The highest weapon group the dialog offers, matching the cockpit's 1-5 keys. */
     public static final int MAX_GROUP = 5;
@@ -89,6 +93,19 @@ public record CoopSandboxFit(List<Fitted> weapons, List<String> hullMods, List<S
         return new Group(slotId, MIN_GROUP, Group.LINKED, true);
     }
 
+    /** One launch bay's fighter wing. The slot id, not an index, is what survives a hull rebuild. */
+    public record Wing(String slotId, String wingId) {
+
+        public Wing {
+            slotId = slotId == null ? "" : slotId.trim();
+            wingId = wingId == null ? "" : wingId.trim();
+        }
+
+        public boolean isFitted() {
+            return !slotId.isEmpty() && !wingId.isEmpty();
+        }
+    }
+
     /** Canonical type: unknown or blank input is {@code LINKED}, never null. */
     static String canonGroupType(String value) {
         String text = value == null ? "" : value.trim().toUpperCase(Locale.ROOT);
@@ -106,7 +123,13 @@ public record CoopSandboxFit(List<Fitted> weapons, List<String> hullMods, List<S
     /** Kept for the pre-groups call sites: a fit with no explicit layout. */
     public CoopSandboxFit(List<Fitted> weapons, List<String> hullMods, List<String> sMods,
                           int vents, int caps) {
-        this(weapons, hullMods, sMods, vents, caps, List.of());
+        this(weapons, hullMods, sMods, vents, caps, List.of(), List.of());
+    }
+
+    /** Kept for the pre-wings call sites: a fit with groups but no fighters. */
+    public CoopSandboxFit(List<Fitted> weapons, List<String> hullMods, List<String> sMods,
+                          int vents, int caps, List<Group> groups) {
+        this(weapons, hullMods, sMods, vents, caps, groups, List.of());
     }
 
     public CoopSandboxFit {
@@ -136,6 +159,15 @@ public record CoopSandboxFit(List<Fitted> weapons, List<String> hullMods, List<S
             }
         }
         groups = List.copyOf(groupBySlot.values());
+        Map<String, Wing> wingBySlot = new LinkedHashMap<>();
+        if (wings != null) {
+            for (Wing wing : wings) {
+                if (wing != null && !wing.slotId().isEmpty()) {
+                    wingBySlot.put(wing.slotId(), wing);
+                }
+            }
+        }
+        wings = List.copyOf(wingBySlot.values());
     }
 
     /** A fit with no weapons and no mods, which is the empty hull the picker offers. */
@@ -181,25 +213,27 @@ public record CoopSandboxFit(List<Fitted> weapons, List<String> hullMods, List<S
         for (Map.Entry<String, String> entry : bySlot.entrySet()) {
             next.add(new Fitted(entry.getKey(), entry.getValue()));
         }
-        return new CoopSandboxFit(next, hullMods, sMods, vents, caps, groups);
+        return new CoopSandboxFit(next, hullMods, sMods, vents, caps, groups, wings);
     }
 
     /** The same fit with one hullmod on or off. */
     public CoopSandboxFit withHullMod(String modId, boolean on) {
-        return new CoopSandboxFit(weapons, toggled(hullMods, modId, on), sMods, vents, caps, groups);
+        return new CoopSandboxFit(weapons, toggled(hullMods, modId, on), sMods, vents, caps, groups,
+                wings);
     }
 
     /** The same fit with one S-mod on or off. */
     public CoopSandboxFit withSMod(String modId, boolean on) {
-        return new CoopSandboxFit(weapons, hullMods, toggled(sMods, modId, on), vents, caps, groups);
+        return new CoopSandboxFit(weapons, hullMods, toggled(sMods, modId, on), vents, caps, groups,
+                wings);
     }
 
     public CoopSandboxFit withVents(int value) {
-        return new CoopSandboxFit(weapons, hullMods, sMods, value, caps, groups);
+        return new CoopSandboxFit(weapons, hullMods, sMods, value, caps, groups, wings);
     }
 
     public CoopSandboxFit withCaps(int value) {
-        return new CoopSandboxFit(weapons, hullMods, sMods, vents, value, groups);
+        return new CoopSandboxFit(weapons, hullMods, sMods, vents, value, groups, wings);
     }
 
     // ---- weapon groups --------------------------------------------------------------------------
@@ -286,7 +320,7 @@ public record CoopSandboxFit(List<Fitted> weapons, List<String> hullMods, List<S
         }
         bySlot.put(value.slotId(), value);
         return new CoopSandboxFit(weapons, hullMods, sMods, vents, caps,
-                new ArrayList<>(bySlot.values()));
+                new ArrayList<>(bySlot.values()), wings);
     }
 
     /** The same fit with one slot's group, type and autofire set in one edit. */
@@ -297,7 +331,58 @@ public record CoopSandboxFit(List<Fitted> weapons, List<String> hullMods, List<S
     /** Drops the explicit layout: every slot falls back to group 1, linked, autofire on. */
     public CoopSandboxFit clearGroups() {
         return groups.isEmpty() ? this
-                : new CoopSandboxFit(weapons, hullMods, sMods, vents, caps, List.of());
+                : new CoopSandboxFit(weapons, hullMods, sMods, vents, caps, List.of(), wings);
+    }
+
+    // ---- fighter wings --------------------------------------------------------------------------
+
+    /** The wing id in one launch bay, or {@code ""} when the bay is empty. */
+    public String wingOf(String slotId) {
+        String slot = slotId == null ? "" : slotId.trim();
+        if (slot.isEmpty()) {
+            return "";
+        }
+        for (Wing wing : wings) {
+            if (wing.slotId().equals(slot)) {
+                return wing.wingId();
+            }
+        }
+        return "";
+    }
+
+    public boolean hasWing(String slotId) {
+        return !wingOf(slotId).isEmpty();
+    }
+
+    /** The same fit with one bay's wing set, or cleared for an empty wing id. */
+    public CoopSandboxFit withWing(String slotId, String wingId) {
+        String slot = slotId == null ? "" : slotId.trim();
+        if (slot.isEmpty()) {
+            return this;
+        }
+        Map<String, Wing> bySlot = new LinkedHashMap<>();
+        for (Wing wing : wings) {
+            bySlot.put(wing.slotId(), wing);
+        }
+        String value = wingId == null ? "" : wingId.trim();
+        if (value.isEmpty()) {
+            bySlot.remove(slot);
+        } else {
+            bySlot.put(slot, new Wing(slot, value));
+        }
+        return new CoopSandboxFit(weapons, hullMods, sMods, vents, caps, groups,
+                new ArrayList<>(bySlot.values()));
+    }
+
+    /** How many bays carry a wing. */
+    public int wingCount() {
+        int count = 0;
+        for (Wing wing : wings) {
+            if (wing.isFitted()) {
+                count++;
+            }
+        }
+        return count;
     }
 
     public boolean hasHullMod(String modId) {
@@ -308,9 +393,10 @@ public record CoopSandboxFit(List<Fitted> weapons, List<String> hullMods, List<S
         return sMods.contains(nullToEmpty(modId));
     }
 
-    /** True when nothing is fitted: no weapons, no mods, no extra flux. */
+    /** True when nothing is fitted: no weapons, no mods, no extra flux, no wings. */
     public boolean isEmpty() {
-        return weapons.isEmpty() && hullMods.isEmpty() && sMods.isEmpty() && vents == 0 && caps == 0;
+        return weapons.isEmpty() && hullMods.isEmpty() && sMods.isEmpty() && vents == 0 && caps == 0
+                && wings.isEmpty();
     }
 
     public int weaponCount() {
@@ -335,6 +421,10 @@ public record CoopSandboxFit(List<Fitted> weapons, List<String> hullMods, List<S
         }
         if (vents > 0 || caps > 0) {
             sb.append(", ").append(vents).append(" vents, ").append(caps).append(" caps");
+        }
+        if (!wings.isEmpty()) {
+            sb.append(", ").append(wings.size())
+                    .append(wings.size() == 1 ? " wing" : " wings");
         }
         return sb.toString();
     }
@@ -391,6 +481,21 @@ public record CoopSandboxFit(List<Fitted> weapons, List<String> hullMods, List<S
             }
             any = true;
         }
+        if (!wings.isEmpty()) {
+            if (any) {
+                sb.append('~');
+            }
+            sb.append("F:");
+            boolean firstWing = true;
+            for (Wing wing : wings) {
+                if (!firstWing) {
+                    sb.append(';');
+                }
+                sb.append(wing.slotId()).append('=').append(wing.wingId());
+                firstWing = false;
+            }
+            any = true;
+        }
         if (vents > 0) {
             if (any) {
                 sb.append('~');
@@ -416,6 +521,7 @@ public record CoopSandboxFit(List<Fitted> weapons, List<String> hullMods, List<S
         List<String> mods = new ArrayList<>();
         List<String> sMods = new ArrayList<>();
         List<Group> groups = new ArrayList<>();
+        List<Wing> wings = new ArrayList<>();
         int vents = 0;
         int caps = 0;
         for (String section : body.split("~")) {
@@ -463,12 +569,25 @@ public record CoopSandboxFit(List<Fitted> weapons, List<String> hullMods, List<S
                 }
                 case "V" -> vents = parseInt(value, 0);
                 case "C" -> caps = parseInt(value, 0);
+                case "F" -> {
+                    for (String pair : value.split(";")) {
+                        int eq = pair.indexOf('=');
+                        if (eq <= 0) {
+                            continue;
+                        }
+                        String slot = pair.substring(0, eq).trim();
+                        String wing = pair.substring(eq + 1).trim();
+                        if (!slot.isEmpty() && !wing.isEmpty()) {
+                            wings.add(new Wing(slot, wing));
+                        }
+                    }
+                }
                 default -> {
                     // A section from a future build is ignored rather than misread.
                 }
             }
         }
-        return new CoopSandboxFit(weapons, mods, sMods, vents, caps, groups);
+        return new CoopSandboxFit(weapons, mods, sMods, vents, caps, groups, wings);
     }
 
     private static List<String> normaliseIds(List<String> ids) {

@@ -288,6 +288,65 @@ class CoopSandboxPanelTest {
     }
 
     @Test
+    void aLaunchBayOpensItsWingPickerAndThePickLandsInTheDraft() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        panel.open();
+        CoopSandboxShip ship = new CoopSandboxShip(1L, 11, "condor", "", "Condor", 0, true, "",
+                "host", 1_000L);
+        panel.beginFit(ship, CoopSandboxFit.empty());
+        CoopSandboxPanel.View base = view();
+        List<CoopSandboxPanel.BayRow> bays = List.of(
+                new CoopSandboxPanel.BayRow("WS 010", "WS 010 [medium bay]", "", ""),
+                new CoopSandboxPanel.BayRow("WS 011", "WS 011 [medium bay]", "talon", "Talon"));
+        List<CoopSandboxPanel.WingRow> wings = List.of(
+                new CoopSandboxPanel.WingRow("talon", "Talon (fighter)"),
+                new CoopSandboxPanel.WingRow("broadsword", "Broadsword (bomber)"));
+        CoopSandboxPanel.View wingView = new CoopSandboxPanel.View(base.hulls(), base.hull(),
+                base.variants(), base.variantId(), base.ships(), base.ship(), base.factions(),
+                base.slots(), base.weapons(), base.mods(), base.vents(), base.caps(),
+                base.status(), bays, wings);
+
+        panel.layout(wingView, 1280f, 720f);
+        CoopSandboxPanel.Row bay = row(panel, "WS 010");
+        assertNotNull(bay);
+        panel.onClick(bay.rect().x() + 4f, bay.rect().y() + 4f, wingView);
+        assertEquals(CoopSandboxPanel.Screen.WINGS, panel.screen());
+        assertEquals("WS 010", panel.pickBay());
+
+        panel.layout(wingView, 1280f, 720f);
+        CoopSandboxPanel.Row pick = row(panel, "Broadsword");
+        assertNotNull(pick);
+        panel.onClick(pick.rect().x() + 4f, pick.rect().y() + 4f, wingView);
+        assertEquals(CoopSandboxPanel.Screen.LIST, panel.screen());
+        assertEquals("broadsword", panel.draftFit().wingOf("WS 010"));
+    }
+
+    @Test
+    void theWingPickerCanClearABay() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        panel.open();
+        CoopSandboxShip ship = new CoopSandboxShip(1L, 11, "condor", "", "Condor", 0, true, "",
+                "host", 1_000L);
+        panel.beginFit(ship, CoopSandboxFit.empty().withWing("WS 010", "talon"));
+        CoopSandboxPanel.View base = view();
+        List<CoopSandboxPanel.BayRow> bays = List.of(
+                new CoopSandboxPanel.BayRow("WS 010", "WS 010 [medium bay]", "talon", "Talon"));
+        CoopSandboxPanel.View wingView = new CoopSandboxPanel.View(base.hulls(), base.hull(),
+                base.variants(), base.variantId(), base.ships(), base.ship(), base.factions(),
+                base.slots(), base.weapons(), base.mods(), base.vents(), base.caps(),
+                base.status(), bays, List.of());
+        panel.layout(wingView, 1280f, 720f);
+        CoopSandboxPanel.Row bay = row(panel, "WS 010");
+        assertNotNull(bay);
+        panel.onClick(bay.rect().x() + 4f, bay.rect().y() + 4f, wingView);
+        panel.layout(wingView, 1280f, 720f);
+        CoopSandboxPanel.Row clear = row(panel, "Clear this bay");
+        assertNotNull(clear);
+        panel.onClick(clear.rect().x() + 4f, clear.rect().y() + 4f, wingView);
+        assertEquals("", panel.draftFit().wingOf("WS 010"));
+    }
+
+    @Test
     void aHullmodRowTogglesInTheDraftAndTheVentRowAdjusts() {
         CoopSandboxPanel panel = new CoopSandboxPanel();
         panel.open();

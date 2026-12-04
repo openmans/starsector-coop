@@ -187,4 +187,37 @@ class CoopSandboxFitTest {
         assertEquals(1, fit.groupNumberOf("ws1"));
         assertTrue(fit.groupOf("ws1").isDefault());
     }
+
+    @Test
+    void wingsAreKeyedByBayAndSurviveTheWire() {
+        CoopSandboxFit fit = CoopSandboxFit.empty()
+                .withWing("WS 010", "talon")
+                .withWing("WS 011", "broadsword");
+        assertEquals("talon", fit.wingOf("WS 010"));
+        assertEquals(2, fit.wingCount());
+        CoopSandboxFit decoded = CoopSandboxFit.decode(fit.encode());
+        assertEquals(fit, decoded);
+        assertEquals("broadsword", decoded.wingOf("WS 011"));
+    }
+
+    @Test
+    void theNewestWingForABayWinsAndAnEmptyWingClearsIt() {
+        CoopSandboxFit fit = CoopSandboxFit.empty()
+                .withWing("WS 010", "talon")
+                .withWing("WS 010", "wasp")
+                .withWing("WS 011", "broadsword")
+                .withWing("WS 010", "");
+        assertEquals("", fit.wingOf("WS 010"));
+        assertEquals(1, fit.wingCount());
+        assertEquals("broadsword", fit.wingOf("WS 011"));
+        assertEquals(fit, fit.withWing("", "talon"));
+    }
+
+    @Test
+    void aFitWithWingsIsNotEmptyAndTheSummaryNamesThem() {
+        CoopSandboxFit fit = CoopSandboxFit.empty().withWing("WS 010", "talon");
+        assertFalse(fit.isEmpty());
+        assertTrue(fit.summary().contains("0 weapons"));
+        assertTrue(fit.summary().contains("1 wing"));
+    }
 }
