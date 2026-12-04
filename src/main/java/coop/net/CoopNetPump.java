@@ -1438,6 +1438,12 @@ public class CoopNetPump implements EveryFrameScript {
         // section disappears on the first matching sample; the press re-sends or asks the host.
         this.intelFeed.setDesyncRepairHook(this::isDesyncRepairAvailable,
                 this::desyncRepairComponent, this::requestCanonicalResend);
+        // R10.4: the Colonies section. Rows are read live from the engine and the session (a colony
+        // list that is one frame stale is a list a player clicks at the wrong colony), and every
+        // button funnels through one dispatcher so the action set stays a single switch.
+        this.intelFeed.setColonyHooks(this::colonyRows, this::handleColonyAction,
+                campaignReplicator::incomingColonyVoteForUi,
+                campaignReplicator::outgoingColonyVoteForUi);
         this.sessionState.setMaxGuests(this.service.peerCapacity());
         coop.ui.CoopSessionIntelFeed.install(this.intelFeed);
         // Phase 28: same static-handle argument. The options page is constructed by the intel screen
@@ -13679,28 +13685,53 @@ public class CoopNetPump implements EveryFrameScript {
      * @return true when the message went out
      */
     public boolean requestMapMarkAt(float x, float y, String label) {
+        String locationId = "";
+        String locationNameText = "";
+        try {
+            SectorAPI sector = Global.getSector();
+            CampaignFleetAPI player = sector == null ? null : sector.getPlayerFleet();
+            com.fs.starfarer.api.campaign.LocationAPI where =
+                    player == null ? null : player.getContainingLocation();
+            if (where != null) {
+                locationId = where.getId() == null ? "" : where.getId();
+                locationNameText = locationName(where);
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // A mark without a location is still a point the partner can look at.
+        }
+        return requestMapMarkAt(x, y, label, locationId, locationNameText);
+    }
+
+    /**
+     * R10.5: the same mark, aimed at an explicit location rather than the player's own. The
+     * defence button marks the colony's system while the player may still be in another one, and a
+     * mark that named the player's current system would point the partner at the wrong place.
+     */
+    public boolean requestMapMarkAt(float x, float y, String label, String locationId) {
+        String name = "";
+        try {
+            SectorAPI sector = Global.getSector();
+            com.fs.starfarer.api.campaign.StarSystemAPI system =
+                    sector == null || locationId == null || locationId.isEmpty()
+                            ? null : sector.getStarSystem(locationId);
+            name = system == null ? "" : locationName(system);
+        } catch (RuntimeException | LinkageError ignored) {
+            name = "";
+        }
+        return requestMapMarkAt(x, y, label, locationId, name);
+    }
+
+    private boolean requestMapMarkAt(float x, float y, String label, String locationId,
+                                     String locationNameText) {
         long now = clockMillis.getAsLong();
         try {
             if (!canSendMapMark()) {
                 return false;
             }
-            String locationId = "";
-            String locationNameText = "";
-            try {
-                SectorAPI sector = Global.getSector();
-                CampaignFleetAPI player = sector == null ? null : sector.getPlayerFleet();
-                com.fs.starfarer.api.campaign.LocationAPI where =
-                        player == null ? null : player.getContainingLocation();
-                if (where != null) {
-                    locationId = where.getId() == null ? "" : where.getId();
-                    locationNameText = locationName(where);
-                }
-            } catch (RuntimeException | LinkageError ignored) {
-                // A mark without a location is still a point the partner can look at.
-            }
+            String safeLocationId = locationId == null ? "" : locationId;
             String safeLabel = label == null ? "" : label.trim();
             CoopMessages.Message outgoing = CoopMessages.mapMark(sessionState.sessionId(),
-                    service.nextSeq(), now, locationId, x, y, safeLabel,
+                    service.nextSeq(), now, safeLocationId, x, y, safeLabel,
                     now, safeLocalDisplayName());
             service.send(outgoing);
             log("outbound", outgoing);
@@ -13709,7 +13740,7 @@ public class CoopNetPump implements EveryFrameScript {
             coop.ui.CoopHudNotice.show(own, now);
             postMarkChatLine(safeLocalDisplayName(), safeLabel, locationNameText, x, y);
             CoopLog.info(CoopNetPump.class, "Coop map mark sent from the cursor: label=" + safeLabel
-                    + " location=" + locationId + " x=" + x + " y=" + y);
+                    + " location=" + safeLocationId + " x=" + x + " y=" + y);
             noteMapMarkFirstUse();
             return true;
         } catch (RuntimeException | LinkageError ex) {
@@ -14048,6 +14079,140 @@ public class CoopNetPump implements EveryFrameScript {
         partnerWhereComputedAtMillis = now;
         partnerWhereCache = computePartnerWhere();
         return partnerWhereCache;
+    }
+
+    // ---- R10: the Colonies section --------------------------------------------------------------
+
+    /**
+     * The rows the Coop Session "Colonies" section draws.
+     *
+     * <p>Every figure is a read of the local engine plus the session's own knowledge of where the
+     * two players are; nothing is requested from the partner, because both engines already hold the
+     * same replicated colony state and a second source would be a second truth.
+     */
+    private java.util.List<coop.colony.CoopColonyBoard.Row> colonyRows() {
+        String localId = sessionState.localPlayerId();
+        String localName = sessionState.localName();
+        String partnerId = sessionState.remotePlayerId() == null
+                ? "" : sessionState.remotePlayerId();
+        String partnerName = sessionState.remoteName() == null ? "" : sessionState.remoteName();
+        String localSystem = localSystemName();
+        String partnerSystem = "";
+        try {
+            coop.ui.CoopPartnerWhere where = partnerWhere();
+            if (where != null && where.known()) {
+                partnerSystem = where.systemName();
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // The rows still render; the "players here" column says nobody rather than guessing.
+        }
+        java.util.List<coop.colony.CoopColonyBoard.Row> rows = coop.colony.CoopColonyBoard.rows(
+                localId, localName, partnerId, partnerName, localSystem, partnerSystem,
+                campaignReplicator.colonySharedEverywhere(),
+                campaignReplicator.colonyContributionsForUi(),
+                campaignReplicator.incomingColonyVoteForUi());
+        java.util.List<coop.colony.CoopColonyBoard.Row> annotated =
+                new java.util.ArrayList<>(rows.size());
+        for (coop.colony.CoopColonyBoard.Row row : rows) {
+            annotated.add(row.withSessionNotes(
+                    campaignReplicator.colonyEditRequestFor(row.marketId()),
+                    campaignReplicator.defenceClaimFor(row.marketId())));
+        }
+        return annotated;
+    }
+
+    /**
+     * One Colonies-section press.
+     *
+     * <p>Everything except the defence marker is a replicator decision; the marker is sent here
+     * because {@code MAP_MARK} is this pump's channel and the R10.5 button is "mark the colony and
+     * say I am going", not a new kind of location message.
+     */
+    private boolean handleColonyAction(String marketId, String action) {
+        if (marketId == null || marketId.isEmpty() || action == null) {
+            return false;
+        }
+        try {
+            switch (action) {
+                case "request-edit":
+                    return campaignReplicator.requestColonyEdit(marketId);
+                case "grant-edit":
+                    return campaignReplicator.setColonyShared(marketId, true);
+                case "revoke-edit":
+                    return campaignReplicator.setColonyShared(marketId, false);
+                case "take-governor":
+                    return campaignReplicator.setColonyGovernor(marketId, true);
+                case "pass-governor":
+                    return campaignReplicator.setColonyGovernor(marketId, false);
+                case "defend": {
+                    boolean claimed = campaignReplicator.claimColonyDefence(marketId);
+                    if (claimed) {
+                        markColonyDefence(marketId);
+                    }
+                    return claimed;
+                }
+                case "claim-system":
+                    return campaignReplicator.setSystemClaim(systemIdForMarket(marketId), true);
+                case "release-system":
+                    return campaignReplicator.setSystemClaim(systemIdForMarket(marketId), false);
+                case "refund-half":
+                    return campaignReplicator.refundHalfOfPartnerContribution(marketId) > 0;
+                case "vote-yes":
+                    return campaignReplicator.answerIncomingColonyVote(true);
+                case "vote-no":
+                    return campaignReplicator.answerIncomingColonyVote(false);
+                default:
+                    return false;
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class,
+                    "Coop could not run the colony action " + action + " on " + marketId, ex);
+            return false;
+        }
+    }
+
+    /** R10.5: puts the partner's map on the colony (R8.1's mark) with a defence label. */
+    private void markColonyDefence(String marketId) {
+        try {
+            com.fs.starfarer.api.campaign.econ.MarketAPI market =
+                    coop.colony.CoopColonyManagement.resolveMarket(marketId);
+            com.fs.starfarer.api.campaign.StarSystemAPI system =
+                    market == null ? null : market.getStarSystem();
+            if (system == null || system.getLocation() == null) {
+                return;
+            }
+            String label = coop.ui.CoopUiLang.tr("Defend: ", "Защита: ")
+                    + (market.getName() == null ? marketId : market.getName());
+            requestMapMarkAt(system.getLocation().x, system.getLocation().y, label,
+                    system.getId() == null ? "" : system.getId());
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop could not mark the colony defence", ex);
+        }
+    }
+
+    private String systemIdForMarket(String marketId) {
+        try {
+            com.fs.starfarer.api.campaign.econ.MarketAPI market =
+                    coop.colony.CoopColonyManagement.resolveMarket(marketId);
+            com.fs.starfarer.api.campaign.StarSystemAPI system =
+                    market == null ? null : market.getStarSystem();
+            return system == null || system.getId() == null ? "" : system.getId();
+        } catch (RuntimeException | LinkageError ex) {
+            return "";
+        }
+    }
+
+    /** The system this client's fleet is in, or {@code ""}. */
+    private String localSystemName() {
+        try {
+            SectorAPI sector = Global.getSector();
+            CampaignFleetAPI player = sector == null ? null : sector.getPlayerFleet();
+            com.fs.starfarer.api.campaign.LocationAPI where =
+                    player == null ? null : player.getContainingLocation();
+            return where == null || where.getName() == null ? "" : where.getName();
+        } catch (RuntimeException | LinkageError ex) {
+            return "";
+        }
     }
 
     private coop.ui.CoopPartnerWhere computePartnerWhere() {
@@ -16471,6 +16636,14 @@ public class CoopNetPump implements EveryFrameScript {
         }
         try {
             String body = CoopMessages.parseBody(message);
+            // R10: colony governance rides DIALOG_VOTE (a request/answer pair that is worthless once
+            // stale, exactly what this control channel already carries). Recognised by its own
+            // prefix before the dialog-vote decoder, so a governance body never reaches the
+            // spectator state machine and a spectator vote never reaches the colony code.
+            if (coop.colony.CoopColonyWire.isGovernance(body)) {
+                campaignReplicator.handleColonyGovernance(message.senderId(), body);
+                return;
+            }
             coop.ui.CoopDialogSpectatorState.VotePayload vote =
                     coop.ui.CoopDialogSpectatorState.decodeVote(body);
             if (vote == null) {

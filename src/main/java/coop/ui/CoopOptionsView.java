@@ -126,6 +126,9 @@ public record CoopOptionsView(List<Section> sections) {
         LABELS.put(CoopOptionsRegistry.ALLY_JOIN_RANGE, "Ally battle join range (su)");
         LABELS.put(CoopOptionsRegistry.LOOT_SPLIT, "Battle loot split");
         LABELS.put(CoopOptionsRegistry.INCOME_SPLIT, "Colony income split");
+        LABELS.put(CoopOptionsRegistry.COLONY_SHARED, "Shared colony editing (no governor)");
+        LABELS.put(CoopOptionsRegistry.COLONY_CONFIRM_DESTRUCTIVE,
+                "Confirm destructive colony actions with partner");
         LABELS.put(CoopOptionsRegistry.HUD_DISABLE, "Hide the link HUD");
         LABELS.put(CoopOptionsRegistry.HUD_CORNER, "Link HUD corner");
         LABELS.put(CoopOptionsRegistry.FEED_VERBOSITY, "Event feed detail");

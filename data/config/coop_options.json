@@ -139,6 +139,18 @@
 	# true|false | applies: immediately | Bannerlord Combat Mode
 	"coop.liveWorldInCombat":true,
 
+	# R10.1 colony governance: false (default) gives each colony one governor whose edits pass;
+	# the other player asks for rights on Coop Session -> Colonies and the governor grants them per
+	# colony. true lets both players edit every colony directly (the pre-R10 behaviour).
+	# true|false | applies: immediately | R10.1
+	"coop.colonyShared":false,
+
+	# R10.6 destructive colony actions (demolish an industry, pull an AI core) are parked until the
+	# partner confirms on the Coop Session -> Colonies page. A refusal or a 30-second timeout
+	# cancels the action. false ships them immediately.
+	# true|false | applies: immediately | R10.6
+	"coop.colonyConfirmDestructive":true,
+
 	# Whether additional guests may join a multi-guest campaign already in progress after lobby release.
 	# true|false | applies: next connection attempt | Phase 27
 	"coop.allowMidSessionJoin":true,

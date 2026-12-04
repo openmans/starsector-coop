@@ -592,6 +592,15 @@ public final class CoopColonySync {
         Objects.requireNonNull(event, "event");
         if (event.kind() == Kind.FOUNDED) {
             applyFounded(market, event);
+            // R10.1: the founder is the default governor. Stamped on both engines -- here for the
+            // mirror, in the capture path for the founder -- so the first management report already
+            // carries the right name rather than an empty seat.
+            CoopColonyGovernance.noteFounder(market, event.actingPlayerId());
+            CoopColonyGovernance.Governor governor = CoopColonyGovernance.read(market);
+            if (!governor.isAssigned()) {
+                CoopColonyGovernance.write(market, new CoopColonyGovernance.Governor(
+                        event.actingPlayerId(), "", governor.shared()));
+            }
         } else {
             applyAbandoned(market, event);
         }

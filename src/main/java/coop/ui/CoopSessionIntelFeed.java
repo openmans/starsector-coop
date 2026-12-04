@@ -88,6 +88,14 @@ public final class CoopSessionIntelFeed {
     private volatile java.util.function.BooleanSupplier desyncRepairAvailable;
     private volatile java.util.function.Supplier<String> desyncComponent;
     private volatile java.util.function.BooleanSupplier desyncRepairAction;
+    /** R10.4: the Colonies section rows, built live from the pump and the engine. */
+    private volatile java.util.function.Supplier<List<coop.colony.CoopColonyBoard.Row>> colonyRows;
+    /** R10: what a Colonies-section button does; {@code (marketId, action) -> accepted}. */
+    private volatile java.util.function.BiFunction<String, String, Boolean> colonyAction;
+    /** R10.6: the partner's destructive proposal waiting for this player's answer. */
+    private volatile java.util.function.Supplier<coop.colony.CoopColonyVote.Proposal> incomingVote;
+    /** R10.6: this player's own proposal, waiting for the partner's answer. */
+    private volatile java.util.function.Supplier<coop.colony.CoopColonyVote.Proposal> outgoingVote;
 
     /** Wall-clock timestamp plus the line; the display age is derived at snapshot time. */
     private record EventEntry(long atMillis, String line) {
@@ -585,8 +593,100 @@ public final class CoopSessionIntelFeed {
         }
     }
 
-    // ---- publishing ------------------------------------------------------------------------------
+    /**
+     * R10.4: registers the Colonies section's data and its buttons.
+     *
+     * <p>Suppliers rather than published snapshots, for the same reason the Players list is a
+     * supplier: a player clicks a governor button on a row, and a row one frame stale is a click at
+     * the wrong colony. The incoming and outgoing proposals are separate suppliers because the page
+     * lays them out as two different banners (answer here / waiting there).
+     *
+     * @param rows         the live rows, in market order
+     * @param action       {@code (marketId, action)}; returns whether anything was accepted
+     * @param incoming     the partner's proposal waiting for this player, or null
+     * @param outgoing     this player's proposal waiting for the partner, or null
+     */
+    public void setColonyHooks(java.util.function.Supplier<List<coop.colony.CoopColonyBoard.Row>> rows,
+                               java.util.function.BiFunction<String, String, Boolean> action,
+                               java.util.function.Supplier<coop.colony.CoopColonyVote.Proposal> incoming,
+                               java.util.function.Supplier<coop.colony.CoopColonyVote.Proposal> outgoing) {
+        this.colonyRows = rows;
+        this.colonyAction = action;
+        this.incomingVote = incoming;
+        this.outgoingVote = outgoing;
+    }
 
+    /** Whether the page should draw the Colonies section at all. */
+    public static boolean isColoniesAvailable() {
+        CoopSessionIntelFeed feed = active;
+        return feed != null && feed.colonyRows != null
+                && feed.currentRole() != CoopConnectionRole.NONE;
+    }
+
+    /** The live colony rows; empty when no feed is installed or the supplier throws. */
+    public static List<coop.colony.CoopColonyBoard.Row> colonies() {
+        CoopSessionIntelFeed feed = active;
+        java.util.function.Supplier<List<coop.colony.CoopColonyBoard.Row>> supplier =
+                feed == null ? null : feed.colonyRows;
+        if (supplier == null) {
+            return List.of();
+        }
+        try {
+            List<coop.colony.CoopColonyBoard.Row> rows = supplier.get();
+            return rows == null ? List.of() : List.copyOf(rows);
+        } catch (RuntimeException | LinkageError ex) {
+            return List.of();
+        }
+    }
+
+    /** Presses one Colonies-section button. False when there is nothing that can take it. */
+    public static boolean requestColonyAction(String marketId, String action) {
+        CoopSessionIntelFeed feed = active;
+        java.util.function.BiFunction<String, String, Boolean> handler =
+                feed == null ? null : feed.colonyAction;
+        if (handler == null || marketId == null || marketId.isEmpty() || action == null) {
+            return false;
+        }
+        try {
+            Boolean accepted = handler.apply(marketId, action);
+            return Boolean.TRUE.equals(accepted);
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    /** The partner's destructive proposal, or null when there is none. */
+    public static coop.colony.CoopColonyVote.Proposal incomingColonyVote() {
+        return vote(feedValue(true));
+    }
+
+    /** This player's own proposal waiting for an answer, or null. */
+    public static coop.colony.CoopColonyVote.Proposal outgoingColonyVote() {
+        return vote(feedValue(false));
+    }
+
+    private static java.util.function.Supplier<coop.colony.CoopColonyVote.Proposal> feedValue(
+            boolean incoming) {
+        CoopSessionIntelFeed feed = active;
+        if (feed == null || feed.currentRole() == CoopConnectionRole.NONE) {
+            return null;
+        }
+        return incoming ? feed.incomingVote : feed.outgoingVote;
+    }
+
+    private static coop.colony.CoopColonyVote.Proposal vote(
+            java.util.function.Supplier<coop.colony.CoopColonyVote.Proposal> supplier) {
+        if (supplier == null) {
+            return null;
+        }
+        try {
+            return supplier.get();
+        } catch (RuntimeException | LinkageError ex) {
+            return null;
+        }
+    }
+
+    // ---- publishing ------------------------------------------------------------------------------
     /** Role, session wording and partner name. Safe to call every frame; nothing accumulates. */
     public synchronized void publishSession(CoopConnectionRole role, String state, String partner) {
         if (role != null && role != CoopConnectionRole.NONE) {

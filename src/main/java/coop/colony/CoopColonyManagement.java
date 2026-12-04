@@ -142,10 +142,13 @@ public final class CoopColonyManagement {
     static final String ADMIN_TAG = "A";
     /** Optional base-state hash line for concurrent edit conflict detection: {@code B|hash}. */
     static final String BASE_HASH_TAG = "B";
+    /** Optional governor line: {@code G|playerId|name|shared}. R10.1; absent reads unassigned. */
+    static final String GOVERNOR_TAG = "G";
     private static final int HEADER_FIELDS = 8;
     private static final int INDUSTRY_FIELDS = 7;
     private static final int QUEUE_FIELDS = 3;
     private static final int ADMIN_FIELDS = 7;
+    private static final int GOVERNOR_FIELDS = 4;
 
     /** Category of colony administrator captured without calling mutating {@code Market.getAdmin()}. */
     public enum AdminKind {
@@ -312,16 +315,27 @@ public final class CoopColonyManagement {
     public record State(String reportId, String marketId, String actingPlayerId, boolean freePort,
                         boolean immigrationClosed, boolean immigrationIncentives,
                         boolean useStockpilesForShortages, List<IndustryState> industries,
-                        List<QueueItem> queue, AdminState admin, String baseContentHash) {
+                        List<QueueItem> queue, AdminState admin, String baseContentHash,
+                        CoopColonyGovernance.Governor governor) {
 
-        /** Backward-compatible 9-arg constructor (admin UNSET, no baseContentHash). */
+        /** Backward-compatible 9-arg constructor (admin UNSET, no baseContentHash, no governor). */
         public State(String reportId, String marketId, String actingPlayerId, boolean freePort,
                      boolean immigrationClosed, boolean immigrationIncentives,
                      boolean useStockpilesForShortages, List<IndustryState> industries,
                      List<QueueItem> queue) {
             this(reportId, marketId, actingPlayerId, freePort, immigrationClosed,
                     immigrationIncentives, useStockpilesForShortages, industries, queue,
-                    AdminState.UNSET, "");
+                    AdminState.UNSET, "", CoopColonyGovernance.Governor.UNASSIGNED);
+        }
+
+        /** Backward-compatible 11-arg constructor (no governor, R10 shipped after the admin). */
+        public State(String reportId, String marketId, String actingPlayerId, boolean freePort,
+                     boolean immigrationClosed, boolean immigrationIncentives,
+                     boolean useStockpilesForShortages, List<IndustryState> industries,
+                     List<QueueItem> queue, AdminState admin, String baseContentHash) {
+            this(reportId, marketId, actingPlayerId, freePort, immigrationClosed,
+                    immigrationIncentives, useStockpilesForShortages, industries, queue,
+                    admin, baseContentHash, CoopColonyGovernance.Governor.UNASSIGNED);
         }
 
         public State {
@@ -332,6 +346,7 @@ public final class CoopColonyManagement {
             queue = queue == null ? List.of() : List.copyOf(queue);
             admin = admin == null ? AdminState.UNSET : admin;
             baseContentHash = CoopDelimited.normalize(baseContentHash);
+            governor = governor == null ? CoopColonyGovernance.Governor.UNASSIGNED : governor;
         }
 
         public boolean sameStateAs(State other) {
@@ -343,7 +358,8 @@ public final class CoopColonyManagement {
                     && useStockpilesForShortages == other.useStockpilesForShortages
                     && industries.equals(other.industries)
                     && queue.equals(other.queue)
-                    && admin.equals(other.admin);
+                    && admin.equals(other.admin)
+                    && governor.equals(other.governor);
         }
 
         public String contentHash() {
@@ -361,6 +377,9 @@ public final class CoopColonyManagement {
             }
             if (admin.isPresent()) {
                 out.append(RECORD_SEPARATOR).append(admin.encode());
+            }
+            if (governor.isAssigned()) {
+                out.append(RECORD_SEPARATOR).append(encodeGovernor(governor));
             }
             return out.toString();
         }
@@ -387,6 +406,9 @@ public final class CoopColonyManagement {
             }
             if (admin.isPresent()) {
                 out.append(RECORD_SEPARATOR).append(admin.encode());
+            }
+            if (governor.isAssigned()) {
+                out.append(RECORD_SEPARATOR).append(encodeGovernor(governor));
             }
             return out.toString();
         }
@@ -417,14 +439,21 @@ public final class CoopColonyManagement {
         public State withReportId(String newReportId) {
             return new State(newReportId, marketId, actingPlayerId, freePort, immigrationClosed,
                     immigrationIncentives, useStockpilesForShortages, industries, queue,
-                    admin, baseContentHash);
+                    admin, baseContentHash, governor);
         }
 
         /** Attaches the baseline content hash for concurrent-edit conflict detection. */
         public State withBaseContentHash(String baseHash) {
             return new State(reportId, marketId, actingPlayerId, freePort, immigrationClosed,
                     immigrationIncentives, useStockpilesForShortages, industries, queue,
-                    admin, baseHash);
+                    admin, baseHash, governor);
+        }
+
+        /** The same state under a different governor record (R10.1). */
+        public State withGovernor(CoopColonyGovernance.Governor newGovernor) {
+            return new State(reportId, marketId, actingPlayerId, freePort, immigrationClosed,
+                    immigrationIncentives, useStockpilesForShortages, industries, queue,
+                    admin, baseContentHash, newGovernor);
         }
 
         /**
@@ -461,12 +490,32 @@ public final class CoopColonyManagement {
             if (admin.isPresent()) {
                 out.append(RECORD_SEPARATOR).append(admin.encode());
             }
+            if (governor.isAssigned()) {
+                out.append(RECORD_SEPARATOR).append(encodeGovernor(governor));
+            }
             if (!baseContentHash.isEmpty()) {
                 out.append(RECORD_SEPARATOR).append(CoopDelimited.field(BASE_HASH_TAG))
                         .append(FIELD_SEPARATOR).append(CoopDelimited.field(baseContentHash));
             }
             return out.toString();
         }
+    }
+
+    /** The wire form of a governor record: {@code G|playerId|name|shared}. */
+    static String encodeGovernor(CoopColonyGovernance.Governor governor) {
+        return CoopDelimited.field(GOVERNOR_TAG)
+                + FIELD_SEPARATOR + CoopDelimited.field(governor.playerId())
+                + FIELD_SEPARATOR + CoopDelimited.field(governor.name())
+                + FIELD_SEPARATOR + governor.shared();
+    }
+
+    static CoopColonyGovernance.Governor decodeGovernor(List<String> fields) {
+        if (fields.size() != GOVERNOR_FIELDS) {
+            throw new IllegalArgumentException(
+                    "Expected " + GOVERNOR_FIELDS + " colony governor fields, got " + fields.size());
+        }
+        return new CoopColonyGovernance.Governor(fields.get(1), fields.get(2),
+                Boolean.parseBoolean(fields.get(3)));
     }
 
     public static State decode(String encoded) {
@@ -482,6 +531,7 @@ public final class CoopColonyManagement {
         List<IndustryState> industries = new ArrayList<>();
         List<QueueItem> queue = new ArrayList<>();
         AdminState admin = AdminState.UNSET;
+        CoopColonyGovernance.Governor governor = CoopColonyGovernance.Governor.UNASSIGNED;
         String baseHash = "";
         for (int i = 1; i < lines.length; i++) {
             List<String> fields = CoopDelimited.split(lines[i]);
@@ -489,6 +539,7 @@ public final class CoopColonyManagement {
                 case INDUSTRY_TAG -> industries.add(IndustryState.decode(fields));
                 case QUEUE_TAG -> queue.add(QueueItem.decode(fields));
                 case ADMIN_TAG -> admin = AdminState.decode(fields);
+                case GOVERNOR_TAG -> governor = decodeGovernor(fields);
                 case BASE_HASH_TAG -> baseHash = fields.size() > 1 ? fields.get(1) : "";
                 default -> throw new IllegalArgumentException(
                         "Unknown colony management record tag: " + fields.get(0));
@@ -497,7 +548,7 @@ public final class CoopColonyManagement {
         return new State(header.get(1), header.get(2), header.get(3),
                 Boolean.parseBoolean(header.get(4)), Boolean.parseBoolean(header.get(5)),
                 Boolean.parseBoolean(header.get(6)), Boolean.parseBoolean(header.get(7)),
-                industries, queue, admin, baseHash);
+                industries, queue, admin, baseHash, governor);
     }
 
     private static BuildState parseBuildState(String raw) {
@@ -571,7 +622,7 @@ public final class CoopColonyManagement {
         return new State(reportId, market.getId(), actingPlayerId, market.isFreePort(),
                 market.isImmigrationClosed(), market.isImmigrationIncentivesOn(),
                 market.isUseStockpilesForShortages(), industries, captureQueue(market),
-                captureAdminWithoutMutating(market), "");
+                captureAdminWithoutMutating(market), "", CoopColonyGovernance.read(market));
     }
 
     /**
@@ -1160,7 +1211,7 @@ public final class CoopColonyManagement {
      * there for the frame between a {@code COLONY_FOUNDED} landing and the economy registration it
      * performs.
      */
-    static MarketAPI resolveMarket(String marketId) {
+    public static MarketAPI resolveMarket(String marketId) {
         try {
             SectorAPI sector = Global.getSector();
             if (sector == null) {
@@ -1229,6 +1280,9 @@ public final class CoopColonyManagement {
             if (!applyAdminToMarket(market, state.admin())) {
                 applied = false;
             }
+        }
+        if (state.governor().isAssigned() && !CoopColonyGovernance.write(market, state.governor())) {
+            applied = false;
         }
         if (changed) {
             try {
