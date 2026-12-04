@@ -288,6 +288,50 @@ class CoopSandboxPanelTest {
     }
 
     @Test
+    void aFitOverOpIsShownInRedAndCannotBeApplied() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        panel.open();
+        CoopSandboxShip ship = new CoopSandboxShip(1L, 11, "wolf", "", "Wolf #1", 0, true, "",
+                "host", 1_000L);
+        panel.beginFit(ship, CoopSandboxFit.empty().withWeapon("WS1", "autocannon"));
+        CoopSandboxPanel.View base = view();
+        CoopSandboxPanel.View over = new CoopSandboxPanel.View(base.hulls(), base.hull(),
+                base.variants(), base.variantId(), base.ships(), base.ship(), base.factions(),
+                base.slots(), base.weapons(), base.mods(), base.vents(), base.caps(),
+                base.status(), List.of(), List.of(), CoopSandboxOpBudget.of(72, 60));
+        panel.layout(over, 1280f, 720f);
+        CoopSandboxPanel.Row warning = row(panel, "over by 12");
+        assertNotNull(warning);
+        assertTrue(warning.warning());
+        assertEquals(new java.awt.Color(122, 30, 30, 235),
+                CoopSandboxPanel.rowFill(warning));
+        CoopSandboxPanel.Row blocked = row(panel, "over OP by 12");
+        assertNotNull(blocked);
+        assertFalse(blocked.enabled());
+    }
+
+    @Test
+    void aFitWithinBudgetKeepsTheApplyRow() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        panel.open();
+        CoopSandboxShip ship = new CoopSandboxShip(1L, 11, "wolf", "", "Wolf #1", 0, true, "",
+                "host", 1_000L);
+        panel.beginFit(ship, CoopSandboxFit.empty().withWeapon("WS1", "autocannon"));
+        CoopSandboxPanel.View base = view();
+        CoopSandboxPanel.View under = new CoopSandboxPanel.View(base.hulls(), base.hull(),
+                base.variants(), base.variantId(), base.ships(), base.ship(), base.factions(),
+                base.slots(), base.weapons(), base.mods(), base.vents(), base.caps(),
+                base.status(), List.of(), List.of(), CoopSandboxOpBudget.of(42, 60));
+        panel.layout(under, 1280f, 720f);
+        CoopSandboxPanel.Row apply = row(panel, "Apply this fit");
+        assertNotNull(apply);
+        assertTrue(apply.enabled());
+        CoopSandboxPanel.Row label = row(panel, "OP 42/60");
+        assertNotNull(label);
+        assertFalse(label.warning());
+    }
+
+    @Test
     void anInstalledHullmodCanBeBuiltInAndTakenBackWithTheSModRow() {
         CoopSandboxPanel panel = new CoopSandboxPanel();
         panel.open();

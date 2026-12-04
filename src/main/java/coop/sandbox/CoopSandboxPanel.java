@@ -208,7 +208,7 @@ public final class CoopSandboxPanel {
                        List<CoopSandboxShip> ships, CoopSandboxShip ship,
                        List<String> factions, List<SlotRow> slots, List<WeaponRow> weapons,
                        List<ModRow> mods, int vents, int caps, String status,
-                       List<BayRow> bays, List<WingRow> wings) {
+                       List<BayRow> bays, List<WingRow> wings, CoopSandboxOpBudget budget) {
 
         /** Kept for callers that predate the fighter-wing section. */
         public View(List<CoopSandboxHull> hulls, CoopSandboxHull hull,
@@ -217,7 +217,17 @@ public final class CoopSandboxPanel {
                     List<SlotRow> slots, List<WeaponRow> weapons, List<ModRow> mods,
                     int vents, int caps, String status) {
             this(hulls, hull, variants, variantId, ships, ship, factions, slots, weapons, mods,
-                    vents, caps, status, List.of(), List.of());
+                    vents, caps, status, List.of(), List.of(), CoopSandboxOpBudget.unknown());
+        }
+
+        /** Kept for callers that predate the OP budget. */
+        public View(List<CoopSandboxHull> hulls, CoopSandboxHull hull,
+                    List<CoopSandboxVariants.Choice> variants, String variantId,
+                    List<CoopSandboxShip> ships, CoopSandboxShip ship, List<String> factions,
+                    List<SlotRow> slots, List<WeaponRow> weapons, List<ModRow> mods,
+                    int vents, int caps, String status, List<BayRow> bays, List<WingRow> wings) {
+            this(hulls, hull, variants, variantId, ships, ship, factions, slots, weapons, mods,
+                    vents, caps, status, bays, wings, CoopSandboxOpBudget.unknown());
         }
 
         public View {
@@ -232,18 +242,20 @@ public final class CoopSandboxPanel {
             status = status == null ? "" : status.trim();
             bays = bays == null ? List.of() : List.copyOf(bays);
             wings = wings == null ? List.of() : List.copyOf(wings);
+            budget = budget == null ? CoopSandboxOpBudget.unknown() : budget;
         }
 
         /** An empty view, for a panel that has no world yet. */
         public static View empty() {
             return new View(List.of(), null, List.of(), "", List.of(), null, List.of(), List.of(),
-                    List.of(), List.of(), 0, 0, "", List.of(), List.of());
+                    List.of(), List.of(), 0, 0, "", List.of(), List.of(),
+                    CoopSandboxOpBudget.unknown());
         }
     }
 
     /** One drawn row. Headers and disabled rows are not selectable. */
     public record Row(Rect rect, String label, Action action, boolean selected, boolean header,
-                      boolean enabled, boolean toggleOn, int index) {
+                      boolean enabled, boolean toggleOn, int index, boolean warning) {
 
         public Row {
             label = label == null ? "" : label.trim();
@@ -253,22 +265,27 @@ public final class CoopSandboxPanel {
 
     /** One row before geometry: what it says and what it does. */
     private record Spec(String label, Action action, boolean header, boolean enabled,
-                        boolean toggleOn) {
+                        boolean toggleOn, boolean warning) {
 
         static Spec header(String text) {
-            return new Spec(text, Action.NONE, true, false, false);
+            return new Spec(text, Action.NONE, true, false, false, false);
         }
 
         static Spec action(String text, Action action) {
-            return new Spec(text, action, false, true, false);
+            return new Spec(text, action, false, true, false, false);
         }
 
         static Spec toggle(String text, Action action, boolean on) {
-            return new Spec(text, action, false, true, on);
+            return new Spec(text, action, false, true, on, false);
         }
 
         static Spec disabled(String text) {
-            return new Spec(text, Action.NONE, false, false, false);
+            return new Spec(text, Action.NONE, false, false, false, false);
+        }
+
+        /** A red, unselectable line: the draft breaks a rule the row explains. */
+        static Spec warning(String text) {
+            return new Spec(text, Action.NONE, false, false, false, true);
         }
     }
 
@@ -468,7 +485,7 @@ public final class CoopSandboxPanel {
             float y = contentTop - (i - scroll + 1) * ROW_H;
             Rect rect = new Rect(px + PAD, y, pw - 2f * PAD, ROW_H - 2f);
             out.add(new Row(rect, spec.label(), spec.action(), i == rowIndex, spec.header(),
-                    spec.enabled(), spec.toggleOn(), i));
+                    spec.enabled(), spec.toggleOn(), i, spec.warning()));
         }
         rows = out;
         return rows;
@@ -1021,13 +1038,24 @@ public final class CoopSandboxPanel {
             out.add(Spec.action(bay.rowLabel(),
                     new Action(Act.SELECT_BAY, 0L, 0, bay.slotId())));
         }
+        out.add(Spec.header("Ordnance points"));
+        if (view.budget().over()) {
+            out.add(Spec.warning(view.budget().label()
+                    + " - a fit over OP cannot be applied or saved"));
+        } else {
+            out.add(Spec.disabled(view.budget().label()));
+        }
         out.add(Spec.header("Flux"));
         out.add(Spec.action("Vents: " + view.vents() + "  (Enter +1, Left/Right -/+)",
                 new Action(Act.VENTS_PLUS, 0L, 0, "")));
         out.add(Spec.action("Capacitors: " + view.caps() + "  (Enter +1, Left/Right -/+)",
                 new Action(Act.CAPS_PLUS, 0L, 0, "")));
         out.add(Spec.header("Actions"));
-        out.add(Spec.action("Apply this fit", new Action(Act.APPLY_FIT, ship.id(), 0, "")));
+        if (view.budget().over()) {
+            out.add(Spec.disabled("Apply this fit (over OP by " + view.budget().overBy() + ")"));
+        } else {
+            out.add(Spec.action("Apply this fit", new Action(Act.APPLY_FIT, ship.id(), 0, "")));
+        }
         out.add(Spec.action("Back to ships", Action.of(Act.BACK)));
         out.add(Spec.action("Close", Action.of(Act.CLOSE)));
         return out;
@@ -1054,10 +1082,13 @@ public final class CoopSandboxPanel {
 
     // ---- colours for the renderer ---------------------------------------------------------------
 
-    /** Row background for the renderer: selected, header or plain. */
+    /** Row background for the renderer: selected, warning, header or plain. */
     public static Color rowFill(Row row) {
         if (row.selected()) {
             return new Color(28, 78, 112, 235);
+        }
+        if (row.warning()) {
+            return new Color(122, 30, 30, 235);
         }
         if (row.header()) {
             return new Color(12, 24, 36, 225);

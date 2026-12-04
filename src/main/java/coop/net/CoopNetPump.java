@@ -14483,6 +14483,10 @@ public class CoopNetPump implements EveryFrameScript {
         java.util.List<coop.sandbox.CoopSandboxPanel.WingRow> wings = java.util.List.of();
         int vents = sandboxPanel.draftFit().vents();
         int caps = sandboxPanel.draftFit().caps();
+        coop.sandbox.CoopSandboxOpBudget budget = coop.sandbox.CoopSandboxOpBudget.unknown();
+        if (ship != null) {
+            budget = sandboxCatalog.budget(ship.hullId(), sandboxPanel.draftFit());
+        }
         if (ship != null && sandboxPanel.tab() == coop.sandbox.CoopSandboxPanel.Tab.FIT) {
             String fitHull = ship.hullId();
             String slotKey = fitHull + "\u0001" + sandboxPanel.draftFit().hashCode();
@@ -14581,7 +14585,7 @@ public class CoopNetPump implements EveryFrameScript {
         }
         return new coop.sandbox.CoopSandboxPanel.View(sandboxHulls, hull, sandboxVariants, variantId, ships,
                 ship, coop.sandbox.CoopSandboxFilters.factions(sandboxCatalog.hulls()),
-                slots, weapons, mods, vents, caps, status, bays, wings);
+                slots, weapons, mods, vents, caps, status, bays, wings, budget);
     }
 
     /**

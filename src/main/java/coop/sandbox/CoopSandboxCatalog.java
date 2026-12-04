@@ -3,6 +3,7 @@ package coop.sandbox;
 import com.fs.starfarer.api.Global;
 import com.fs.starfarer.api.SettingsAPI;
 import com.fs.starfarer.api.campaign.SectorAPI;
+import com.fs.starfarer.api.characters.MutableCharacterStatsAPI;
 import com.fs.starfarer.api.combat.ShipAPI;
 import com.fs.starfarer.api.combat.ShipHullSpecAPI;
 import com.fs.starfarer.api.combat.ShipVariantAPI;
@@ -53,6 +54,7 @@ public final class CoopSandboxCatalog {
     private final Map<String, List<CoopSandboxWings.Choice>> wingChoiceCache = new HashMap<>();
     private final Map<String, CoopSandboxFit> stockFitCache = new HashMap<>();
     private final Map<String, String> weaponNameCache = new HashMap<>();
+    private final Map<String, CoopSandboxOpBudget> budgetCache = new HashMap<>();
     private List<CoopSandboxHull> hullCache;
     private List<CoopSandboxFitRules.Weapon> allWeapons;
     private Set<String> emptyVariantIds;
@@ -328,6 +330,46 @@ public final class CoopSandboxCatalog {
                     "Coop sandbox: could not build a variant for " + hull, ex);
             return null;
         }
+    }
+
+    /**
+     * What the fit spends against what the hull has. Both numbers come from the engine: the spent
+     * total is {@code computeOPCost}, and the hull's total is that plus {@code getUnusedOP}, so the
+     * pair cannot drift from the refit screen's arithmetic. Cached per hull + fit, because building
+     * a variant just to add up its cost is not something a per-frame dialog should repeat.
+     */
+    public CoopSandboxOpBudget budget(String hullId, CoopSandboxFit fit) {
+        String hull = hullId == null ? "" : hullId.trim();
+        if (hull.isEmpty()) {
+            return CoopSandboxOpBudget.unknown();
+        }
+        CoopSandboxFit value = fit == null ? CoopSandboxFit.empty() : fit;
+        String key = hull + "|" + value.hashCode();
+        CoopSandboxOpBudget cached = budgetCache.get(key);
+        if (cached != null) {
+            return cached;
+        }
+        CoopSandboxOpBudget out = CoopSandboxOpBudget.unknown();
+        try {
+            SectorAPI sector = Global.getSector();
+            MutableCharacterStatsAPI stats = sector == null ? null : sector.getPlayerStats();
+            if (stats != null) {
+                ShipVariantAPI variant = buildVariant(hull, "", value);
+                if (variant != null) {
+                    int used = variant.computeOPCost(stats);
+                    int available = used + variant.getUnusedOP(stats);
+                    out = CoopSandboxOpBudget.of(used, available);
+                }
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.info(CoopSandboxCatalog.class,
+                    "Coop sandbox: could not compute the OP budget of " + hull);
+        }
+        if (budgetCache.size() > 96) {
+            budgetCache.clear();
+        }
+        budgetCache.put(key, out);
+        return out;
     }
 
     /** The fit a live variant currently has, as the panel edits it. Never null. */
@@ -949,6 +991,7 @@ public final class CoopSandboxCatalog {
         bayCache.clear();
         wingChoiceCache.clear();
         stockFitCache.clear();
+        budgetCache.clear();
         weaponNameCache.clear();
         hullCache = null;
         allWeapons = null;
