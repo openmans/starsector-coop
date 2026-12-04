@@ -451,6 +451,7 @@ public class CoopOptionsPage extends BaseIntelPlugin {
             for (CoopOptionsView.Row row : section.rows()) {
                 info.addPara(row.label() + ": " + row.valueText() + "  " + row.sourceTag(),
                         row.editable() ? highlight : gray, 6f);
+                addRowTooltip(info, row);
                 if (!row.pendingNote().isEmpty()) {
                     info.addPara(BULLET + row.pendingNote(), warn, 2f);
                 }
@@ -462,6 +463,39 @@ public class CoopOptionsPage extends BaseIntelPlugin {
         }
         addCreditsBlock(info, buttonWidth);
         addResetButton(info, buttonWidth);
+    }
+
+    /**
+     * The hover tooltip on a row that has one ({@link CoopOptionsView#tooltip(String)}). Attached to
+     * the row's own paragraph, which is the last thing added. A tooltip the engine refuses must not
+     * take the page with it, so it fails the same isolated way the rest of the render does.
+     */
+    private void addRowTooltip(TooltipMakerAPI info, CoopOptionsView.Row row) {
+        String text = CoopOptionsView.tooltip(row.key());
+        if (text.isEmpty()) {
+            return;
+        }
+        try {
+            info.addTooltipToPrevious(new TooltipMakerAPI.TooltipCreator() {
+                @Override
+                public boolean isTooltipExpandable(Object tooltipParam) {
+                    return false;
+                }
+
+                @Override
+                public float getTooltipWidth(Object tooltipParam) {
+                    return 420f;
+                }
+
+                @Override
+                public void createTooltip(TooltipMakerAPI tooltip, boolean expanded,
+                                          Object tooltipParam) {
+                    tooltip.addPara(text, 0f);
+                }
+            }, TooltipMakerAPI.TooltipLocation.BELOW);
+        } catch (RuntimeException | LinkageError ex) {
+            logRenderFailureOnce(ex);
+        }
     }
 
     private void addRowButtons(TooltipMakerAPI info, CoopOptionsView.Row row, float width) {

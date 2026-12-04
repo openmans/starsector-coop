@@ -248,6 +248,7 @@ final class CoopLauncherI18n {
         put("Developer", "Разработчик");
         put("Port mapping", "Проброс порта");
         put("Link HUD corner", "Угол HUD связи");
+        put("3D mode (3D Sector)", "Режим 3D (3D Sector)");
         put("Log marker key", "Клавиша метки лога");
         put("Reconnect grace (seconds)", "Ожидание переподключения (сек)");
         put("Developer flags", "Флаги разработчика");

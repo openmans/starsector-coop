@@ -107,6 +107,12 @@ public record CoopOptionsView(List<Section> sections) {
 
     /** Short, player-facing names. The registry's description is the long form. */
     private static final Map<String, String> LABELS = new LinkedHashMap<>();
+    /**
+     * Russian twins for the labels that have one. The page switches language live
+     * ({@link CoopUiLang}), while the rest of this file was written English-only; a key listed
+     * here renders in the player's language and everything else keeps its shipped label.
+     */
+    private static final Map<String, String> LABELS_RU = new LinkedHashMap<>();
     /** Stepper increments; a key that is absent (or 0) gets no stepper. */
     private static final Map<String, Integer> STEPS = new LinkedHashMap<>();
 
@@ -133,6 +139,8 @@ public record CoopOptionsView(List<Section> sections) {
         LABELS.put(CoopOptionsRegistry.HUD_CORNER, "Link HUD corner");
         LABELS.put(CoopOptionsRegistry.FEED_VERBOSITY, "Event feed detail");
         LABELS.put(CoopOptionsRegistry.ALLY_DEPLOY_SHIPS, "Ships the ally brings to battle");
+        LABELS.put(CoopOptionsRegistry.STARSECTOR_3D, "3D mode (3D Sector)");
+        LABELS_RU.put(CoopOptionsRegistry.STARSECTOR_3D, "Режим 3D (3D Sector)");
         LABELS.put(CoopOptionsRegistry.PARTNER_COLOR, "Partner marker colour");
         LABELS.put(CoopOptionsRegistry.MARK_KEY, "Log marker key");
         LABELS.put(CoopOptionsRegistry.CHAT_KEY, "In-game chat key");
@@ -150,8 +158,37 @@ public record CoopOptionsView(List<Section> sections) {
 
     /** The label for {@code key}; falls back to the key itself for anything unlabelled. */
     public static String label(String key) {
-        String label = LABELS.get(key);
+        String russian = LABELS_RU.get(key);
+        String label = russian != null && CoopUiLang.isRussian() ? russian : LABELS.get(key);
         return label == null ? String.valueOf(key) : label;
+    }
+
+    /** Keys whose page row carries a hover tooltip; the text comes from {@link #tooltip(String)}. */
+    public static final Set<String> TOOLTIP_KEYS = Set.of(CoopOptionsRegistry.STARSECTOR_3D);
+
+    /**
+     * The hover tooltip for a row, or {@code ""} when it has none. Only keys in
+     * {@link #TOOLTIP_KEYS} answer; the text explains the trade-off, not just the name, because it
+     * is the only place the 3D caveat is read without opening the log.
+     */
+    public static String tooltip(String key) {
+        if (!TOOLTIP_KEYS.contains(key)) {
+            return "";
+        }
+        if (CoopOptionsRegistry.STARSECTOR_3D.equals(key)) {
+            return CoopUiLang.tr(
+                    "Live piloting in a 3D Sector battle is not supported yet. Off (default): with the"
+                            + " 3D mod enabled, that battle is left to the 3D mod, live piloting is"
+                            + " skipped and the feed says so - the co-op campaign keeps running. On:"
+                            + " the live arena is attempted in a 3D battle anyway, which the log"
+                            + " warns about.",
+                    "Живое пилотирование в бою 3D Sector пока не поддерживается. Выкл (по умолчанию):"
+                            + " при включённом 3D-моде бой остаётся за ним, живое пилотирование не"
+                            + " запускается, а в ленте появляется строка - кооп-кампания работает"
+                            + " дальше. Вкл: живая арена всё равно пытается стартовать в 3D-бою, в лог"
+                            + " идёт предупреждение.");
+        }
+        return "";
     }
 
     /**
@@ -321,6 +358,10 @@ public record CoopOptionsView(List<Section> sections) {
             // without ever consulting their key - see the option descriptions for what actually
             // happens instead. The suffix no longer promises a future; it states the present fact.
             return "no effect in this build (key not wired; owner " + option.owner() + ")";
+        }
+        if (CoopOptionsRegistry.STARSECTOR_3D.equals(option.key())) {
+            return CoopUiLang.tr("3D battle: live piloting is skipped while this is off",
+                    "3D-бой: живое пилотирование пропускается, пока опция выключена");
         }
         if (LAUNCH_READ_POLICY_KEYS.contains(option.key())) {
             if (CoopOptionsRegistry.MAX_GUESTS.equals(option.key())) {

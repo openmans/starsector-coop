@@ -197,6 +197,14 @@
 	# combat|all | applies: immediately | Ally battle
 	"coop.allyDeployShips":"combat",
 
+	# R7.0: live piloting in a battle the 3D Sector mod (starsector3d) is running. Off by default:
+	# with the 3D mod enabled and this off, that battle is left to the 3D mod - live piloting is
+	# not started, the feed says why ("3D battle: live piloting is unavailable"), and the co-op
+	# campaign keeps working. On runs the pre-R7 behaviour (the live arena is attempted in a 3D
+	# battle), which is logged as unsupported until the R7.A/R7.B integration ships.
+	# true|false | applies: immediately | R7.0
+	"coop.integration.starsector3d":false,
+
 	# Colour used for your partner's presence marker. Empty is the built-in cyan preset; accepts
 	# named presets (cyan, green, gold, orange, magenta, white, blue, red) or hex #RRGGBB.
 	# text | applies: immediately | Phase 8

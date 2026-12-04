@@ -164,7 +164,8 @@ class CoopOptionsRegistryTest {
                 "coop.maxGuests", "coop.reconnectGraceSeconds", "coop.allowGuestPause",
                 "coop.pauseOnGuestScreens", "coop.liveWorldInCombat", "coop.allowMidSessionJoin", "coop.lootSplit",
                 "coop.incomeSplit",
-                "coop.hud.disable", "coop.hudCorner", "coop.feedVerbosity", "coop.partnerColor")) {
+                "coop.hud.disable", "coop.hudCorner", "coop.feedVerbosity", "coop.partnerColor",
+                "coop.integration.starsector3d")) {
             assertTrue(CoopOptionsRegistry.isRegistered(key), key + " is missing from the registry");
         }
     }
