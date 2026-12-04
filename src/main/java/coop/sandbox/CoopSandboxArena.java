@@ -261,6 +261,30 @@ public final class CoopSandboxArena {
     }
 
     /**
+     * R11.2: removes the newest unseated hull {@code authorPlayerId} may remove - its own, or an
+     * unowned one. A guest's "remove the newest" must not take the host's hull with it, and the
+     * authority and the panel both read this rule from {@link CoopSandboxControls#mayRemoveHull}.
+     */
+    public CoopSandboxShip removeLastOwnedBy(String authorPlayerId, long nowMillis) {
+        String who = trim(authorPlayerId);
+        for (int i = ships.size() - 1; i >= 0; i--) {
+            CoopSandboxShip ship = ships.get(i);
+            if (ship.isSeated()) {
+                continue;
+            }
+            String owner = trim(ship.authorPlayerId());
+            if (!owner.isEmpty() && !owner.equals(who)) {
+                continue;
+            }
+            ships.remove(i);
+            removals++;
+            note(EventKind.REMOVE, authorPlayerId, "", "removed " + ship.describe(), nowMillis);
+            return ship;
+        }
+        return null;
+    }
+
+    /**
      * Removes every unseated hull. Returns the removed list, which is empty when every hull is
      * flown - the caller says so instead of claiming a clear that did nothing.
      */

@@ -153,6 +153,15 @@ public final class CoopLiveCombatClient {
 
     private final Map<Integer, ShipAPI> shipsByNetId = new HashMap<>();
     private final Map<Integer, ShipInterpTarget> interpTargets = new HashMap<>();
+
+    /**
+     * R11.2: the puppet a net id names, or null. The sandbox reads it to point an observer's camera
+     * at a hull the panel lists by net id - the client's own map is the only place a guest can
+     * resolve that id to a {@code ShipAPI}.
+     */
+    public ShipAPI shipOfNetId(int netId) {
+        return netId <= 0 ? null : shipsByNetId.get(netId);
+    }
     /**
      * Every spawn frame this arena has been told about, and whether the puppet actually exists -
      * see {@link CoopSpawnLedger}. A spawn is announced once, so a creation that fails (null fleet

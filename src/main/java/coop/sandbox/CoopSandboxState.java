@@ -86,13 +86,21 @@ public record CoopSandboxState(String arenaId, long revision, String status,
     public record Entry(int netId, String hullId, String variantId, String name, int team,
                         boolean aiEnabled, String seatPlayerId, boolean alive,
                         float hpFraction, float fluxFraction, float crFraction,
-                        boolean frozen, boolean invulnerable) {
+                        boolean frozen, boolean invulnerable, String authorPlayerId) {
 
         /** The R11 shape, for a caller that only knows the roster flags. */
         public Entry(int netId, String hullId, String variantId, String name, int team,
                      boolean aiEnabled, String seatPlayerId, boolean alive) {
             this(netId, hullId, variantId, name, team, aiEnabled, seatPlayerId, alive,
-                    1f, 0f, 1f, false, false);
+                    1f, 0f, 1f, false, false, "");
+        }
+
+        /** The R11.2 shape without an author: the hull belongs to nobody in particular. */
+        public Entry(int netId, String hullId, String variantId, String name, int team,
+                     boolean aiEnabled, String seatPlayerId, boolean alive, float hpFraction,
+                     float fluxFraction, float crFraction, boolean frozen, boolean invulnerable) {
+            this(netId, hullId, variantId, name, team, aiEnabled, seatPlayerId, alive, hpFraction,
+                    fluxFraction, crFraction, frozen, invulnerable, "");
         }
 
         public Entry {
@@ -104,6 +112,7 @@ public record CoopSandboxState(String arenaId, long revision, String status,
             hpFraction = CoopSandboxControls.clamp01(hpFraction);
             fluxFraction = CoopSandboxControls.clamp01(fluxFraction);
             crFraction = CoopSandboxControls.clamp01(crFraction);
+            authorPlayerId = authorPlayerId == null ? "" : authorPlayerId.trim();
         }
 
         static Entry of(CoopSandboxShip ship, HullStatus status) {
@@ -112,14 +121,14 @@ public record CoopSandboxState(String arenaId, long revision, String status,
                     ship.team(), ship.aiEnabled(), ship.seatPlayerId(), value.alive(),
                     value.hpFraction(), value.fluxFraction(), value.crFraction(),
                     value.frozen() || ship.frozen(),
-                    value.invulnerable() || ship.invulnerable());
+                    value.invulnerable() || ship.invulnerable(), ship.authorPlayerId());
         }
 
         /** The "no engine numbers" shape: alive per the caller, with nothing measured. */
         static Entry of(CoopSandboxShip ship, boolean alive) {
             return new Entry(ship.netId(), ship.hullId(), ship.variantId(), ship.name(),
                     ship.team(), ship.aiEnabled(), ship.seatPlayerId(), alive,
-                    1f, 0f, 1f, ship.frozen(), ship.invulnerable());
+                    1f, 0f, 1f, ship.frozen(), ship.invulnerable(), ship.authorPlayerId());
         }
     }
 
@@ -233,7 +242,8 @@ public record CoopSandboxState(String arenaId, long revision, String status,
                     .append(Float.toString(entry.fluxFraction())).append('|')
                     .append(Float.toString(entry.crFraction())).append('|')
                     .append(entry.frozen() ? '1' : '0').append('|')
-                    .append(entry.invulnerable() ? '1' : '0');
+                    .append(entry.invulnerable() ? '1' : '0').append('|')
+                    .append(CoopDelimited.field(entry.authorPlayerId()));
         }
         for (EventLine event : events) {
             sb.append("\nE|").append(event.seq()).append('|')
@@ -284,7 +294,8 @@ public record CoopSandboxState(String arenaId, long revision, String status,
                             parseInt(f.get(5), 0), "1".equals(f.get(6).trim()), f.get(7), alive,
                             parseFloat(f.get(9), 1f), parseFloat(f.get(10), 0f),
                             parseFloat(f.get(11), 1f), "1".equals(f.get(12).trim()),
-                            "1".equals(f.get(13).trim())));
+                            "1".equals(f.get(13).trim()),
+                            f.size() >= 15 ? f.get(14) : ""));
                 } else {
                     ships.add(new Entry(parseInt(f.get(1), 0), f.get(2), f.get(3), f.get(4),
                             parseInt(f.get(5), 0), "1".equals(f.get(6).trim()), f.get(7), alive));

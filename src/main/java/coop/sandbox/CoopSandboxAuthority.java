@@ -884,9 +884,14 @@ public final class CoopSandboxAuthority {
         return true;
     }
 
-    /** Removes the newest unseated hull. */
+    /**
+     * Removes the newest unseated hull a player may remove: the host's is any hull, a guest's only
+     * its own (R11.2: a guest may do everything except delete somebody else's hull).
+     */
     public boolean removeLast(String authorPlayerId) {
-        CoopSandboxShip removed = arena.removeLast(authorPlayerId, nowMillis);
+        boolean host = setup != null && setup.isHost(authorPlayerId);
+        CoopSandboxShip removed = host ? arena.removeLast(authorPlayerId, nowMillis)
+                : arena.removeLastOwnedBy(authorPlayerId, nowMillis);
         if (removed == null) {
             return false;
         }
@@ -1032,6 +1037,14 @@ public final class CoopSandboxAuthority {
             case REMOVE -> {
                 CoopSandboxShip entry = op.netId() <= 0 ? null : arena.findByNetId(op.netId());
                 if (entry != null) {
+                    boolean host = setup != null && setup.isHost(author);
+                    if (!CoopSandboxControls.mayRemoveHull(author, entry.authorPlayerId(),
+                            entry.isSeated(), host)) {
+                        transport.postFeed(CoopUiLang.tr(
+                                "Sandbox: a guest cannot remove another player's hull.",
+                                "Песочница: гость не может удалить чужой корпус."), true);
+                        return;
+                    }
                     remove(entry.id(), author);
                 } else if (op.netId() == 0) {
                     removeLast(author);
