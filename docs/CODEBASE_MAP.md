@@ -221,6 +221,10 @@ Owns: every wire type, since the enum lives here.
 - `CoopMissionBoardSync` / `CoopMissionClaim` / `CoopBarSync` / `CoopBarPoolCapture` /
   `CoopBarPoolInjector` / `CoopBarAcceptanceWatcher` / `CoopBarGenerationSuppressor` - shared
   mission and bar pools with first-come claims.
+- `CoopContactMission` / `CoopContactMissionWatcher` / `CoopContactMissionLedger` /
+  `CoopContactMissionWorld` / `CoopContactMissionIntel` / `CoopContactCompat` - the R5 two-way
+  journal of accepted contact missions (`CONTACT_SYNC` + reliable `CONTACT_MISSION`), a read-only
+  mirror entry per owner/mission, revision dedupe, and the `isModEnabled("nexerelin")`-only check.
 - `CoopBaseAuthority` / `CoopBaseRecord` / `CoopSkeletonMutationWatcher` - dynamic pirate and
   Luddic-Path bases, campaign objectives, gates.
 - `CoopSlipstreamAuthority` / `CoopSlipstreamRecord` / `CoopSlipstreamWorld` - Host seasonal

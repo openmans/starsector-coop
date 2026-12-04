@@ -18,9 +18,10 @@ solo play and the preview features that still need in-game checking.
 - **Sensor ghosts stay local.** The guest runs a restricted cosmetic subset; the host's ghosts are
   not mirrored. Star-corona and pulsar flares also remain local.
 - **The Galatia Academy & Sindrian Diktat chains are host-driven.** Whitelisted `$ga*` / `$sd*`
-  story flags replicate host-authoritatively (`STORY_STATE`); contacts and their missions are not
-  synchronized (only the flag keys the vanilla chains key off), and scripted quest dialogs run on the
-  host.
+  story flags replicate host-authoritatively (`STORY_STATE`); the contacts themselves stay
+  per-player (each engine rolls its own roster and its own offers), accepted contact missions are
+  mirrored as read-only Coop intel entries rather than recreated on the partner's side, and
+  scripted quest dialogs run on the host.
 - **Direct player trade & in-game chat are included.** Open **Intel → Coop Session** for direct
   two-phase atomic Trade (credits, cargo, ships) and the chat window (`F8` / `coop.chatKey`), alongside
   shared storage and jettisoned pods.
@@ -235,13 +236,26 @@ alone until you send some: the Coop Options page has a Send credits row and that
 that moves money between you. The player who salvages keeps the loot; consuming a shared wreck
 removes it from the other map. Survey data stays with the player who performed the survey.
 
-**Shared bounties, local contacts.** Host person bounties and system bounties are replicated to
-guests as co-op intel entries (`BOUNTY_SET`), and the guest's divergent local `SystemBountyManager`
-is suppressed. Any vanilla person-bounty entries left over in an old guest save are ended and
-removed on the first sync, because the guest's own `PersonBountyManager` no longer runs and nothing
-would ever clear them. When a guest destroys a bounty target, the host settles the vanilla bounty and pays
-the guest via `CREDITS_GRANT` before the battle reconciler despawns the fleet. Contacts and
-contact-offered missions remain local to each player.
+**Shared bounties, mirrored contact missions.** Host person bounties and system bounties are
+replicated to guests as co-op intel entries (`BOUNTY_SET`), and the guest's divergent local
+`SystemBountyManager` is suppressed. Any vanilla person-bounty entries left over in an old guest save
+are ended and removed on the first sync, because the guest's own `PersonBountyManager` no longer runs
+and nothing would ever clear them. When a guest destroys a bounty target, the host settles the vanilla
+bounty and pays the guest via `CREDITS_GRANT` before the battle reconciler despawns the fleet.
+
+Contacts themselves — the roster, the offers inside a contact dialog and the negotiation — remain
+local to each player, because each engine rolls its own. What does cross the wire is the visible
+result of an accepted job: when either player takes a contact mission, a read-only Coop intel entry
+appears in the partner's **Contacts** and **Missions** tabs with the contact, the deadline, the
+reward and the current state. It updates when the mission completes or fails and disappears when the
+owner's own intel entry goes. The mirror has no accept or abandon buttons and pays nothing on the
+receiving side — the owner's engine already settled the reward — so the same job cannot be taken,
+completed or paid twice. A guest that loaded the host's shared save begins with a copy of the
+host's own mission list; the host recognises those copies by mission id and does not mirror them a
+second time (the guest may still see those jobs in its own intel — they belong to the host, and the
+mirror never attributes them to the guest). Nexerelin's own layer (agents, saboteurs, diplomacy,
+invasions) is not synchronised; the mod only asks `isModEnabled("nexerelin")` and logs that it is
+present.
 
 **The Galatia Academy chain is the host's.** The chain and the missions it unlocks run on one
 engine only, the host's, and their rewards go to the host. The mod enforces this on the guest: the

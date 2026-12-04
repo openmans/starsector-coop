@@ -112,8 +112,9 @@ countdown on every screen.
 
 **Bounties and reputation.** Host person and system bounties replicate to guests (`BOUNTY_SET`); when
 a guest kills a bounty target, the host settles it and pays the guest (`CREDITS_GRANT`). Faction
-reputation and whitelisted storyline flags are shared. Contacts and contact-offered missions remain
-local to each player.
+reputation and whitelisted storyline flags are shared. Contacts and their offers stay local to each
+player, but an accepted contact mission appears in the partner's Intel as a read-only Coop entry
+(contact, deadline, reward, state) that pays nothing on the mirror side.
 
 **Combat.** Joint battles are native. Whoever gets engaged starts the fight on their own PC and keeps
 command. A partner whose fleet is within `coop.allyJoinRange` (default `3000 su`, range
@@ -199,7 +200,8 @@ The full list is in `docs/player/LIMITATIONS.md`. The ones worth knowing before 
 - **The Galatia Academy chain is the host's.** The host receives its rewards and the guest's entry
   points are removed. The Sindrian Diktat storyline and support fleet interactions remain unverified
   in co-op.
-- **Contacts, their missions and person bounties are local to each player,** and a guest gets no
+- **Contacts and their offers are local to each player; an accepted contact mission is mirrored
+  read-only** (contact, deadline, reward, state, with no second payout), and a guest gets no
   person bounties of its own. System bounties come from the host.
 - **Solo play is not supported with the mod enabled.** Difficulty is forced to Normal, the tutorial
   is skipped, and the career list gains a test start. Turn the mod off for solo campaigns.

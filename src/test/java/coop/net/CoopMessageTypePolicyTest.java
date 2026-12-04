@@ -44,7 +44,9 @@ class CoopMessageTypePolicyTest {
             CoopMessages.Type.GUEST_REP_DELTA, CoopMessages.Type.PLAYER_REP_SNAPSHOT,
             CoopMessages.Type.FACTION_REL_DELTA, CoopMessages.Type.MISSION_POOL_SNAPSHOT,
             CoopMessages.Type.MISSION_CLAIM_REQUEST, CoopMessages.Type.MISSION_CLAIM_ACCEPT,
-            CoopMessages.Type.MISSION_CLAIM_REJECT, CoopMessages.Type.MARKET_OPEN,
+            CoopMessages.Type.MISSION_CLAIM_REJECT,
+            CoopMessages.Type.CONTACT_SYNC, CoopMessages.Type.CONTACT_MISSION,
+            CoopMessages.Type.MARKET_OPEN,
             CoopMessages.Type.MARKET_SNAPSHOT, CoopMessages.Type.MARKET_TXN,
             CoopMessages.Type.WORLD_DELTA, CoopMessages.Type.RAID_RESULT,
             CoopMessages.Type.COLONY_FOUNDED, CoopMessages.Type.COLONY_ABANDONED,
@@ -177,6 +179,9 @@ class CoopMessageTypePolicyTest {
             // R8.8: one press, one request; nothing re-derives it, and losing it makes the repair
             // button look broken.
             CoopMessages.Type.CANONICAL_REQUEST,
+            // The one report that a contact mission ended; a lost frame leaves the partner's
+            // mirror claiming a finished job is still running.
+            CoopMessages.Type.CONTACT_MISSION,
             CoopMessages.Type.SESSION_LOAD);
 
     // ---- table: CoopNetPump.allowedDuringReconnectGrace(Type) --------------------------------
@@ -202,7 +207,9 @@ class CoopMessageTypePolicyTest {
             CoopMessages.Type.EXPEDITION_WARNING, CoopMessages.Type.BOUNTY_SET,
             CoopMessages.Type.MISSION_POOL_SNAPSHOT,
             CoopMessages.Type.MISSION_CLAIM_REQUEST, CoopMessages.Type.MISSION_CLAIM_ACCEPT,
-            CoopMessages.Type.MISSION_CLAIM_REJECT, CoopMessages.Type.REP_DELTA,
+            CoopMessages.Type.MISSION_CLAIM_REJECT,
+            CoopMessages.Type.CONTACT_SYNC, CoopMessages.Type.CONTACT_MISSION,
+            CoopMessages.Type.REP_DELTA,
             CoopMessages.Type.GUEST_REP_DELTA, CoopMessages.Type.PLAYER_REP_SNAPSHOT,
             CoopMessages.Type.FACTION_REL_DELTA, CoopMessages.Type.ABILITY_ACTIVATE,
             CoopMessages.Type.BATTLE_BEGIN, CoopMessages.Type.BATTLE_STATUS,
