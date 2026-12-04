@@ -55,6 +55,7 @@ public final class CoopSandboxCatalog {
     private final Map<String, CoopSandboxFit> stockFitCache = new HashMap<>();
     private final Map<String, String> weaponNameCache = new HashMap<>();
     private final Map<String, CoopSandboxOpBudget> budgetCache = new HashMap<>();
+    private final CoopSandboxSavedFits savedFits = new CoopSandboxSavedFits();
     private List<CoopSandboxHull> hullCache;
     private List<CoopSandboxFitRules.Weapon> allWeapons;
     private Set<String> emptyVariantIds;
@@ -197,6 +198,24 @@ public final class CoopSandboxCatalog {
         }
         List<CoopSandboxVariants.Choice> out = CoopSandboxVariants.build(id, defaults, saved,
                 EMPTY_PREFIX + id);
+        List<CoopSandboxSavedFits.Saved> sandboxSaved = savedFits.list(id);
+        if (!sandboxSaved.isEmpty()) {
+            List<CoopSandboxVariants.Choice> merged = new ArrayList<>(out);
+            int emptyAt = merged.size();
+            for (int i = 0; i < merged.size(); i++) {
+                if (merged.get(i).kind() == CoopSandboxVariants.Kind.EMPTY) {
+                    emptyAt = i;
+                    break;
+                }
+            }
+            List<CoopSandboxVariants.Choice> own = new ArrayList<>();
+            for (CoopSandboxSavedFits.Saved entry : sandboxSaved) {
+                own.add(new CoopSandboxVariants.Choice(entry.id(), entry.label(),
+                        CoopSandboxVariants.Kind.SAVED));
+            }
+            merged.addAll(emptyAt, own);
+            out = merged;
+        }
         variantCache.put(id, out);
         return out;
     }
@@ -244,6 +263,12 @@ public final class CoopSandboxCatalog {
             return null;
         }
         CoopSandboxFit value = fit == null ? CoopSandboxFit.empty() : fit;
+        if (value.isEmpty() && CoopSandboxSavedFits.isSavedId(variantId)) {
+            CoopSandboxSavedFits.Saved saved = savedFits.find(hull, variantId);
+            if (saved != null) {
+                value = saved.fit();
+            }
+        }
         try {
             SettingsAPI settings = Global.getSettings();
             if (settings == null) {
@@ -604,6 +629,56 @@ public final class CoopSandboxCatalog {
         }
     }
 
+    // ---- saved fits -----------------------------------------------------------------------------
+
+    /** The session's saved fits, shared with the panel's variant list. */
+    public CoopSandboxSavedFits savedFits() {
+        return savedFits;
+    }
+
+    /** True when the picker id names a fit saved in this sandbox, not a stock variant. */
+    public boolean isSavedChoice(String variantId) {
+        return CoopSandboxSavedFits.isSavedId(variantId);
+    }
+
+    /**
+     * Saves a fit under the hull and drops that hull's cached picker list, so the next frame's
+     * variant list already contains the new row. Returns null when the hull is blank.
+     */
+    public CoopSandboxSavedFits.Saved saveFit(String hullId, String name, CoopSandboxFit fit) {
+        CoopSandboxSavedFits.Saved saved = savedFits.save(hullId, name, fit);
+        if (saved != null) {
+            variantCache.remove(saved.hullId());
+        }
+        return saved;
+    }
+
+    /** The fit behind a saved picker id, or null. */
+    public CoopSandboxFit savedFit(String hullId, String variantId) {
+        CoopSandboxSavedFits.Saved saved = savedFits.find(hullId, variantId);
+        return saved == null ? null : saved.fit();
+    }
+
+    /** The fit a picker id stands for: a saved fit, or the named stock variant. Never null. */
+    public CoopSandboxFit fitForChoice(String hullId, String variantId) {
+        CoopSandboxFit saved = savedFit(hullId, variantId);
+        return saved != null ? saved : stockFit(hullId, variantId);
+    }
+
+    /** The fit of the hull's first stock variant, which is what "reset to stock" restores. */
+    public CoopSandboxFit defaultStockFit(String hullId) {
+        String hull = hullId == null ? "" : hullId.trim();
+        if (hull.isEmpty()) {
+            return CoopSandboxFit.empty();
+        }
+        for (CoopSandboxVariants.Choice choice : variants(hull)) {
+            if (choice.kind() == CoopSandboxVariants.Kind.DEFAULT) {
+                return stockFit(hull, choice.variantId());
+            }
+        }
+        return CoopSandboxFit.empty();
+    }
+
     /** The fit of a named stock variant, or empty when it cannot be read. Cached. */
     public CoopSandboxFit stockFit(String hullId, String variantId) {
         String key = (hullId == null ? "" : hullId.trim()) + "|"
@@ -702,7 +777,8 @@ public final class CoopSandboxCatalog {
         return out;
     }
 
-    private List<CoopSandboxFitRules.Weapon> allWeapons() {
+    /** Every weapon a fit may choose, by name; the fit dialog and the cross-hull copy share it. */
+    public List<CoopSandboxFitRules.Weapon> allWeapons() {
         List<CoopSandboxFitRules.Weapon> cached = allWeapons;
         if (cached != null) {
             return cached;

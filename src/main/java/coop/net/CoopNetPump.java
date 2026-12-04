@@ -14487,6 +14487,13 @@ public class CoopNetPump implements EveryFrameScript {
         if (ship != null) {
             budget = sandboxCatalog.budget(ship.hullId(), sandboxPanel.draftFit());
         }
+        coop.sandbox.CoopSandboxFit stockFit = ship == null
+                ? coop.sandbox.CoopSandboxFit.empty()
+                : sandboxCatalog.defaultStockFit(ship.hullId());
+        coop.sandbox.CoopSandboxFit savedFit = coop.sandbox.CoopSandboxFit.empty();
+        if (ship != null && service.role() == CoopConnectionRole.HOST && sandboxAuthority != null) {
+            savedFit = sandboxAuthority.savedFitOf(ship.id());
+        }
         if (ship != null && sandboxPanel.tab() == coop.sandbox.CoopSandboxPanel.Tab.FIT) {
             String fitHull = ship.hullId();
             String slotKey = fitHull + "\u0001" + sandboxPanel.draftFit().hashCode();
@@ -14585,7 +14592,7 @@ public class CoopNetPump implements EveryFrameScript {
         }
         return new coop.sandbox.CoopSandboxPanel.View(sandboxHulls, hull, sandboxVariants, variantId, ships,
                 ship, coop.sandbox.CoopSandboxFilters.factions(sandboxCatalog.hulls()),
-                slots, weapons, mods, vents, caps, status, bays, wings, budget);
+                slots, weapons, mods, vents, caps, status, bays, wings, budget, stockFit, savedFit);
     }
 
     /**
@@ -14822,6 +14829,48 @@ public class CoopNetPump implements EveryFrameScript {
                 sandboxPanel.setTab(coop.sandbox.CoopSandboxPanel.Tab.SHIPS);
                 sandboxPanel.endFit();
             }
+            case SAVE_FIT -> {
+                if (ship == null) {
+                    return;
+                }
+                if (!host || sandboxAuthority == null) {
+                    sandboxFeed("only the host can save a sandbox fit", true);
+                    return;
+                }
+                coop.sandbox.CoopSandboxSavedFits.Saved saved = sandboxAuthority.saveFit(
+                        ship.id(), sandboxPanel.draftFit(), "", author);
+                if (saved != null) {
+                    // The variant list is cached per hull; drop the key so the new row shows today.
+                    sandboxVariantsKey = "";
+                }
+            }
+            case COPY_FIT -> {
+                if (ship == null) {
+                    return;
+                }
+                coop.sandbox.CoopSandboxShip target = null;
+                for (coop.sandbox.CoopSandboxShip candidate : view.ships()) {
+                    if (candidate.id() == sandboxPanel.shipId()) {
+                        target = candidate;
+                        break;
+                    }
+                }
+                if (target == null) {
+                    return;
+                }
+                coop.sandbox.CoopSandboxFit sourceFit = host && sandboxAuthority != null
+                        ? sandboxAuthority.fitOf(ship.id())
+                        : sandboxCatalog.fitForChoice(ship.hullId(), ship.variantId());
+                coop.sandbox.CoopSandboxFit remapped = ship.hullId().equals(target.hullId())
+                        ? sourceFit
+                        : coop.sandbox.CoopSandboxFitTransfer.remap(sourceFit,
+                        sandboxCatalog.slots(ship.hullId()),
+                        sandboxCatalog.slots(target.hullId()), sandboxCatalog.allWeapons(),
+                        sandboxCatalog.mods(target.hullId()));
+                sandboxPanel.replaceDraft(remapped);
+                sandboxFeed("copied the fit from " + ship.name() + " (" + remapped.summary() + ")",
+                        false);
+            }
             case COPY_REPORT -> copySandboxReport();
             case END_SANDBOX -> {
                 if (!host) {
@@ -14860,7 +14909,7 @@ public class CoopNetPump implements EveryFrameScript {
             }
             float[] spot = sandboxSpawnSpot(sandboxView().ships().size());
             sandboxAuthority.spawn(hull.hullId(), variantId, "", spot[0], spot[1], spot[2], 0,
-                    author, sandboxCatalog.stockFit(hull.hullId(), variantId));
+                    author, sandboxCatalog.fitForChoice(hull.hullId(), variantId));
         } else {
             float[] spot = sandboxSpawnSpot(view.ships().size());
             sendSandboxOpFrame(coop.sandbox.CoopSandboxOp.spawn(
@@ -15000,6 +15049,8 @@ public class CoopNetPump implements EveryFrameScript {
         sandboxBays = java.util.List.of();
         sandboxWingChoicesKey = "";
         sandboxWingChoices = java.util.List.of();
+        // Saved fits are sandbox-session state: leaving the arena leaves no trace anywhere.
+        sandboxCatalog.savedFits().clear();
         sandboxCatalog.resetCaches();
     }
 

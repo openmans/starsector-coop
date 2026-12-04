@@ -82,6 +82,14 @@ public final class CoopSandboxPanel {
         REMOVE_LAST,
         REMOVE_ALL,
         APPLY_FIT,
+        /** Save the draft into the sandbox's own variant list. */
+        SAVE_FIT,
+        /** Copy another hull's fit into this draft; shipId is the source. */
+        COPY_FIT,
+        /** Reset the draft to the hull's first stock variant. */
+        RESET_STOCK,
+        /** Reset the draft to the saved fit this hull was spawned from. */
+        RESET_SAVED,
         COPY_REPORT,
         END_SANDBOX
     }
@@ -208,7 +216,8 @@ public final class CoopSandboxPanel {
                        List<CoopSandboxShip> ships, CoopSandboxShip ship,
                        List<String> factions, List<SlotRow> slots, List<WeaponRow> weapons,
                        List<ModRow> mods, int vents, int caps, String status,
-                       List<BayRow> bays, List<WingRow> wings, CoopSandboxOpBudget budget) {
+                       List<BayRow> bays, List<WingRow> wings, CoopSandboxOpBudget budget,
+                       CoopSandboxFit stockFit, CoopSandboxFit savedFit) {
 
         /** Kept for callers that predate the fighter-wing section. */
         public View(List<CoopSandboxHull> hulls, CoopSandboxHull hull,
@@ -217,7 +226,8 @@ public final class CoopSandboxPanel {
                     List<SlotRow> slots, List<WeaponRow> weapons, List<ModRow> mods,
                     int vents, int caps, String status) {
             this(hulls, hull, variants, variantId, ships, ship, factions, slots, weapons, mods,
-                    vents, caps, status, List.of(), List.of(), CoopSandboxOpBudget.unknown());
+                    vents, caps, status, List.of(), List.of(), CoopSandboxOpBudget.unknown(),
+                    CoopSandboxFit.empty(), CoopSandboxFit.empty());
         }
 
         /** Kept for callers that predate the OP budget. */
@@ -227,7 +237,20 @@ public final class CoopSandboxPanel {
                     List<SlotRow> slots, List<WeaponRow> weapons, List<ModRow> mods,
                     int vents, int caps, String status, List<BayRow> bays, List<WingRow> wings) {
             this(hulls, hull, variants, variantId, ships, ship, factions, slots, weapons, mods,
-                    vents, caps, status, bays, wings, CoopSandboxOpBudget.unknown());
+                    vents, caps, status, bays, wings, CoopSandboxOpBudget.unknown(),
+                    CoopSandboxFit.empty(), CoopSandboxFit.empty());
+        }
+
+        /** Kept for callers that predate the saved-fit reset rows. */
+        public View(List<CoopSandboxHull> hulls, CoopSandboxHull hull,
+                    List<CoopSandboxVariants.Choice> variants, String variantId,
+                    List<CoopSandboxShip> ships, CoopSandboxShip ship, List<String> factions,
+                    List<SlotRow> slots, List<WeaponRow> weapons, List<ModRow> mods,
+                    int vents, int caps, String status, List<BayRow> bays, List<WingRow> wings,
+                    CoopSandboxOpBudget budget) {
+            this(hulls, hull, variants, variantId, ships, ship, factions, slots, weapons, mods,
+                    vents, caps, status, bays, wings, budget, CoopSandboxFit.empty(),
+                    CoopSandboxFit.empty());
         }
 
         public View {
@@ -243,13 +266,15 @@ public final class CoopSandboxPanel {
             bays = bays == null ? List.of() : List.copyOf(bays);
             wings = wings == null ? List.of() : List.copyOf(wings);
             budget = budget == null ? CoopSandboxOpBudget.unknown() : budget;
+            stockFit = stockFit == null ? CoopSandboxFit.empty() : stockFit;
+            savedFit = savedFit == null ? CoopSandboxFit.empty() : savedFit;
         }
 
         /** An empty view, for a panel that has no world yet. */
         public static View empty() {
             return new View(List.of(), null, List.of(), "", List.of(), null, List.of(), List.of(),
                     List.of(), List.of(), 0, 0, "", List.of(), List.of(),
-                    CoopSandboxOpBudget.unknown());
+                    CoopSandboxOpBudget.unknown(), CoopSandboxFit.empty(), CoopSandboxFit.empty());
         }
     }
 
@@ -421,6 +446,15 @@ public final class CoopSandboxPanel {
         pickSlot = "";
         pickBay = "";
         screen = Screen.LIST;
+    }
+
+    public void replaceDraft(CoopSandboxFit fit) {
+        draft = fit == null ? CoopSandboxFit.empty() : fit;
+        pickSlot = "";
+        pickBay = "";
+        screen = Screen.LIST;
+        rowIndex = 0;
+        scroll = 0;
     }
 
     /** The panel's selected ship, or null when the id is no longer in the roster. */
@@ -765,6 +799,14 @@ public final class CoopSandboxPanel {
                 close();
                 return action;
             }
+            case RESET_STOCK -> {
+                draft = view.stockFit();
+                return Action.NONE;
+            }
+            case RESET_SAVED -> {
+                draft = view.savedFit();
+                return Action.NONE;
+            }
             default -> {
                 return action;
             }
@@ -1053,8 +1095,29 @@ public final class CoopSandboxPanel {
         out.add(Spec.header("Actions"));
         if (view.budget().over()) {
             out.add(Spec.disabled("Apply this fit (over OP by " + view.budget().overBy() + ")"));
+            out.add(Spec.disabled("Save this fit as a variant (over OP)"));
         } else {
             out.add(Spec.action("Apply this fit", new Action(Act.APPLY_FIT, ship.id(), 0, "")));
+            out.add(Spec.action("Save this fit as a variant",
+                    new Action(Act.SAVE_FIT, ship.id(), 0, "")));
+        }
+        out.add(Spec.header("Copy a fit from"));
+        boolean anySource = false;
+        for (CoopSandboxShip other : view.ships()) {
+            if (other.id() == ship.id()) {
+                continue;
+            }
+            anySource = true;
+            out.add(Spec.action("Copy from " + other.name(),
+                    new Action(Act.COPY_FIT, other.id(), 0, "")));
+        }
+        if (!anySource) {
+            out.add(Spec.disabled("(no other hull to copy from)"));
+        }
+        out.add(Spec.header("Reset"));
+        out.add(Spec.action("Reset to the stock fit", Action.of(Act.RESET_STOCK)));
+        if (!view.savedFit().isEmpty()) {
+            out.add(Spec.action("Reset to the saved fit", Action.of(Act.RESET_SAVED)));
         }
         out.add(Spec.action("Back to ships", Action.of(Act.BACK)));
         out.add(Spec.action("Close", Action.of(Act.CLOSE)));

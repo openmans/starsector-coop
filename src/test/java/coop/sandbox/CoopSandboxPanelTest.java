@@ -416,6 +416,68 @@ class CoopSandboxPanelTest {
     }
 
     @Test
+    void theFitActionsOfferSaveCopyAndBothResets() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        panel.open();
+        CoopSandboxShip ship = new CoopSandboxShip(1L, 11, "wolf", "", "Wolf #1", 0, true, "",
+                "host", 1_000L);
+        panel.beginFit(ship, CoopSandboxFit.empty().withWeapon("WS1", "autocannon"));
+        CoopSandboxPanel.View base = view();
+        CoopSandboxFit stock = CoopSandboxFit.empty().withWeapon("WS1", "lightmg");
+        CoopSandboxFit saved = CoopSandboxFit.empty().withWeapon("WS1", "heavymortar");
+        CoopSandboxPanel.View withFits = new CoopSandboxPanel.View(base.hulls(), base.hull(),
+                base.variants(), base.variantId(), base.ships(), base.ship(), base.factions(),
+                base.slots(), base.weapons(), base.mods(), base.vents(), base.caps(),
+                base.status(), List.of(), List.of(), CoopSandboxOpBudget.of(40, 60), stock, saved);
+        panel.layout(withFits, 1280f, 720f);
+
+        CoopSandboxPanel.Row save = row(panel, "Save this fit as a variant");
+        assertNotNull(save);
+        assertEquals(CoopSandboxPanel.Act.SAVE_FIT,
+                panel.onClick(save.rect().x() + 4f, save.rect().y() + 4f, withFits).act());
+
+        CoopSandboxPanel.Row copy = row(panel, "Copy from Hound");
+        assertNotNull(copy);
+        CoopSandboxPanel.Action copied = panel.onClick(copy.rect().x() + 4f,
+                copy.rect().y() + 4f, withFits);
+        assertEquals(CoopSandboxPanel.Act.COPY_FIT, copied.act());
+        assertEquals(2L, copied.shipId());
+
+        panel.layout(withFits, 1280f, 720f);
+        CoopSandboxPanel.Row resetSaved = row(panel, "Reset to the saved fit");
+        assertNotNull(resetSaved);
+        panel.onClick(resetSaved.rect().x() + 4f, resetSaved.rect().y() + 4f, withFits);
+        assertEquals("heavymortar", panel.draftFit().weaponOf("WS1"));
+
+        panel.layout(withFits, 1280f, 720f);
+        CoopSandboxPanel.Row resetStock = row(panel, "Reset to the stock fit");
+        assertNotNull(resetStock);
+        panel.onClick(resetStock.rect().x() + 4f, resetStock.rect().y() + 4f, withFits);
+        assertEquals("lightmg", panel.draftFit().weaponOf("WS1"));
+    }
+
+    @Test
+    void anOverBudgetFitCannotBeSavedAndThereIsNoSavedResetWithoutOne() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        panel.open();
+        CoopSandboxShip ship = new CoopSandboxShip(1L, 11, "wolf", "", "Wolf #1", 0, true, "",
+                "host", 1_000L);
+        panel.beginFit(ship, CoopSandboxFit.empty().withWeapon("WS1", "autocannon"));
+        CoopSandboxPanel.View base = view();
+        CoopSandboxPanel.View over = new CoopSandboxPanel.View(base.hulls(), base.hull(),
+                base.variants(), base.variantId(), base.ships(), base.ship(), base.factions(),
+                base.slots(), base.weapons(), base.mods(), base.vents(), base.caps(),
+                base.status(), List.of(), List.of(), CoopSandboxOpBudget.of(90, 60),
+                CoopSandboxFit.empty(), CoopSandboxFit.empty());
+        panel.layout(over, 1280f, 720f);
+        CoopSandboxPanel.Row save = row(panel, "Save this fit as a variant");
+        assertNotNull(save);
+        assertFalse(save.enabled());
+        assertNullRow(panel, "Reset to the saved fit");
+        assertNotNull(row(panel, "Reset to the stock fit"));
+    }
+
+    @Test
     void aHullmodRowTogglesInTheDraftAndTheVentRowAdjusts() {
         CoopSandboxPanel panel = new CoopSandboxPanel();
         panel.open();

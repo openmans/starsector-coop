@@ -57,6 +57,8 @@ public final class CoopSandboxAuthority {
     private CoopSandboxArena arena;
     private final Map<Long, ShipAPI> shipsById = new LinkedHashMap<>();
     private final Map<Long, CoopSandboxFit> fitsById = new LinkedHashMap<>();
+    /** The saved fit a hull was spawned from, kept so the dialog can offer "reset to saved". */
+    private final Map<Long, CoopSandboxFit> savedOriginById = new LinkedHashMap<>();
     private final Map<Long, String> memberIdById = new LinkedHashMap<>();
     private final Map<Long, CoopSandboxIdleAI> idleAiById = new LinkedHashMap<>();
     private final Map<Long, String> pendingReseat = new LinkedHashMap<>();
@@ -109,6 +111,7 @@ public final class CoopSandboxAuthority {
         arena = null;
         shipsById.clear();
         fitsById.clear();
+        savedOriginById.clear();
         memberIdById.clear();
         idleAiById.clear();
         pendingReseat.clear();
@@ -156,6 +159,41 @@ public final class CoopSandboxAuthority {
     /** The live engine hull for one arena ship, or null. */
     public ShipAPI liveShip(long arenaId) {
         return shipsById.get(arenaId);
+    }
+
+    /** The saved fit a hull was spawned from, or empty when it was not spawned from one. */
+    public CoopSandboxFit savedFitOf(long arenaId) {
+        CoopSandboxFit fit = savedOriginById.get(arenaId);
+        return fit == null ? CoopSandboxFit.empty() : fit;
+    }
+
+    /**
+     * Saves a fit into the sandbox's own variant list, unless it is over OP: a fit that cannot be
+     * applied must not become a saved choice either. The draft is passed in so "save this fit"
+     * stores what the player is looking at, not only the last applied fit. Returns the saved entry,
+     * or null when the hull is unknown or the fit is over budget.
+     */
+    public CoopSandboxSavedFits.Saved saveFit(long arenaId, CoopSandboxFit fit, String name,
+                                              String authorPlayerId) {
+        CoopSandboxShip entry = arena == null ? null : arena.findById(arenaId);
+        CoopSandboxFit value = fit == null ? fitsById.get(arenaId) : fit;
+        if (entry == null || value == null) {
+            return null;
+        }
+        if (catalog.budget(entry.hullId(), value).over()) {
+            transport.postFeed(CoopUiLang.tr(
+                    "Sandbox: the fit is over OP and was not saved.",
+                    "Песочница: фит превышает OP и не сохранён."), true);
+            return null;
+        }
+        CoopSandboxSavedFits.Saved saved = catalog.saveFit(entry.hullId(), name, value);
+        if (saved != null) {
+            transport.postFeed(CoopUiLang.tr(
+                    "Sandbox: saved the fit of " + entry.name() + " as \"" + saved.name() + "\".",
+                    "Песочница: фит «" + entry.name() + "» сохранён как «" + saved.name() + "»."),
+                    false);
+        }
+        return saved;
     }
 
     /** Queues a command. The next tick applies it, so a network op never mutates mid-render. */
@@ -438,9 +476,9 @@ public final class CoopSandboxAuthority {
         try {
             CoopSandboxFit value = fit == null ? CoopSandboxFit.empty() : fit;
             if (value.isEmpty() && !CoopSandboxCatalog.isEmptyChoice(variantId)) {
-                // A named stock variant without an explicit fit means "as it ships", not "bare hull".
+                // A named variant means "as it ships" - or a saved sandbox fit, when its id is one.
                 // The picker's empty-hull choice has its own id, so this cannot swallow it.
-                value = catalog.stockFit(hullId, variantId);
+                value = catalog.fitForChoice(hullId, variantId);
             }
             ShipVariantAPI variant = catalog.buildVariant(hullId, variantId, value);
             if (variant == null) {
@@ -479,6 +517,9 @@ public final class CoopSandboxAuthority {
             shipsById.put(entry.id(), ship);
             memberIdById.put(entry.id(), memberId);
             fitsById.put(entry.id(), value);
+            if (catalog.isSavedChoice(variantId)) {
+                savedOriginById.put(entry.id(), value);
+            }
             if (!entry.aiEnabled()) {
                 applyIdleAi(entry.id(), ship);
             }
@@ -598,6 +639,7 @@ public final class CoopSandboxAuthority {
         }
         memberIdById.remove(arenaId);
         fitsById.remove(arenaId);
+        savedOriginById.remove(arenaId);
         idleAiById.remove(arenaId);
         pendingReseat.remove(arenaId);
         stateDirty = true;
@@ -631,6 +673,7 @@ public final class CoopSandboxAuthority {
         }
         memberIdById.remove(arenaId);
         fitsById.remove(arenaId);
+        savedOriginById.remove(arenaId);
         idleAiById.remove(arenaId);
         pendingReseat.remove(arenaId);
         stateDirty = true;
