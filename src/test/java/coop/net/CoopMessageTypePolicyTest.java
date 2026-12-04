@@ -92,7 +92,8 @@ class CoopMessageTypePolicyTest {
             CoopMessages.Type.WORLD_FINGERPRINT,
             CoopMessages.Type.ALLY_ECONOMY,
             CoopMessages.Type.MAP_MARK,
-            CoopMessages.Type.SAVE_STATUS);
+            CoopMessages.Type.SAVE_STATUS,
+            CoopMessages.Type.CANONICAL_REQUEST);
 
     // ---- table: CoopNetService.coalesceKey(Message) ------------------------------------------
     // Whitelist of whole-state snapshots that may supersede a queued copy of themselves; every
@@ -173,6 +174,9 @@ class CoopMessageTypePolicyTest {
             // Extended sync: guest restore and chat messages.
             CoopMessages.Type.GUEST_SNAPSHOT_RESTORE,
             CoopMessages.Type.CHAT_MSG,
+            // R8.8: one press, one request; nothing re-derives it, and losing it makes the repair
+            // button look broken.
+            CoopMessages.Type.CANONICAL_REQUEST,
             CoopMessages.Type.SESSION_LOAD);
 
     // ---- table: CoopNetPump.allowedDuringReconnectGrace(Type) --------------------------------
@@ -250,6 +254,9 @@ class CoopMessageTypePolicyTest {
             CoopMessages.Type.GUEST_SNAPSHOT_RESTORE,
             CoopMessages.Type.STORY_STATE,
             CoopMessages.Type.CHAT_MSG,
+            // R8.8: a request written a frame before the socket died asks for a state the resume
+            // rebroadcasts anyway; honouring it costs one duplicate send.
+            CoopMessages.Type.CANONICAL_REQUEST,
             CoopMessages.Type.SESSION_LOAD);
 
     // ---- table: CoopNetPump.isTerminalRejectType(Type) ---------------------------------------

@@ -1,5 +1,6 @@
 package coop.ui;
 
+import com.fs.starfarer.api.Global;
 import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.campaign.comm.IntelInfoPlugin;
 import com.fs.starfarer.api.campaign.comm.IntelManagerAPI;
@@ -142,6 +143,10 @@ public class CoopSessionIntel extends BaseIntelPlugin {
     static final String BUTTON_LOG_REPORT = "coop_log_report";
     /** R8.4: collapses the on-page report without rebuilding it. */
     static final String BUTTON_HIDE_REPORT = "coop_hide_report";
+    /** R8.7: jumps from the read-only rights list to the editor that owns those values. */
+    static final String BUTTON_OPEN_OPTIONS = "coop_open_options";
+    /** R8.8: re-sends the canonical state of the component the world fingerprint named. */
+    static final String BUTTON_RESEND_CANONICAL = "coop_resend_canonical";
 
     /**
      * R2: button id for one guest's Kick row.
@@ -186,6 +191,9 @@ public class CoopSessionIntel extends BaseIntelPlugin {
 
     /** R8.4: one line under the copy button — copied / unavailable and what to do instead. */
     private String reportStatus = "";
+
+    /** R8.8: one line under the re-send button — sent / failed, cleared with the next render. */
+    private String desyncStatus = "";
 
     /** For tests: the report text the page is holding, or {@code ""}. */
     public String reportTextForTest() {
@@ -502,6 +510,8 @@ public class CoopSessionIntel extends BaseIntelPlugin {
         }
 
         renderPlayers(info, value, highlight, gray);
+        renderDesyncRepair(info, value, highlight, gray);
+        renderPartnerRights(info, highlight, gray);
         renderPauseRelease(info, highlight, gray);
         renderPartnerFleet(info, gray);
         renderLink(info, value, highlight, gray);
@@ -569,6 +579,74 @@ public class CoopSessionIntel extends BaseIntelPlugin {
     static String shortPlayerId(String playerId) {
         String id = playerId == null ? "" : playerId.trim();
         return id.length() <= 8 ? id : id.substring(0, 8);
+    }
+
+    /**
+     * R8.8: the repair control a {@code COOP-DESYNC} line points at.
+     *
+     * <p>Drawn only while a reported divergence has not been healed by a matching sample, and it
+     * names the component the detector blamed - a generic "resync" button would make the player
+     * guess which half of the world is wrong. The host re-sends directly; a guest sends a request,
+     * because only the host holds the canonical copy. Neither role gets a button that pretends to
+     * merge two divergent worlds: this asks the authority to say its state again, which is the only
+     * repair the transport can honestly perform.
+     */
+    private void renderDesyncRepair(TooltipMakerAPI info, CoopSessionIntelModel model,
+                                    Color highlight, Color gray) {
+        if (!CoopSessionIntelFeed.isDesyncRepairAvailable()) {
+            desyncStatus = "";
+            return;
+        }
+        String component = CoopSessionIntelFeed.desyncComponent();
+        boolean host = model.localRole() == CoopConnectionRole.HOST;
+        info.addSectionHeading(CoopUiLang.tr("Desync", "Десинк"), Alignment.MID, 12f);
+        info.addPara(CoopUiLang.tr(
+                        "The world fingerprints differ: %s.",
+                        "Отпечатки мира различаются: %s."),
+                4f, highlight,
+                coop.desync.CoopWorldFingerprintReport.label(CoopUiLang.isRussian(), component));
+        info.addButton(host
+                        ? CoopUiLang.tr("Re-send canonical state", "Переслать каноническое состояние")
+                        : CoopUiLang.tr("Ask host to re-send", "Попросить хоста переслать"),
+                BUTTON_RESEND_CANONICAL, 340f, 24f, 6f);
+        info.addPara(host
+                        ? CoopUiLang.tr(
+                                "Sends this engine's copy of that component to the guest. Nothing is"
+                                        + " merged; the host's copy is what the guest applies.",
+                                "Отправляет гостю копию этого компонента с этого движка. Слияния нет:"
+                                        + " гость применяет копию хоста.")
+                        : CoopUiLang.tr(
+                                "The host owns the canonical world. It re-sends that component; your"
+                                        + " copy follows the host's where the two differ.",
+                                "Канонический мир у хоста. Он перешлёт этот компонент; ваша копия"
+                                        + " следует за копией хоста там, где они расходятся."),
+                3f, gray);
+        if (!desyncStatus.isEmpty()) {
+            info.addPara(desyncStatus, 3f, highlight);
+        }
+    }
+
+    /**
+     * R8.7: the one-screen answer to "what may my partner do", read-only.
+     *
+     * <p>The lines come from {@link CoopPartnerRights}, which derives each answer from the live
+     * policy or from the mechanism that actually enforces it. The only control here is the jump to
+     * Coop Options: duplicating the editors on this page would make two places that can change the
+     * same rule, and the roadmap asked for one screen of truth, not a second settings page.
+     */
+    private void renderPartnerRights(TooltipMakerAPI info, Color highlight, Color gray) {
+        if (!CoopSessionIntelFeed.roleActive()) {
+            return;
+        }
+        info.addSectionHeading(CoopPartnerRights.heading(), Alignment.MID, 12f);
+        info.addPara(CoopPartnerRights.intro(), 4f, gray);
+        float pad = 4f;
+        for (CoopPartnerRights.Right right : CoopPartnerRights.liveRights()) {
+            String suffix = right.configurable() ? "  (" + right.optionKey() + ")" : "";
+            info.addPara(BULLET + right.title() + ": " + right.state() + suffix, pad, highlight);
+            pad = 2f;
+        }
+        info.addButton(CoopPartnerRights.openOptionsLabel(), BUTTON_OPEN_OPTIONS, 260f, 24f, 8f);
     }
 
     /**
@@ -772,6 +850,25 @@ public class CoopSessionIntel extends BaseIntelPlugin {
             if (ui != null) {
                 ui.updateUIForItem(this);
             }
+        } else if (BUTTON_OPEN_OPTIONS.equals(buttonId)) {
+            openOptionsPage(ui);
+        } else if (BUTTON_RESEND_CANONICAL.equals(buttonId)) {
+            boolean sent = CoopSessionIntelFeed.requestDesyncRepair();
+            String component = CoopSessionIntelFeed.desyncComponent();
+            String label = coop.desync.CoopWorldFingerprintReport.label(
+                    CoopUiLang.isRussian(), component);
+            if (sent) {
+                desyncStatus = CoopUiLang.tr(
+                        "Asked for the canonical " + label + "; waiting for the next sample.",
+                        "Запрошено каноническое состояние: " + label + "; ждём следующий замер.");
+            } else {
+                desyncStatus = CoopUiLang.tr(
+                        "The request could not be sent: the session is not ready.",
+                        "Запрос не отправлен: сессия не готова.");
+            }
+            if (ui != null) {
+                ui.updateUIForItem(this);
+            }
         } else if (buttonId instanceof KickButton kick) {
             // The pump answers whether the guest was actually dropped. Either way the page is
             // re-rendered: on a success the row is gone, and on a refusal the row is still there,
@@ -780,6 +877,28 @@ public class CoopSessionIntel extends BaseIntelPlugin {
             if (ui != null) {
                 ui.updateUIForItem(this);
             }
+        }
+    }
+
+    // ---- R8.7: jump to the editor ---------------------------------------------------------------
+
+    /**
+     * Selects the Coop Options entry in the same intel screen. {@code ensureRegistered} returns the
+     * existing entry rather than adding a second one, and the page is normally already registered for
+     * the whole campaign - this is navigation, not creation.
+     */
+    private static void openOptionsPage(IntelUIAPI ui) {
+        if (ui == null) {
+            return;
+        }
+        try {
+            SectorAPI sector = Global.getSector();
+            CoopOptionsPage page = sector == null ? null : CoopOptionsPage.ensureRegistered(sector);
+            if (page != null) {
+                ui.selectItem(page);
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            logRenderFailureOnce(ex);
         }
     }
 

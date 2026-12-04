@@ -43,7 +43,7 @@ class CoopSessionHelpTest {
         assertTrue(items.size() <= CoopSessionHelp.MAX_ITEMS,
                 "a scrolling page is not a quick reference: " + items.size());
         assertEquals(CoopSessionHelp.MIN_ITEMS, 8);
-        assertEquals(CoopSessionHelp.MAX_ITEMS, 13);
+        assertEquals(CoopSessionHelp.MAX_ITEMS, 14);
     }
 
     @Test
@@ -60,6 +60,8 @@ class CoopSessionHelpTest {
         String all = String.join("\n", CoopSessionHelp.items());
 
         assertTrue(all.contains("F7"), "the host / join dialog key is the first question: " + all);
+        assertTrue(all.contains("CO-OP"), "the title-screen lobby button is named next to F7: " + all);
+        assertTrue(all.contains("Coop Session (Intel"), "the page this help lives on explains itself: " + all);
         assertTrue(all.contains("F8"), "chat key: " + all);
         assertTrue(all.contains("F9"), "the partner-fleet cards key (R6.4): " + all);
         assertTrue(all.contains("F11"), "the log marker key: " + all);
@@ -85,6 +87,8 @@ class CoopSessionHelpTest {
 
         assertTrue(all.contains("F7") && all.contains("F8") && all.contains("F11"),
                 "keys are not translated: " + all);
+        assertTrue(all.contains("CO-OP") && all.contains("Coop Session"),
+                "the title lobby and this page are named in the Russian list: " + all);
         assertTrue(all.contains("F9") && all.contains("флот напарника"),
                 "the R6.4 key is in the Russian list too: " + all);
         assertTrue(all.contains("F10") && all.contains("метка напарнику"),

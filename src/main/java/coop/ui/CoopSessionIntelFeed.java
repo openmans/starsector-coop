@@ -84,6 +84,10 @@ public final class CoopSessionIntelFeed {
     private volatile java.util.function.BooleanSupplier partnerFleetOpener;
     /** R8.4: builds the support report text; the page copies it or falls back to showing it. */
     private volatile java.util.function.Supplier<String> reportBuilder;
+    /** R8.8: whether a divergence is still open, which component, and the re-send action. */
+    private volatile java.util.function.BooleanSupplier desyncRepairAvailable;
+    private volatile java.util.function.Supplier<String> desyncComponent;
+    private volatile java.util.function.BooleanSupplier desyncRepairAction;
 
     /** Wall-clock timestamp plus the line; the display age is derived at snapshot time. */
     private record EventEntry(long atMillis, String line) {
@@ -508,6 +512,76 @@ public final class CoopSessionIntelFeed {
             return report == null ? "" : report;
         } catch (RuntimeException | LinkageError ex) {
             return "";
+        }
+    }
+
+    // ---- R8.8: re-send the canonical state -------------------------------------------------------
+
+    /**
+     * Registers the pump hooks behind the desync-repair control.
+     *
+     * <p>Three hooks rather than one published value because the section must disappear the moment a
+     * sample says the worlds agree again, and the button's press is a different question from
+     * whether it belongs on the page.
+     *
+     * @param available  true while a reported divergence has not been healed by a matching sample
+     * @param component  the diverged component token ({@code colonies}, {@code rep}, ...)
+     * @param resend     the press: host re-sends directly, guest asks the host to
+     */
+    public void setDesyncRepairHook(java.util.function.BooleanSupplier available,
+                                    java.util.function.Supplier<String> component,
+                                    java.util.function.BooleanSupplier resend) {
+        this.desyncRepairAvailable = available;
+        this.desyncComponent = component;
+        this.desyncRepairAction = resend;
+    }
+
+    /** Whether the page should draw the desync-repair section at all. */
+    public static boolean isDesyncRepairAvailable() {
+        CoopSessionIntelFeed feed = active;
+        if (feed == null || feed.currentRole() == CoopConnectionRole.NONE) {
+            return false;
+        }
+        java.util.function.BooleanSupplier check = feed.desyncRepairAvailable;
+        if (check == null) {
+            return false;
+        }
+        try {
+            return check.getAsBoolean();
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    /** The component token of the open divergence, or {@code ""} when there is none. */
+    public static String desyncComponent() {
+        CoopSessionIntelFeed feed = active;
+        java.util.function.Supplier<String> supplier = feed == null ? null : feed.desyncComponent;
+        if (supplier == null) {
+            return "";
+        }
+        try {
+            String value = supplier.get();
+            return value == null ? "" : value.trim();
+        } catch (RuntimeException | LinkageError ex) {
+            return "";
+        }
+    }
+
+    /** Asks for the canonical state of the open divergence. True when the request was sent. */
+    public static boolean requestDesyncRepair() {
+        CoopSessionIntelFeed feed = active;
+        if (feed == null || feed.currentRole() == CoopConnectionRole.NONE) {
+            return false;
+        }
+        java.util.function.BooleanSupplier action = feed.desyncRepairAction;
+        if (action == null) {
+            return false;
+        }
+        try {
+            return action.getAsBoolean();
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
         }
     }
 

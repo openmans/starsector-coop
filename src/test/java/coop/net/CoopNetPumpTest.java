@@ -11367,4 +11367,58 @@ class CoopNetPumpTest {
                 "the banner leads with the pause itself: " + banner);
         assertFalse(pump.isPauseHeldByPartner(), "the host is holding its own pause");
     }
+
+    @Test
+    void aGuestAsksTheHostToResendTheCanonicalStateOfTheDivergedComponent() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
+        CoopSessionState session = activeGuestSession();
+        Global.setSector(new RecordingSector(false).proxy());
+        CoopNetPump pump = pumpWithTimeLock(service, session, () -> 1000L, new RecordingTimeLock(
+                new CoopTimeLock.TimeSnapshot(false, false, 222333444L, 17L, 1000L, "")));
+
+        assertFalse(pump.isDesyncRepairAvailable(), "a clean world has nothing to repair");
+
+        pump.noteWorldDivergenceForTest("colonies");
+        assertTrue(pump.isDesyncRepairAvailable());
+        assertEquals("colonies", pump.desyncRepairComponent());
+        assertTrue(pump.requestCanonicalResend());
+
+        CoopMessages.Message request = lastOfType(service, CoopMessages.Type.CANONICAL_REQUEST);
+        assertNotNull(request, "the guest must ask the host; it has no canonical copy of its own");
+        assertEquals("colonies", CoopMessages.requiredPayloadString(request, "component"));
+
+        // A matching sample closes the section and the button.
+        pump.noteWorldDivergenceForTest("");
+        assertFalse(pump.isDesyncRepairAvailable());
+        assertFalse(pump.requestCanonicalResend());
+    }
+
+    @Test
+    void aHostResendOfAnUnknownComponentIsRefusedRatherThanGuessed() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        Global.setSector(new RecordingSector(false).proxy());
+        CoopNetPump pump = pumpWithTimeLock(service, session, () -> 1000L, new RecordingTimeLock(
+                new CoopTimeLock.TimeSnapshot(false, false, 222333444L, 17L, 1000L, "")));
+
+        pump.noteWorldDivergenceForTest("credits");
+        assertFalse(pump.requestCanonicalResend(),
+                "credits is not a fingerprint component; nothing may walk the economy for it");
+    }
+
+    @Test
+    void aCanonicalRequestFromTheGuestIsIgnoredForAnUnknownComponent() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        Global.setSector(new RecordingSector(false).proxy());
+        service.inbound.add(CoopMessages.canonicalRequest("session-a", 11L, 1200L, "credits"));
+        CoopNetPump pump = pumpWithTimeLock(service, session, () -> 1300L, new RecordingTimeLock(
+                new CoopTimeLock.TimeSnapshot(false, false, 222333444L, 17L, 1000L, "")));
+
+        pump.advance(0f);
+
+        assertEquals(0, countOfType(service, CoopMessages.Type.PLAYER_REP_SNAPSHOT),
+                "an invalid component must not be treated as a reputation re-send");
+        assertEquals(0, countOfType(service, CoopMessages.Type.COLONY_MGMT));
+    }
 }

@@ -52,6 +52,18 @@ public final class CoopWorldFingerprint {
     public static final String COMPONENT_REPUTATION = "rep";
     public static final String COMPONENT_NPC = "npc";
 
+    /**
+     * True when {@code component} is one of the four names above. R8.8's repair request carries a
+     * component token from a peer, and the host must not answer an arbitrary string with a walk of
+     * its economy.
+     */
+    public static boolean isComponent(String component) {
+        return COMPONENT_DAY.equals(component)
+                || COMPONENT_COLONIES.equals(component)
+                || COMPONENT_REPUTATION.equals(component)
+                || COMPONENT_NPC.equals(component);
+    }
+
     /** One player-owned colony. {@code industryIds} is sorted before it reaches the hash. */
     public record Colony(String name, int size, List<String> industryIds) {
         public Colony {

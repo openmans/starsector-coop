@@ -50,6 +50,11 @@ public final class CoopSharedPauseCoordinator {
     /** Optional explanation that rode the guest's last SCREEN intent; cleared with the intent. */
     private final Map<String, String> guestScreenReasons = new HashMap<>();
     private final Map<String, String> guestScreenTargets = new HashMap<>();
+    /**
+     * R8.5: the holder's location token that rode the same intent ({@code station:X},
+     * {@code system:X}, {@code hyperspace}). Cleared with the intent, like the reason and target.
+     */
+    private final Map<String, String> guestScreenPlaces = new HashMap<>();
     private final Map<String, Long> appliedGuestSeqs = new HashMap<>();
     private boolean eitherInCombat;
     private boolean liveWorldInCombat;
@@ -179,6 +184,27 @@ public final class CoopSharedPauseCoordinator {
      */
     public synchronized boolean applyGuestScreenPauseIntent(String senderId, boolean paused, long seq,
                                                             String reason, String target) {
+        return applyGuestScreenPauseIntent(senderId, paused, seq, reason, target, null);
+    }
+
+    /**
+     * Records a guest's screen-open pause intent with the optional explanation and, since R8.5, the
+     * holder's location token.
+     *
+     * <p>Idempotent by construction. The guest repeats its current level once a second
+     * (see {@link #SCREEN_INTENT_HEARTBEAT_MILLIS}); every repeat carries a newer {@code seq}, so it
+     * is applied, and the only thing it does is set the same boolean and the same three description
+     * strings. The effective pause therefore cannot flap, which is what lets the host's feed and HUD
+     * key their output on a change of description rather than on every message.
+     *
+     * @param reason the {@code PAUSE_INTENT} reason token, or null when the frame carried none
+     * @param target the named target (fleet, market, tab), or null
+     * @param place  the location token ({@code station:X}, {@code system:X}, {@code hyperspace}), or
+     *               null when the sender had nothing to name
+     */
+    public synchronized boolean applyGuestScreenPauseIntent(String senderId, boolean paused, long seq,
+                                                            String reason, String target,
+                                                            String place) {
         String key = normalizeSender(senderId);
         if (seq <= appliedGuestSeqs.getOrDefault(key, Long.MIN_VALUE)) {
             return false;
@@ -188,10 +214,12 @@ public final class CoopSharedPauseCoordinator {
             guestScreenPauseIntents.put(key, Boolean.TRUE);
             guestScreenReasons.put(key, reason == null ? "" : reason.trim());
             guestScreenTargets.put(key, target == null ? "" : target.trim());
+            guestScreenPlaces.put(key, place == null ? "" : place.trim());
         } else {
             guestScreenPauseIntents.remove(key);
             guestScreenReasons.remove(key);
             guestScreenTargets.remove(key);
+            guestScreenPlaces.remove(key);
         }
         return true;
     }
@@ -219,6 +247,19 @@ public final class CoopSharedPauseCoordinator {
         return "";
     }
 
+    /**
+     * R8.5: the location token that last rode the held screen pause, or {@code ""} when the sender
+     * named none. Read by the host's banner; the token itself is decoded on the reading side.
+     */
+    public synchronized String guestScreenPlace() {
+        for (String value : guestScreenPlaces.values()) {
+            if (value != null && !value.isEmpty()) {
+                return value;
+            }
+        }
+        return "";
+    }
+
     /** The sender whose screen intent is holding the pause, or {@code ""} when none is. */
     public synchronized String guestScreenSenderId() {
         for (String key : guestScreenPauseIntents.keySet()) {
@@ -236,6 +277,7 @@ public final class CoopSharedPauseCoordinator {
         guestScreenPauseIntents.remove(key);
         guestScreenReasons.remove(key);
         guestScreenTargets.remove(key);
+        guestScreenPlaces.remove(key);
         appliedGuestSeqs.remove(key);
     }
 
@@ -265,6 +307,7 @@ public final class CoopSharedPauseCoordinator {
         guestScreenPauseIntents.clear();
         guestScreenReasons.clear();
         guestScreenTargets.clear();
+        guestScreenPlaces.clear();
     }
 
     /** Clears one guest's screen pause and explanation without touching its seq watermark. */
@@ -273,6 +316,7 @@ public final class CoopSharedPauseCoordinator {
         guestScreenPauseIntents.remove(key);
         guestScreenReasons.remove(key);
         guestScreenTargets.remove(key);
+        guestScreenPlaces.remove(key);
     }
 
     /**
@@ -503,6 +547,7 @@ public final class CoopSharedPauseCoordinator {
         guestScreenPauseIntents.clear();
         guestScreenReasons.clear();
         guestScreenTargets.clear();
+        guestScreenPlaces.clear();
         appliedGuestSeqs.clear();
         eitherInCombat = false;
         liveWorldInCombat = false;

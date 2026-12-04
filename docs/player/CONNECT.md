@@ -353,6 +353,14 @@ has no room for:
 - **Release the pause.** While somebody else holds the world, this page carries **Release partner's
   pause**: the guest asks the host to let the world run, the host drops a guest's screen pause. The
   same control appears in the feed line that announced the pause.
+- **What your partner may do.** One read-only block for shared storage, credits, battle joining,
+  founding colonies, changing industries and the guest pause key, with **Open Coop Options** for the
+  rows that are settings. The answers come from the live `coop.*` values, so they match what the
+  campaign is actually enforcing.
+- **Desync.** Once every 30 seconds both sides compare a fingerprint of the shared campaign. If they
+  differ, the feed says `COOP-DESYNC` and names the component (clock, colonies, reputation or NPC
+  fleets), and this page offers **Re-send canonical state**: the host re-sends its copy of that
+  component. Nothing is merged; the guest applies the host's copy where the two differ.
 - **History.** Round trip and loss as sparklines over the last samples, about five seconds apart,
   with min, median and max. This is the section that answers "has it been like this all evening".
 
