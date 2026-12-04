@@ -46,8 +46,8 @@ same native Host / Join dialog.
 ## What it is
 
 - Host plus up to three guests (`coop.maxGuests=1..3`, default `1`). Not a server browser: each
-  guest is given the host's address and connects to it. A relayed session is host + one guest,
-  because the relay bridges one socket pair.
+  guest is given the host's address and connects to it. A relayed session carries the same guest
+  limit; UDP cannot traverse the relay, so state updates ride TCP.
 - The host's engine decides the world. Where the games disagree, the host is right and guests are
   corrected.
 - Your fleet, cargo, credits, officers and skills are yours. The world is shared.
@@ -186,8 +186,9 @@ settings file for you. Every shipped row is wired; there are no placeholder opti
 The full list is in `docs/player/LIMITATIONS.md`. The ones worth knowing before you download:
 
 - **Three or four players are the least-tested configuration.** `coop.maxGuests=1..3` is
-  implemented and unit-tested, but most live play so far has been two-player. A relay session is
-  host + one guest regardless of the setting.
+  implemented and unit-tested, but most live play so far has been two-player. A relay session
+  supports the same guest limit, but a live three-guest run through a real relay server has not
+  been done yet.
 - **Ambient coverage has limits.** Star-corona and pulsar flares remain local. Each player's own
   game rolls storm strikes, boosts and damage, and flash brightness can differ. Guest-created
   slipsurges stay local; Leviathan trail growth can lag behind the host.

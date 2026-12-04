@@ -559,7 +559,7 @@ use it.
 | `coop.portMapping` | `auto` | `auto` asks the router to open the host port (UPnP first, NAT-PMP second). `off` skips it. Any other value as a `-D` stops the game at startup. Guests never map anything. |
 | `coop.password` | none | Lobby password. Same string on both, empty for none. The guest proves it knows the password without sending it, but the rest of the traffic is plaintext: this stops strangers from joining an open port, it does not encrypt the session. |
 | `coop.encryption` | `off` | `aes-gcm` seals every TCP frame and UDP datagram with AES-256-GCM derived from `coop.password`. Both sides must match; a plaintext frame on an encrypted transport is refused. Without a password the session runs unencrypted and says so once in the log. |
-| `coop.relayAddress` | unset | `host:port` of a `coop-launcher.jar --relay` server for CGNAT players who cannot forward ports. Needs `coop.relayRoom` and `coop.relayToken`; one bridged socket means one guest per room. |
+| `coop.relayAddress` | unset | `host:port` of a `coop-launcher.jar --relay` server for CGNAT players who cannot forward ports. Needs `coop.relayRoom` and `coop.relayToken`; the host opens one bridged connection per guest slot (up to `coop.maxGuests`), and UDP cannot traverse the relay. |
 | `coop.relayRoom` | unset | Room code both players send to the relay. Blank leaves the relay off. |
 | `coop.relayToken` | unset | Shared token the relay checks. Same secret on both installs; never sent to the other player. |
 | `coop.playerName` | unset | The name your partner sees in the HUD and on the session page. Unset means your character's name, and `User` when no character is loaded yet (title-screen lobby). |

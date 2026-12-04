@@ -5072,6 +5072,28 @@ public class CoopNetPump implements EveryFrameScript {
      */
     private void reportStartupFailure(CoopNetStartupConfig config, RuntimeException ex) {
         String detail = ex.getMessage() == null ? ex.toString() : ex.getMessage();
+        if (ex instanceof CoopNetService.RelayRefusalException refusal) {
+            // A relay refusal is not a dial failure: the relay answered. Word it with the reason it
+            // gave, and word lobby_full exactly as the direct lobby words a full room.
+            boolean full = refusal.lobbyFull();
+            String reason = refusal.relayReason();
+            CoopLog.warn(CoopNetPump.class, "Coop relay refused this guest: " + reason
+                    + "; no session will start");
+            String en = full
+                    ? "The host's relay room is full: every guest slot it announced is taken. No"
+                            + " session was started. Ask the host to raise Max guests, or wait for a"
+                            + " guest to leave."
+                    : "The coop relay refused the connection (" + reason + "). No session was"
+                            + " started.";
+            String ru = full
+                    ? "Релей-комната хоста заполнена: заняты все гостевые места. Сессия не запущена."
+                            + " Попросите хоста поднять «Гости» (Max guests) или подождите, пока"
+                            + " кто-то выйдет."
+                    : "Релей коопа отклонил подключение (" + reason + "). Сессия не запущена.";
+            raiseDesyncDialog(CoopUiLang.tr(en, ru),
+                    coop.ui.CoopDesyncReason.Source.OTHER, desyncCorrelationId());
+            return;
+        }
         boolean relayConfig = detail.startsWith(CoopNetService.RELAY_CONFIG_ERROR_PREFIX);
         boolean relayDial = detail.startsWith("Unable to join the coop relay")
                 || detail.startsWith("Unable to register on the coop relay")
@@ -5278,8 +5300,21 @@ public class CoopNetPump implements EveryFrameScript {
             return null;
         } catch (RuntimeException ex) {
             CoopLog.warn(CoopNetPump.class, "Live host start failed on port " + port, ex);
-            return ex.getMessage() == null ? ex.toString() : ex.getMessage();
+            return liveStartFailureMessage(ex);
         }
+    }
+
+    /**
+     * A live start's dialog text. A relay refusal carries the reason the relay gave; lobby_full is
+     * worded as the full room it is, not as a generic handshake failure.
+     */
+    private static String liveStartFailureMessage(RuntimeException ex) {
+        if (ex instanceof CoopNetService.RelayRefusalException refusal) {
+            return refusal.lobbyFull()
+                    ? "The host's relay room is full (lobby_full): all guest slots are taken."
+                    : "The coop relay refused the connection (" + refusal.relayReason() + ").";
+        }
+        return ex.getMessage() == null ? ex.toString() : ex.getMessage();
     }
 
     /**
@@ -5315,7 +5350,7 @@ public class CoopNetPump implements EveryFrameScript {
             return null;
         } catch (RuntimeException ex) {
             CoopLog.warn(CoopNetPump.class, "Live guest connect failed to " + cleanHost + ":" + port, ex);
-            return ex.getMessage() == null ? ex.toString() : ex.getMessage();
+            return liveStartFailureMessage(ex);
         }
     }
 

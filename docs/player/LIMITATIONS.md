@@ -69,8 +69,9 @@ solo play and the preview features that still need in-game checking.
 - **Turn the mod off for solo campaigns.** With it enabled the game is under co-op rules whether or
   not a session exists.
 - **Up to 3 guests (`coop.maxGuests=1..3`, default `1`), optional encryption & relay.** The relay
-  bridges exactly one socket pair, so a relayed session is host + one guest regardless of
-  `coop.maxGuests`, and state updates ride TCP because UDP cannot traverse the relay. Plaintext
+  carries the same guest slots as a direct session: the host opens one relay connection per slot,
+  a guest leaving frees its slot for a replacement, and a full room refuses with `lobby_full`.
+  State updates ride TCP because UDP cannot traverse the relay. Plaintext
   TCP/UDP is the default for zero-config compatibility; set `coop.encryption=aes-gcm` (with a shared
   `coop.password`) for AES-256-GCM frame encryption, and `coop.relayAddress` (with
   `coop-launcher.jar --relay <port>`) for CGNAT relay without port forwarding.
@@ -421,8 +422,11 @@ whole path.
 
 Up to 3 guests (`coop.maxGuests=1..3`, default `1`). The wire format and the gameplay side support
 all three; `coop.maxGuests=2..3` enables three- and four-player sessions, and live 3–4 player smoke
-testing is the least-exercised configuration. Relayed sessions are host + one guest regardless of
-the setting, because the relay bridges one socket pair.
+testing is the least-exercised configuration. A relayed session carries the same guest limit: the
+host opens one relay connection per guest slot, a guest leaving frees its slot for a replacement, and
+state updates ride TCP because UDP cannot traverse the relay. A live three-guest run through a real
+relay server has not been done yet; the relay's room rules and the three-guest transport are unit-
+and integration-tested.
 
 A minimised window looks like the link going dead, not the clock running slow. See Clocks, above.
 

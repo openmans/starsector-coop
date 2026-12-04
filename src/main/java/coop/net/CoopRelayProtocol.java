@@ -30,6 +30,15 @@ public final class CoopRelayProtocol {
     public static final String CMD_JOIN = "RELAY_JOIN";
     public static final String RESP_OK = "RELAY_OK";
     public static final String RESP_ERR = "RELAY_ERR";
+    /**
+     * Refusal reasons. {@link #ERROR_LOBBY_FULL} deliberately reuses the direct lobby's
+     * {@link CoopPreGameLobby#REJECT_LOBBY_FULL} token, so a guest can word a relay room at its
+     * guest limit exactly like a full direct lobby instead of as an unreachable relay.
+     */
+    public static final String ERROR_LOBBY_FULL = CoopPreGameLobby.REJECT_LOBBY_FULL;
+    public static final String ERROR_ROOM_NOT_FOUND = "room-not-found";
+    public static final String ERROR_BAD_TOKEN = "bad-token";
+    public static final String ERROR_ROOM_FULL = "room-full";
     public static final int DEFAULT_RELAY_PORT = 7790;
     /**
      * Upper bound on guest slots per room. Mirrors {@code CoopNetStartupConfig.MAX_GUESTS_CAP}

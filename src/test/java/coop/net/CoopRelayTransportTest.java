@@ -81,9 +81,45 @@ class CoopRelayTransportTest {
         }
     }
 
+    @Test
+    void aFullRelayRoomIsReportedAsLobbyFullNotAsAnUnreachableRelay() throws Exception {
+        try (ServerSocket relay = new ServerSocket(0)) {
+            Thread worker = new Thread(() -> {
+                try (Socket socket = relay.accept()) {
+                    socket.setSoTimeout(5_000);
+                    socket.getInputStream().read();
+                    socket.getOutputStream().write(CoopRelayProtocol
+                            .formatError(CoopRelayProtocol.ERROR_LOBBY_FULL)
+                            .getBytes(StandardCharsets.UTF_8));
+                    socket.getOutputStream().flush();
+                    Thread.sleep(500L);
+                } catch (Exception ignored) {
+                    // the fake relay's life ends with the test
+                }
+            }, "fake-full-relay");
+            worker.setDaemon(true);
+            worker.start();
+            configure(relay.getLocalPort());
+
+            CoopNetService service = new CoopNetService();
+            service.setLocalSenderId("guest-1");
+            CoopNetService.RelayRefusalException ex = assertThrows(
+                    CoopNetService.RelayRefusalException.class,
+                    () -> service.connect("some-lan-host", 7777));
+
+            assertTrue(ex.lobbyFull(), ex.getMessage());
+            assertEquals(CoopRelayProtocol.ERROR_LOBBY_FULL, ex.relayReason());
+            assertTrue(ex.getMessage().contains(CoopRelayProtocol.ERROR_LOBBY_FULL),
+                    "the reason must survive the connect() wrap: " + ex.getMessage());
+            assertEquals(CoopConnectionRole.NONE, service.role(),
+                    "a refused guest is not left in GUEST with a direct-connect loop armed");
+            service.shutdown();
+        }
+    }
+
     /**
-     * R5-1: one relay room, the host plus every guest slot it configured, and a guest leaving does
-     * not disturb the rest. The fake relay pairs each RELAY_JOIN with a different host connection,
+     * One relay room, the host plus every guest slot it configured, and a guest leaving does not
+     * disturb the rest. The fake relay pairs each RELAY_JOIN with a different host connection,
      * which is exactly what the launcher's CoopRelayServer does.
      */
     @Test
@@ -297,7 +333,7 @@ class CoopRelayTransportTest {
                     host = waitingHosts.pollFirst();
                 }
                 if (host == null) {
-                    writeUtf8(out, CoopRelayProtocol.formatError("room-full"));
+                    writeUtf8(out, CoopRelayProtocol.formatError(CoopRelayProtocol.ERROR_LOBBY_FULL));
                     closeQuietly(socket);
                     return;
                 }

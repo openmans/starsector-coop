@@ -146,7 +146,7 @@ republish, and `ensureAllyAbility` (Phase 33: grants the `coop_ally` toggle and 
 on every load, the way vanilla's `AddAbility` rule command does, so a pre-0.1.4 save gets the
 toggle too).
 
-### `coop.net` (37 classes) - transport and pump
+### `coop.net` (38 classes) - transport and pump
 
 - `CoopNetService` - one TCP control channel per peer (JSON lines, reliable) plus one shared UDP
   channel, all non-blocking. Owns the listening socket, session token, sender id, peer table,
@@ -160,6 +160,10 @@ toggle too).
   assembly, validated send address, watermarks.
 - `CoopPortMapper` + `CoopSsdpMessages` / `CoopUpnpDescriptor` / `CoopUpnpSoap` / `CoopUpnpXml` /
   `CoopHttpMessages` / `CoopNatPmpMessages` - router port forwarding.
+- `CoopRelayProtocol` / `CoopRelayRouter` - the CGNAT relay's handshake lines and the pure room
+  model behind `CoopRelayServer`: host + up to `MAX_GUESTS_PER_ROOM` guests, one host connection per
+  guest slot, `lobby_full` when every slot is taken. The router holds no socket, thread or clock, so
+  its routing rules are unit-tested without a server.
 - `CoopConnectionDoctor` - the "why can't we connect" log block, also used by the launcher.
 - `CoopReconnectCoordinator` - dead socket into a held session (grace window state machine).
   "Wait more" presses are unlimited, but none can push the deadline past `MAX_REMAINING_MILLIS`,

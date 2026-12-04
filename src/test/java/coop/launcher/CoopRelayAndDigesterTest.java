@@ -1,5 +1,6 @@
 package coop.launcher;
 
+import coop.net.CoopPreGameLobby;
 import coop.net.CoopRelayProtocol;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -127,14 +128,16 @@ class CoopRelayAndDigesterTest {
             send(guests.get(2), "G3-AFTER-DROP\n");
             assertEquals("G3-AFTER-DROP", hosts.get(2).in().readLine());
 
-            // Capacity is full: a fourth guest is refused instead of being bridged to somebody.
+            // Capacity is full: a fourth guest is refused with the lobby's own token instead of
+            // being bridged to somebody.
             Peer fourth = openPeer(port);
             peers.add(fourth);
             send(fourth, CoopRelayProtocol.formatJoin("BRAVO2", "sec"));
             String refused = fourth.in().readLine();
             assertTrue(refused != null && refused.startsWith(CoopRelayProtocol.RESP_ERR),
                     "a fourth guest must be refused: " + refused);
-            assertTrue(refused.contains("room-full"), refused);
+            assertTrue(refused.contains(CoopRelayProtocol.ERROR_LOBBY_FULL), refused);
+            assertTrue(refused.contains(CoopPreGameLobby.REJECT_LOBBY_FULL), refused);
 
             // The host re-opens the slot the departed guest owned; a replacement joins it.
             Peer reopened = registerSlotWhenFreed(port, "BRAVO2", "sec", 3);

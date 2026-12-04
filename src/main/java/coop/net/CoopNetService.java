@@ -466,6 +466,53 @@ public class CoopNetService {
      */
     private volatile boolean relayActive;
 
+    /**
+     * Relay connections after the first one: a host refills a slot a guest left, and a guest dials
+     * again after its bridge dropped. Both run as a non-blocking state machine driven from
+     * {@link #pollNetworkLocked()}, because a blocking {@code connect()} on the campaign thread
+     * would freeze the game for its timeout whenever the relay is down.
+     */
+    static final long RELAY_DIAL_TIMEOUT_MILLIS = 8_000L;
+    /** Retry gap after a failed refill/redial; also the spacing of a relay that keeps refusing. */
+    static final long RELAY_DIAL_RETRY_MILLIS = 2_000L;
+    /** A refused slot that is merely full waits longer than a dead relay: the host may refill it. */
+    static final long RELAY_DIAL_FULL_RETRY_MILLIS = 5_000L;
+    private static final int RELAY_DIAL_IDLE = 0;
+    private static final int RELAY_DIAL_CONNECTING = 1;
+    private static final int RELAY_DIAL_SENDING = 2;
+    private static final int RELAY_DIAL_AWAITING_REPLY = 3;
+    private static final int RELAY_REPLY_BYTES = 160;
+    private SocketChannel relayDialChannel;
+    private int relayDialState = RELAY_DIAL_IDLE;
+    private ByteBuffer relayDialHandshake;
+    private ByteBuffer relayDialReply;
+    private long relayDialDeadlineMillis;
+    private long nextRelayDialAttemptAtMillis;
+    private String relayDialLastFailure = "";
+
+    /**
+     * A relay {@code RELAY_ERR} reply, kept as its own type so the pump can word a full room like
+     * a full direct lobby instead of a relay that could not be reached.
+     */
+    public static final class RelayRefusalException extends IllegalStateException {
+        private final String reason;
+
+        private RelayRefusalException(String reason, String message) {
+            super(message);
+            this.reason = reason == null ? "" : reason;
+        }
+
+        /** The reason token after {@code RELAY_ERR}, e.g. {@code lobby_full}. */
+        public String relayReason() {
+            return reason;
+        }
+
+        /** The room is at its configured guest limit; retrying immediately cannot help. */
+        public boolean lobbyFull() {
+            return CoopRelayProtocol.ERROR_LOBBY_FULL.equals(reason);
+        }
+    }
+
     /** Composed datagrams the pump rerouted onto TCP for exceeding {@link #MAX_DATAGRAM_BYTES}. */
     private long escalatedToTcp;
     private long connectionAttempts;
@@ -931,6 +978,11 @@ public class CoopNetService {
                             + (capacity == 1 ? "" : "s")
                             + "; TCP only, state stream uses the TCP fallback)");
                     return;
+                } catch (RelayRefusalException ex) {
+                    // A refusal has a reason the player can act on (a full room); keep it intact so
+                    // the pump can say "lobby full" instead of "could not reach the relay".
+                    shutdownLocked();
+                    throw ex;
                 } catch (Exception ex) {
                     shutdownLocked();
                     throw new IllegalStateException("Unable to register on the coop relay at "
@@ -993,6 +1045,9 @@ public class CoopNetService {
                             + ":" + relay.port() + " room=" + relayRoom
                             + " (TCP only; state stream uses the TCP fallback)");
                     return;
+                } catch (RelayRefusalException ex) {
+                    shutdownLocked();
+                    throw ex;
                 } catch (Exception ex) {
                     shutdownLocked();
                     throw new IllegalStateException("Unable to join the coop relay at "
@@ -1898,6 +1953,7 @@ public class CoopNetService {
         try {
             acceptHostConnectionLocked();
             progressGuestConnectionLocked();
+            progressRelayLinkLocked();
         } catch (Exception ex) {
             CoopLog.warn(CoopNetService.class, "Coop TCP polling failed", ex);
             closeChannel(pendingConnectChannel);
@@ -2007,6 +2063,11 @@ public class CoopNetService {
             }
             String reply = readRelayReply(channel);
             if (!CoopRelayProtocol.RESP_OK.equalsIgnoreCase(reply)) {
+                if (reply.startsWith(CoopRelayProtocol.RESP_ERR)) {
+                    String reason = reply.substring(CoopRelayProtocol.RESP_ERR.length()).trim();
+                    throw new RelayRefusalException(reason,
+                            "relay refused the handshake: " + reason);
+                }
                 throw new IllegalStateException("relay refused the handshake: " + reply);
             }
             channel.socket().setSoTimeout(0);
@@ -2037,6 +2098,184 @@ public class CoopNetService {
             }
         }
         return sb.toString().trim();
+    }
+
+    /**
+     * Host and guest relay connections after the first one. A host re-registers a slot when a guest
+     * leaves, so the room can take a replacement second or third guest; a guest joins again after
+     * its bridge dropped, which the direct-connect loop deliberately does not do for a relay
+     * session. Both are one non-blocking dial at a time, driven from {@link #pollNetworkLocked()}.
+     */
+    private void progressRelayLinkLocked() {
+        if (!relayActive) {
+            return;
+        }
+        if (relayDialState != RELAY_DIAL_IDLE) {
+            advanceRelayDialLocked();
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now < nextRelayDialAttemptAtMillis || freeSlotLocked() == null) {
+            return;
+        }
+        if (role == CoopConnectionRole.GUEST && guestConnectStopped) {
+            return;
+        }
+        if (role != CoopConnectionRole.HOST && role != CoopConnectionRole.GUEST) {
+            return;
+        }
+        beginRelayDialLocked(now);
+    }
+
+    /** Opens the non-blocking dial and queues the one-line handshake; never waits on the relay. */
+    private void beginRelayDialLocked(long now) {
+        CoopRelayProtocol.Endpoint endpoint = relayEndpoint();
+        String room = relayRoom();
+        String token = relayToken();
+        if (endpoint == null || room.isEmpty() || token.isEmpty()) {
+            // The session started on these settings, so this only happens if they were cleared at
+            // runtime. Nothing to dial; try again later rather than spin.
+            nextRelayDialAttemptAtMillis = now + RELAY_DIAL_RETRY_MILLIS;
+            return;
+        }
+        String handshake = role == CoopConnectionRole.HOST
+                ? CoopRelayProtocol.formatRegister(room, token, peerCapacity())
+                : CoopRelayProtocol.formatJoin(room, token);
+        SocketChannel channel = null;
+        try {
+            channel = SocketChannel.open();
+            channel.configureBlocking(false);
+            channel.socket().setTcpNoDelay(true);
+            boolean connected = channel.connect(
+                    new InetSocketAddress(endpoint.host(), endpoint.port()));
+            relayDialChannel = channel;
+            relayDialHandshake = ByteBuffer.wrap(handshake.getBytes(StandardCharsets.UTF_8));
+            relayDialReply = ByteBuffer.allocate(RELAY_REPLY_BYTES);
+            relayDialDeadlineMillis = now + RELAY_DIAL_TIMEOUT_MILLIS;
+            relayDialState = connected ? RELAY_DIAL_SENDING : RELAY_DIAL_CONNECTING;
+            if (connected) {
+                advanceRelayDialLocked();
+            }
+        } catch (Exception ex) {
+            closeChannel(channel);
+            failRelayDialLocked("could not dial " + endpoint.host() + ":" + endpoint.port()
+                    + " (" + ex + ")", RELAY_DIAL_RETRY_MILLIS);
+        }
+    }
+
+    /** One poll's worth of work on an in-flight relay dial: connect, write the line, read the reply. */
+    private void advanceRelayDialLocked() {
+        SocketChannel channel = relayDialChannel;
+        if (channel == null) {
+            clearRelayDialLocked();
+            return;
+        }
+        long now = System.currentTimeMillis();
+        try {
+            if (relayDialState == RELAY_DIAL_CONNECTING) {
+                if (!channel.finishConnect()) {
+                    expireRelayDialLocked(now);
+                    return;
+                }
+                relayDialState = RELAY_DIAL_SENDING;
+            }
+            if (relayDialState == RELAY_DIAL_SENDING) {
+                while (relayDialHandshake.hasRemaining()) {
+                    if (channel.write(relayDialHandshake) == 0) {
+                        break;
+                    }
+                }
+                if (relayDialHandshake.hasRemaining()) {
+                    expireRelayDialLocked(now);
+                    return;
+                }
+                relayDialState = RELAY_DIAL_AWAITING_REPLY;
+            }
+            if (relayDialState != RELAY_DIAL_AWAITING_REPLY) {
+                return;
+            }
+            int read = channel.read(relayDialReply);
+            if (read < 0) {
+                failRelayDialLocked("the relay closed the connection before RELAY_OK",
+                        RELAY_DIAL_RETRY_MILLIS);
+                return;
+            }
+            String line = relayDialReply.position() > 0 ? relayReplyLine(relayDialReply) : null;
+            if (line == null) {
+                expireRelayDialLocked(now);
+                return;
+            }
+            if (!CoopRelayProtocol.RESP_OK.equalsIgnoreCase(line)) {
+                String reason = line.startsWith(CoopRelayProtocol.RESP_ERR)
+                        ? line.substring(CoopRelayProtocol.RESP_ERR.length()).trim()
+                        : line;
+                boolean full = CoopRelayProtocol.ERROR_LOBBY_FULL.equals(reason);
+                failRelayDialLocked("relay refused the connection: " + reason,
+                        full ? RELAY_DIAL_FULL_RETRY_MILLIS : RELAY_DIAL_RETRY_MILLIS);
+                return;
+            }
+            CoopPeerLink free = freeSlotLocked();
+            if (free == null) {
+                // The slot this dial was for was taken while the handshake ran; the connection has
+                // nowhere to go, but the next drop will dial again.
+                failRelayDialLocked("no free peer slot for the relay connection",
+                        RELAY_DIAL_RETRY_MILLIS);
+                return;
+            }
+            SocketChannel established = channel;
+            relayDialChannel = null;
+            clearRelayDialLocked();
+            attachChannelLocked(free, established);
+            relayDialLastFailure = "";
+            nextRelayDialAttemptAtMillis = 0L;
+            CoopLog.info(CoopNetService.class, role == CoopConnectionRole.HOST
+                    ? "Coop relay room slot refilled for a replacement guest"
+                    : "Coop relay guest rejoined the room after a dropped bridge");
+        } catch (Exception ex) {
+            failRelayDialLocked("relay dial failed (" + ex + ")", RELAY_DIAL_RETRY_MILLIS);
+        }
+    }
+
+    /** The one-line reply, or null while no newline has arrived; an overlong reply is a refusal. */
+    private static String relayReplyLine(ByteBuffer buffer) {
+        int limit = buffer.position();
+        for (int i = 0; i < limit; i++) {
+            if (buffer.get(i) == '\n') {
+                return new String(buffer.array(), 0, i, StandardCharsets.UTF_8).trim();
+            }
+        }
+        return limit >= buffer.capacity()
+                ? new String(buffer.array(), 0, limit, StandardCharsets.UTF_8).trim() : null;
+    }
+
+    private void expireRelayDialLocked(long now) {
+        if (now < relayDialDeadlineMillis) {
+            return;
+        }
+        failRelayDialLocked("no RELAY_OK within " + RELAY_DIAL_TIMEOUT_MILLIS + " ms",
+                RELAY_DIAL_RETRY_MILLIS);
+    }
+
+    /** Closes the in-flight dial, logs one line per distinct failure, and schedules the retry. */
+    private void failRelayDialLocked(String detail, long retryMillis) {
+        String who = role == CoopConnectionRole.HOST ? "slot refill" : "guest redial";
+        if (!detail.equals(relayDialLastFailure)) {
+            CoopLog.warn(CoopNetService.class, "Coop relay " + who + " failed: " + detail
+                    + "; retrying in " + retryMillis + " ms");
+            relayDialLastFailure = detail;
+        }
+        clearRelayDialLocked();
+        nextRelayDialAttemptAtMillis = System.currentTimeMillis() + retryMillis;
+    }
+
+    /** Forgets the in-flight dial. The caller either takes the channel first or wants it closed. */
+    private void clearRelayDialLocked() {
+        closeChannel(relayDialChannel);
+        relayDialChannel = null;
+        relayDialState = RELAY_DIAL_IDLE;
+        relayDialHandshake = null;
+        relayDialReply = null;
+        relayDialDeadlineMillis = 0L;
     }
 
     /**
@@ -3659,6 +3898,9 @@ public class CoopNetService {
         pendingConnectChannel = null;
         udpChannel = null;
         relayActive = false;
+        clearRelayDialLocked();
+        nextRelayDialAttemptAtMillis = 0L;
+        relayDialLastFailure = "";
         encryptionMismatchSuspected = false;
         encryptionMismatchPeer = "";
         encryptionMismatchFrames = 0;
