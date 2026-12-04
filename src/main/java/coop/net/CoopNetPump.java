@@ -129,6 +129,10 @@ public class CoopNetPump implements EveryFrameScript {
     private static final String FEED_RECONNECT_ENDED = "reconnectEnded";
     private static final String FEED_RECONNECT_EXTENDED = "reconnectExtended";
     private static final String FEED_RECONNECT_RELAUNCHED = "reconnectRelaunched";
+    /** R8.9: a guest that came back into the battle it dropped out of, and the attempt that failed. */
+    private static final String FEED_BATTLE_REENTRY = "battleReentry";
+    private static final String FEED_BATTLE_REENTRY_LOST = "battleReentryLost";
+
     /** 0.1.1: reliable one-shots that reached a socket but were never acknowledged; see endSessionAfterDrop. */
     private static final String FEED_RELIABLE_LOST = "reliableLost";
     /**
@@ -1208,6 +1212,10 @@ public class CoopNetPump implements EveryFrameScript {
         this.campaignReplicator = new CoopCampaignReplicator(service, sessionState, clockMillis);
         this.battleBridge = new CoopBattleBridge(service, sessionState, clockMillis, pauseCoordinator);
         this.battleBridge.setCombatInboundDrainer(this::drainCombatInbound);
+        // R9.3: the ally battle's join/result used to be polled only from the campaign tick, which is
+        // stopped for the duration of the battle it is supposed to describe. The combat frame is the
+        // one tick that runs there, so the bridge forwards its frame to the same poll.
+        this.battleBridge.setAllyBattlePoller(this::tickAllyBattle);
         this.battleBridge.setLiveCombatHook(new CoopBattleBridge.LiveCombatHook() {
             @Override
             public boolean isClientArenaActive() {
@@ -5688,6 +5696,10 @@ public class CoopNetPump implements EveryFrameScript {
         // so whatever it said while the gate was shut may be applied. Before the replay below, so the
         // guest's own pre-resume events are dispatched in arrival order ahead of our echo of them.
         releaseGraceBufferedInbound(dispatchingConnectionGeneration);
+        // R8.9: the guest is back, and if this side is still in a live battle its arena has to be
+        // handed back to it - same battle, same seat (or the camera when that hull is gone). Sent
+        // before the reliable replay so it lands directly behind the accept on the same channel.
+        resendLiveCombatInitAfterResume(requestPlayer);
         // 0.1.1: and only after the resume, which is what marks this connection proven — the flush
         // holds session traffic until then, so a replay queued before it would sit in a pre-proof
         // hold rather than go out. It lands behind the accept above — which, since S4-I, is at the
@@ -6100,6 +6112,17 @@ public class CoopNetPump implements EveryFrameScript {
                     + service.role() + "; forcing a full rebroadcast");
             postFeed(FEED_RECONNECT_RESUMED, now, "Co-op: connection restored - session resumed.",
                     FEED_GOOD_COLOR);
+            // R8.9: this guest may have dropped out of a live battle rather than out of the campaign
+            // map. The authority above the link decides whether the fight still exists; arming the
+            // reentry here (and not in the resume accept) covers both orders of the accept and the
+            // battle traffic that followed it.
+            if (previous == CoopReconnectCoordinator.State.GUEST_RECONNECTING) {
+                armBattleReentry(now);
+                // ...and if THIS side is the one running the battle, the peer's arena is what died
+                // with the link; hand it back. In that direction there is no resume request to
+                // answer (the host accepts those), so this edge is the only place that can.
+                resendLiveCombatInitAfterResume(liveCombatSession.partnerPlayerId());
+            }
         }
 
         @Override
@@ -6115,6 +6138,10 @@ public class CoopNetPump implements EveryFrameScript {
             // makes every later pre-session state render as a reconnect hold for the rest of the
             // process - including the fresh lobby the player opens next.
             peerDroppedAfterLiveSession = false;
+            // R8.9: nothing is coming back into this session, so a pending battle reentry would only
+            // announce a battle nobody can rebuild.
+            clearBattleReentry("the reconnect window closed");
+            clientArenaLostToDrop = false;
             endSessionAfterDrop();
             if (previous == CoopReconnectCoordinator.State.HOST_WAIT) {
                 // In onEnded rather than at any one of the three exits (relaunch, expiry, the
@@ -6229,8 +6256,23 @@ public class CoopNetPump implements EveryFrameScript {
     private static final long LIVE_COMBAT_ARENA_LAUNCH_TIMEOUT_MILLIS = 20_000L;
     /** How long a seat-less COMBAT_INIT may hold the guest in the campaign before giving up. */
     private static final long LIVE_COMBAT_SEAT_WAIT_MILLIS = 10_000L;
+    /**
+     * R8.9: how long a resumed guest waits for the authority's rebuild INIT before settling in the
+     * campaign. Long enough for the round trip plus the authority's own combat frame (the host may be
+     * in the middle of a battle and its combat drain is what serves the resume), short enough that a
+     * battle that ended during the outage is reported rather than waited on.
+     */
+    private static final long BATTLE_REENTRY_WAIT_MILLIS = 8_000L;
     private long lastLiveCombatStatsAtMillis;
     private long liveCombatArenaLaunchedAtMillis;
+    /** R8.9: when the guest's post-resume battle reentry was armed; 0 = not armed. */
+    private long battleReentryArmedAtMillis;
+    /**
+     * R8.9: a link drop tore this guest's live-combat client arena down. That is what makes "stay in
+     * the campaign" a loss the player is told about, instead of the silent no-op a plain campaign
+     * reconnect is.
+     */
+    private boolean clientArenaLostToDrop;
 
     private void drainCombatInbound(com.fs.starfarer.api.combat.CombatEngineAPI engine) {
         // What actually arrived, once every ten seconds. The 28.11 live-battle log could not answer
@@ -6265,6 +6307,23 @@ public class CoopNetPump implements EveryFrameScript {
                 }
             } else if (isLiveCombatMessageType(type)) {
                 handleLiveCombatMessage(msg);
+            } else if (type == CoopMessages.Type.SESSION_RESUME_REQUEST) {
+                // R8.9: a guest that reconnects while this side is fighting can only be let back in
+                // from here. The campaign pump - the usual dispatch path - does not advance during a
+                // battle, so deferring this request would hold the guest in the reconnect window
+                // until the fight it wants to rejoin is over. The handler is the same one the
+                // campaign drain uses: same thread, same coordinator, and the only thing it moves
+                // back into the campaign queue is the held-message list, which this side must not
+                // apply mid-battle either.
+                if (mayAnswerUnprovenPeer(type)) {
+                    long previousGeneration = dispatchingConnectionGeneration;
+                    dispatchingConnectionGeneration = entry.connectionGeneration();
+                    try {
+                        handleSessionResumeRequest(msg);
+                    } finally {
+                        dispatchingConnectionGeneration = previousGeneration;
+                    }
+                }
             } else if (type == CoopMessages.Type.BATTLE_END) {
                 // If partner is in our live combat puppet arena, exit cleanly on BATTLE_END too
                 if (liveCombatSession.role() == coop.combat.live.CoopLiveCombatSession.Role.CLIENT) {
@@ -11992,21 +12051,30 @@ public class CoopNetPump implements EveryFrameScript {
      * this is a poll rather than a listener, and a frame that has nothing to report costs two null
      * checks.
      *
-     * <p><b>Why a poll at all, and why here.</b> The 2026-09-20 spike measured the join landing on
-     * the guest's engine only after the encounter dialog closed, because no per-frame mod code runs
-     * under a blocking screen. There is no callback for "vanilla added a fleet to a battle", so the
-     * mirror watches its own {@code getBattle()} and the pump reads what it saw the next frame it
-     * gets one. The step sits in the battle-bridge slot, immediately behind
-     * {@link #tickBattleBridge()} and ahead of {@link #syncFleetMirror()}: the bridge has already
-     * settled this frame's battle lifecycle, and taking the outcome is what releases the mirror's
-     * member-state freeze, so doing it before the snapshot apply means the freeze ends and the
-     * owner's next snapshot lands in the same frame instead of one later.
+     * <p><b>Why a poll at all.</b> The 2026-09-20 spike measured the join landing on the guest's
+     * engine only after the encounter dialog closed, because no per-frame mod code runs under a
+     * blocking screen. There is no callback for "vanilla added a fleet to a battle", so the mirror
+     * watches its own {@code getBattle()} and the pump reads what it saw the next frame it gets one.
+     *
+     * <p><b>R9.3: two callers, not one.</b> This used to run only from the campaign slot, immediately
+     * behind {@link #tickBattleBridge()} - and the campaign slot is exactly what stops for the
+     * duration of the battle being reported, so the join and the result always arrived after the
+     * fight. The combat frame now calls it too (the bridge forwards its frame through
+     * {@link coop.combat.CoopBattleBridge#setAllyBattlePoller(Runnable)}), and that is where the
+     * events of a battle actually happen. The campaign slot keeps its own call: a battle can also be
+     * resolved on a frame that resumes the campaign, and taking the outcome there is what releases
+     * the mirror's member-state freeze before the snapshot apply, so the owner's next snapshot lands
+     * in the same frame instead of one later.
      */
     private void tickAllyBattle() {
         if (!isGameplaySessionActive()) {
             return;
         }
         try {
+            // R9.3: the edges are detected by this poll, not by taking the event. It used to run only
+            // inside the campaign shields pass, i.e. never during the battle it reports - so the
+            // combat frame has to drive it here, before the join/outcome are taken.
+            fleetMirror.pollAllyBattleSurface();
             coop.combat.CoopAllyBattleJoin join = fleetMirror.takeAllyBattleJoin();
             if (join != null) {
                 sendAllyBattleJoin(join);
@@ -14861,13 +14929,23 @@ public class CoopNetPump implements EveryFrameScript {
                         if (liveCombatSession.isClientArenaActive()
                                 && init.battleId().equals(liveCombatSession.battleId())) {
                             int seat = init.initialPilotNetId();
-                            if (seat > 0 && !liveCombatSession.isObserverClient()
-                                    && liveCombatSession.pilotedShipNetId() <= 0) {
-                                liveCombatSession.setPilotedShipNetId(seat);
+                            if (seat > 0 && liveCombatSession.pilotedShipNetId() <= 0) {
+                                // R8.9: a seat arriving at a camera is the authority handing back a
+                                // hull the reconnect could not find at first. An observer the player
+                                // chose never gets one of these (the authority skips observers when
+                                // it seats), so this turns the rebuilt arena into a cockpit rather
+                                // than overriding a deliberate choice.
+                                boolean wasObserver = liveCombatSession.isObserverClient();
+                                if (wasObserver) {
+                                    liveCombatSession.takeSeatInObserverArena(seat);
+                                } else {
+                                    liveCombatSession.setPilotedShipNetId(seat);
+                                }
                                 CoopLog.info(CoopNetPump.class,
                                         "Coop live combat: took a late pilot seat netId=" + seat
                                                 + " on battle=" + init.battleId()
-                                                + " without resetting the arena");
+                                                + (wasObserver ? " (observer arena upgraded to a cockpit)"
+                                                : " without resetting the arena"));
                                 coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
                                                 "A ship was assigned to you mid-battle (netId " + seat + ").",
                                                 "Вам выдали корабль по ходу боя (netId " + seat + ")."),
@@ -14965,6 +15043,13 @@ public class CoopNetPump implements EveryFrameScript {
     private void tickLiveCombatCampaign() {
         if (!isGameplaySessionActive() || !service.isConnected()) {
             if (liveCombatSession.role() != coop.combat.live.CoopLiveCombatSession.Role.NONE) {
+                // R8.9: remember what the drop took away. A guest that was flying (or watching) a
+                // battle and lost the link has an arena to get back to; a guest that was on the map
+                // has nothing, and must not be given a "battle is over" line for a reconnect that
+                // cost it nothing.
+                if (liveCombatSession.role() == coop.combat.live.CoopLiveCombatSession.Role.CLIENT) {
+                    clientArenaLostToDrop = true;
+                }
                 if (liveCombatAuthority != null) liveCombatAuthority.resetState();
                 if (liveCombatClient != null) liveCombatClient.resetState();
                 liveCombatSession.reset();
@@ -14983,6 +15068,11 @@ public class CoopNetPump implements EveryFrameScript {
             liveCombatSession.endBattle();
             return;
         }
+        // R8.9: the session is live again after a drop. If the authority still has a battle, its
+        // rebuild INIT is either already accepted (above) or on the wire; this decides what to say,
+        // and when to stop waiting for an arena that no longer exists.
+        tickBattleReentry(clockMillis.getAsLong());
+
         // An arena that never reached a combat frame leaves role=CLIENT with clientArenaActive=true
         // forever, and every later real battle is then treated as a puppet arena (no BATTLE_BEGIN,
         // deployment screen suppressed). Give the launch a deadline and put the session back.
@@ -15030,6 +15120,141 @@ public class CoopNetPump implements EveryFrameScript {
             launchLiveCombatClientArena(init);
         }
     }
+
+    /**
+     * R8.9: arm the post-reconnect battle reentry. Called once, from the guest's resume edge; the
+     * frame that follows decides what actually happened (an INIT, a battle still running, or a fight
+     * that ended while the link was down).
+     */
+    private void armBattleReentry(long nowMillis) {
+        battleReentryArmedAtMillis = nowMillis <= 0L ? 1L : nowMillis;
+        CoopLog.info(CoopNetPump.class, "Coop battle reentry armed after a resume;"
+                + " waiting up to " + BATTLE_REENTRY_WAIT_MILLIS
+                + " ms for the authority to hand this guest its arena back");
+    }
+
+    private void clearBattleReentry(String reason) {
+        if (battleReentryArmedAtMillis == 0L) {
+            return;
+        }
+        battleReentryArmedAtMillis = 0L;
+        CoopLog.info(CoopNetPump.class, "Coop battle reentry cleared: " + reason);
+    }
+
+    /**
+     * R8.9, once per campaign frame while armed: put the guest back into the battle the authority is
+     * still fighting, or say honestly that there is nothing left to return to.
+     *
+     * <p>The decision itself is {@link coop.combat.live.CoopBattleReentry} - a pure function of this
+     * frame's facts, tested as a table. What lives here is only the wiring: which facts to read, which
+     * feed line to post, and the one-way clear once the question is answered.
+     */
+    private void tickBattleReentry(long nowMillis) {
+        if (battleReentryArmedAtMillis == 0L) {
+            return;
+        }
+        if (service.role() != CoopConnectionRole.GUEST) {
+            clearBattleReentry("this side is not a guest");
+            return;
+        }
+        boolean initForBattle = liveCombatSession.role()
+                == coop.combat.live.CoopLiveCombatSession.Role.CLIENT;
+        boolean waitExpired = coop.combat.live.CoopBattleReentry.waitExpired(
+                battleReentryArmedAtMillis, nowMillis, BATTLE_REENTRY_WAIT_MILLIS);
+        coop.combat.live.CoopBattleReentry.Action action = coop.combat.live.CoopBattleReentry.decide(
+                new coop.combat.live.CoopBattleReentry.Evidence(
+                        true,
+                        liveCombatSession.isClientArenaOpen(),
+                        battleBridge.isLocalBattleActive(),
+                        battleBridge.isRemoteBattleActive(),
+                        initForBattle,
+                        liveCombatSession.isObserverClient(),
+                        liveCombatSession.pilotedShipNetId(),
+                        clientArenaLostToDrop),
+                waitExpired);
+        switch (action) {
+            case NONE -> clearBattleReentry(initForBattle
+                    ? "the arena is already open" : "there was nothing to return to");
+            case WAIT_FOR_INIT -> {
+                // Still waiting: the INIT may be one round trip (or one authority combat frame) away.
+            }
+            case REJOIN_AS_PILOT -> {
+                postFeed(FEED_BATTLE_REENTRY, nowMillis,
+                        coop.ui.CoopUiLang.tr("Co-op: back in the battle - rebuilding your arena.",
+                                "Кооп: снова в бою - собираем арену заново."),
+                        FEED_GOOD_COLOR);
+                clientArenaLostToDrop = false;
+                clearBattleReentry("rejoined as a pilot");
+            }
+            case REJOIN_AS_OBSERVER -> {
+                postFeed(FEED_BATTLE_REENTRY, nowMillis,
+                        coop.ui.CoopUiLang.tr(
+                                "Co-op: back in the battle - your seat is gone, watching as an observer.",
+                                "Кооп: снова в бою - твоего корабля нет, смотрим наблюдателем."),
+                        FEED_WARN_COLOR);
+                clientArenaLostToDrop = false;
+                clearBattleReentry("rejoined as an observer");
+            }
+            case GIVE_UP -> {
+                boolean stillFighting = battleBridge.isRemoteBattleActive();
+                String line = stillFighting
+                        ? coop.ui.CoopUiLang.tr(
+                                "Co-op: the battle is still running but your arena could not be"
+                                        + " rebuilt - staying in the campaign.",
+                                "Кооп: бой еще идет, но арену не удалось собрать заново - остаемся"
+                                        + " в кампании.")
+                        : coop.ui.CoopUiLang.tr(
+                                "Co-op: the battle ended while you were reconnecting - staying in"
+                                        + " the campaign.",
+                                "Кооп: бой закончился, пока не было связи - остаемся в кампании.");
+                postFeed(FEED_BATTLE_REENTRY_LOST, nowMillis, line, FEED_BAD_COLOR);
+                clientArenaLostToDrop = false;
+                clearBattleReentry("gave up: " + (stillFighting
+                        ? "no arena was sent" : "the battle was over"));
+            }
+        }
+    }
+
+    /**
+     * R8.9, authority half: a peer's session resumed while this side is in a live battle. Re-send
+     * that peer its {@code COMBAT_INIT} and every spawn the battle has already announced, so its
+     * arena is rebuilt on the same battle and it takes its own seat back.
+     *
+     * <p>Whichever role holds the authority uses this: the host calls it when it accepts a guest's
+     * resume, and a guest that is itself running the battle calls it from its own resume edge (in
+     * that direction the host is the client, and the host's arena is the one that died).
+     *
+     * <p>Refused silently when there is no battle here: a reconnect into a campaign map is the common
+     * case and needs no combat traffic at all.
+     */
+    private void resendLiveCombatInitAfterResume(String peerId) {
+        if (liveCombatSession.role() != coop.combat.live.CoopLiveCombatSession.Role.AUTHORITY
+                || liveCombatAuthority == null) {
+            return;
+        }
+        try {
+            String playerId = peerId == null || peerId.isBlank()
+                    ? liveCombatSession.partnerPlayerId() : peerId.trim();
+            if (playerId.isEmpty()) {
+                return;
+            }
+            if (!liveCombatAuthority.resendInitForReconnectedClient(playerId)) {
+                return;
+            }
+            String name = displayNameFor(playerId);
+            postFeed(FEED_BATTLE_REENTRY, clockMillis.getAsLong(),
+                    coop.ui.CoopUiLang.tr(
+                            "Co-op: " + name + " is back - sending the battle to them again.",
+                            "Кооп: " + name + " вернулся - снова отправляем ему бой."),
+                    FEED_GOOD_COLOR);
+            CoopLog.info(CoopNetPump.class, "Coop live combat: a resumed peer (" + playerId
+                    + ") is being put back into the running battle " + liveCombatSession.battleId());
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class,
+                    "Coop could not re-send the running battle to a resumed peer", ex);
+        }
+    }
+
 
     /**
      * Launches an isolated native {@code CombatEngineAPI} puppet arena on the joining partner using
@@ -15849,6 +16074,26 @@ public class CoopNetPump implements EveryFrameScript {
      */
     void installFleetMirrorForTest(CoopFleetMirror mirror) {
         this.fleetMirror = Objects.requireNonNull(mirror, "mirror");
+    }
+
+    /** R9.3: the bridge the constructor wired the ally poll into, for the combat-frame timing test. */
+    CoopBattleBridge battleBridgeForTest() {
+        return battleBridge;
+    }
+
+    /** R8.9: arm the reentry exactly as the guest's resume edge does, without a socket to drop. */
+    void armBattleReentryForTest(long nowMillis) {
+        armBattleReentry(nowMillis);
+    }
+
+    /** R8.9: what the armed stamp reads, so a test can prove the wait was cleared. */
+    long battleReentryArmedAtForTest() {
+        return battleReentryArmedAtMillis;
+    }
+
+    /** R8.9: stand in for the drop that took a client arena down. */
+    void noteClientArenaLostToDropForTest() {
+        clientArenaLostToDrop = true;
     }
 
     /** The guest spawner suppressor; test read for the once-per-session arming. */

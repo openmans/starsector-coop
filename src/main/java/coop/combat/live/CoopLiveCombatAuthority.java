@@ -161,6 +161,14 @@ public final class CoopLiveCombatAuthority {
     private final Map<String, Integer> lastSeatNetIdByPlayer = new HashMap<>();
     /** Clients that already received their {@code COMBAT_INIT} for this battle. */
     private final Set<String> clientsWithInit = new LinkedHashSet<>();
+    /**
+     * R8.9: clients that came back after a link drop with no seat left (their hull died while the
+     * socket was down) and were reopened as observers. Kept so a seat that appears later upgrades
+     * them into the fight instead of leaving them watching it, and so a client that asked for an
+     * arena is never sent a second one.
+     */
+    private final Set<String> rejoinedAsObserver = new LinkedHashSet<>();
+
     /** The first frame's arena geometry and objectives, replayed to a client that joins later. */
     private float initMapWidth = 14_000f;
     private float initMapHeight = 14_000f;
@@ -332,6 +340,7 @@ public final class CoopLiveCombatAuthority {
         seatsByPlayer.clear();
         lastSeatNetIdByPlayer.clear();
         clientsWithInit.clear();
+        rejoinedAsObserver.clear();
         discoveryDiagnosticsLogged = false;
         firstOwnedShipLogged = false;
         battleStartedAtMillis = 0L;
@@ -753,6 +762,93 @@ public final class CoopLiveCombatAuthority {
     }
 
     /**
+     * R8.9: a client's socket came back while this battle is still being fought. Hand it the arena
+     * again: same battle id, the seat it had (or an observer camera when that hull is gone), and
+     * every spawn this battle has already announced.
+     *
+     * <p><b>Why the authority has to act at all.</b> A dropped client tore its own puppet arena down
+     * (that is the dead-link rule), so on return it has no role and nothing to attach to. The battle,
+     * however, never stopped: this authority still holds the engine, the seats and the spawn ledger.
+     * A rebuilt arena is therefore always a fresh {@code COMBAT_INIT}, and the reliable channel is the
+     * one place that INIT can be reconstructed from - nothing on the client survives a drop.
+     *
+     * <p><b>Pilot or observer is decided here, from what the engine still has.</b> The seat map is
+     * kept current by {@link #maintainRemotePilotShips}, so a client with a live hull gets that hull
+     * back and a client whose hull died gets the camera. A camera now is not a verdict for the rest of
+     * the battle: a hull that spawns later is upgraded into a real seat by
+     * {@link #upgradeRejoinedObservers}.
+     *
+     * @return true when an INIT was queued for this client (i.e. this battle still exists here)
+     */
+    public boolean resendInitForReconnectedClient(String playerId) {
+        String id = playerId == null ? "" : playerId.trim();
+        if (!initialized || session.battleId().isEmpty() || id.isEmpty()) {
+            return false;
+        }
+        Set<String> clients = session.clients();
+        if (!clients.isEmpty() && !clients.contains(id)) {
+            CoopLog.info(CoopLiveCombatAuthority.class, "Coop live combat: reconnect INIT refused for "
+                    + id + " - not a client of battle " + session.battleId() + " (" + clients + ")");
+            return false;
+        }
+        boolean observerRoster = session.isObserverPlayer(id);
+        int seat = observerRoster ? 0 : seatNetIdOf(id);
+        boolean asObserver = observerRoster || seat <= 0;
+        if (observerRoster) {
+            rejoinedAsObserver.remove(id);
+        } else if (asObserver) {
+            rejoinedAsObserver.add(id);
+        } else {
+            rejoinedAsObserver.remove(id);
+        }
+        clientsWithInit.add(id);
+        sendInitFrame(id, asObserver ? 0 : seat, asObserver);
+        // The arena is rebuilt empty apart from its markers; every hull that was already streamed has
+        // to be announced again or the returning client watches an empty map.
+        resendKnownSpawns(id, session.battleId(), "after its reconnect");
+        CoopLog.info(CoopLiveCombatAuthority.class, "Coop live combat: re-sent COMBAT_INIT to "
+                + id + " after a reconnect battle=" + session.battleId()
+                + (asObserver ? " (no seat of its own left: observer arena)"
+                : " (seat netId=" + seat + ")"));
+        return true;
+    }
+
+    /**
+     * R8.9: a client that reopened as an observer because its hull was gone gets the seat the moment
+     * one appears. Runs behind the seat assignment in {@link #maintainRemotePilotShips}, so it sees
+     * the same frame's seating; the client treats the INIT as a seat upgrade and keeps its arena.
+     */
+    private void upgradeRejoinedObservers() {
+        if (rejoinedAsObserver.isEmpty()) {
+            return;
+        }
+        for (String client : new ArrayList<>(rejoinedAsObserver)) {
+            int seat = seatNetIdOf(client);
+            if (seat <= 0) {
+                continue;
+            }
+            rejoinedAsObserver.remove(client);
+            clientsWithInit.add(client);
+            sendInitFrame(client, seat, false);
+            CoopLog.info(CoopLiveCombatAuthority.class, "Coop live combat: a hull appeared for "
+                    + client + " after its reconnect - sending the seat upgrade netId=" + seat
+                    + " battle=" + session.battleId());
+        }
+    }
+
+    /** One addressed-or-sole {@code COMBAT_INIT} for a client, from the battle's cached geometry. */
+    private void sendInitFrame(String client, int seatNetId, boolean observer) {
+        CombatInit init = new CombatInit(session.battleId(), initMapWidth, initMapHeight,
+                authorityName, client, seatNetId, initObjectives, observer);
+        String body = CoopCombatNetCodec.encodeInit(init);
+        if (isSoleClient(client)) {
+            transport.sendTcp(CoopMessages.Type.COMBAT_INIT, body);
+        } else {
+            transport.sendTcp(client, CoopMessages.Type.COMBAT_INIT, body);
+        }
+    }
+
+    /**
      * Replays every {@code COMBAT_SPAWN} this battle has already sent. A spawn frame is sent exactly
      * once, so a client that was only seated after the arena had started streaming never sees those
      * hulls - that is how 13 of 35 ships, the pilot's own among them, stayed missing from a battle
@@ -998,6 +1094,9 @@ public final class CoopLiveCombatAuthority {
         }
         // A pilot that joined after the arena opened still needs its own init to fly at all.
         sendLateInits(battleId);
+        // R8.9: and a pilot that came back to a battle it already had an arena for needs its seat
+        // back the moment one of its hulls exists again; the client keeps the arena it rebuilt.
+        upgradeRejoinedObservers();
     }
 
     /**
