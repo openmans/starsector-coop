@@ -722,6 +722,11 @@ public class CoopNetPump implements EveryFrameScript {
     private boolean sandboxAuthoritySawCombatFrame;
     /** True while the host's picker holds its own hull's controls; released on close and reset. */
     private boolean sandboxControlsLocked;
+    /** R11.2: the guest's last applied arena pause and speed, so the engine is written on change. */
+    private boolean sandboxClientPaused;
+    private float sandboxClientTimeMult = 1f;
+    /** R11.2: true when the guest has left its seat: the panel is then its read-only observer view. */
+    private boolean sandboxGuestReleasedSeat;
     /** When the session was armed for a sandbox that has not produced a battle yet; 0 when none. */
     private long sandboxArmedAtMillis;
     /** How long an armed sandbox may wait for its combat frame before the arm is released. */
@@ -10426,7 +10431,8 @@ public class CoopNetPump implements EveryFrameScript {
         try {
             String section = "";
             if (sandboxAuthority != null && sandboxAuthority.isArmed()) {
-                section = coop.sandbox.CoopSandboxReport.section(sandboxAuthority.arena());
+                section = coop.sandbox.CoopSandboxReport.section(sandboxAuthority.arena(),
+                        sandboxAuthority.diagnostics(), sandboxAuthority.flags());
             } else if (sandboxClientState != null) {
                 section = coop.sandbox.CoopSandboxReport.sectionFromState(sandboxClientState);
             }
@@ -14256,15 +14262,27 @@ public class CoopNetPump implements EveryFrameScript {
             if (service.role() != CoopConnectionRole.HOST) {
                 return;
             }
+            if (body.startsWith(coop.sandbox.CoopSandboxSceneOp.WIRE_VERSION)) {
+                coop.sandbox.CoopSandboxSceneOp sceneOp =
+                        coop.sandbox.CoopSandboxSceneOp.decode(body);
+                if (sceneOp == null || sandboxAuthority == null) {
+                    return;
+                }
+                if (!sandboxAuthorMayAct(sceneOp.authorPlayerId())) {
+                    CoopLog.warn(CoopNetPump.class, "Coop sandbox: refusing a scene op from "
+                            + describeAlly(sceneOp.authorPlayerId())
+                            + " - not a pilot of this arena");
+                    return;
+                }
+                sandboxAuthority.queueScene(sceneOp);
+                CoopLog.info(CoopNetPump.class, "Coop sandbox: queued " + sceneOp.describe());
+                return;
+            }
             coop.sandbox.CoopSandboxOp op = coop.sandbox.CoopSandboxOp.decode(body);
             if (op == null || sandboxAuthority == null) {
                 return;
             }
-            String guest = liveCombatSession.sandboxSetup() == null ? ""
-                    : liveCombatSession.sandboxSetup().guestPlayerId();
-            if (!op.authorPlayerId().isEmpty() && !guest.isEmpty()
-                    && !op.authorPlayerId().equals(guest)
-                    && !op.authorPlayerId().equals(sessionState.localPlayerId())) {
+            if (!sandboxAuthorMayAct(op.authorPlayerId())) {
                 CoopLog.warn(CoopNetPump.class, "Coop sandbox: refusing an op from "
                         + describeAlly(op.authorPlayerId()) + " - not a pilot of this arena");
                 return;
@@ -14274,6 +14292,17 @@ public class CoopNetPump implements EveryFrameScript {
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopNetPump.class, "Failed to handle SANDBOX_OP", ex);
         }
+    }
+
+    /** R11.2: the author gate every sandbox command goes through, roster and scene alike. */
+    private boolean sandboxAuthorMayAct(String authorPlayerId) {
+        String guest = liveCombatSession.sandboxSetup() == null ? ""
+                : liveCombatSession.sandboxSetup().guestPlayerId();
+        String author = authorPlayerId == null ? "" : authorPlayerId.trim();
+        if (author.isEmpty() || guest.isEmpty()) {
+            return true;
+        }
+        return author.equals(guest) || author.equals(sessionState.localPlayerId());
     }
 
     /** Guest side: the host's roster. Prints only event lines it has not printed yet. */
@@ -14318,6 +14347,38 @@ public class CoopNetPump implements EveryFrameScript {
         }
     }
 
+    /**
+     * R11.2: one scene command, applied on this side when this side owns the arena, or sent to the
+     * host. A guest's command travels over the same {@code SANDBOX_OP} transport as the roster ops,
+     * so the host validates it exactly as it validates a spawn.
+     */
+    private void sandboxApplySceneOp(coop.sandbox.CoopSandboxSceneOp op) {
+        if (op == null || !op.isValid()) {
+            return;
+        }
+        if (service.role() == CoopConnectionRole.HOST) {
+            if (sandboxAuthority != null) {
+                sandboxAuthority.queueScene(op);
+            }
+            return;
+        }
+        try {
+            String hostId = liveCombatSession.sandboxSetup() == null ? ""
+                    : liveCombatSession.sandboxSetup().hostPlayerId();
+            CoopMessages.Message message = CoopMessages.sandboxOp(sessionState.sessionId(),
+                    service.nextSeq(), clockMillis.getAsLong(), op.encode());
+            if (!hostId.isEmpty()) {
+                service.sendTo(hostId, message);
+            } else {
+                service.send(message);
+            }
+            service.flushOutbound();
+            CoopLog.info(CoopNetPump.class, "Coop sandbox: sent " + op.describe());
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop sandbox: could not send the scene command", ex);
+        }
+    }
+
     /** Host side: the arena tick, plus keeping the panel's view fresh. */
     void tickSandboxAuthority(com.fs.starfarer.api.combat.CombatEngineAPI engine, long nowMillis) {
         try {
@@ -14349,6 +14410,7 @@ public class CoopNetPump implements EveryFrameScript {
             if (liveCombatClient != null) {
                 liveCombatClient.setInputSuppressed(sandboxPanel.isOpen());
             }
+            sandboxApplyClientScene(engine);
             sandboxOverlay.update(sandboxPanel, true);
             float[] screen = sandboxScreen();
             coop.sandbox.CoopSandboxPanel.View view = sandboxView();
@@ -14437,7 +14499,8 @@ public class CoopNetPump implements EveryFrameScript {
         for (coop.sandbox.CoopSandboxState.Entry entry : state.ships()) {
             out.add(new coop.sandbox.CoopSandboxShip(entry.netId(), entry.netId(), entry.hullId(),
                     entry.variantId(), entry.name(), entry.team(), entry.aiEnabled(),
-                    entry.seatPlayerId(), "", 0L));
+                    entry.seatPlayerId(), entry.authorPlayerId(), 0L, entry.frozen(),
+                    entry.invulnerable()));
         }
         return out;
     }
@@ -14590,9 +14653,71 @@ public class CoopNetPump implements EveryFrameScript {
                     : sandboxClientState.status() + " | ships "
                     + sandboxClientState.ships().size();
         }
-        return new coop.sandbox.CoopSandboxPanel.View(sandboxHulls, hull, sandboxVariants, variantId, ships,
-                ship, coop.sandbox.CoopSandboxFilters.factions(sandboxCatalog.hulls()),
-                slots, weapons, mods, vents, caps, status, bays, wings, budget, stockFit, savedFit);
+        coop.sandbox.CoopSandboxState.Entry selectedStatus = sandboxStatusOf(ship);
+        String hullLine = "";
+        if (ship != null && selectedStatus != null) {
+            hullLine = ship.name().isEmpty() ? ship.hullId() : ship.name();
+            hullLine = hullLine + ": hull " + coop.sandbox.CoopSandboxControls.percent(
+                    selectedStatus.hpFraction())
+                    + "  flux " + coop.sandbox.CoopSandboxControls.percent(
+                    selectedStatus.fluxFraction())
+                    + "  CR " + coop.sandbox.CoopSandboxControls.percent(selectedStatus.crFraction())
+                    + (selectedStatus.frozen() ? "  frozen" : "")
+                    + (selectedStatus.invulnerable() ? "  invuln" : "")
+                    + (selectedStatus.alive() ? "" : "  dead");
+        }
+        coop.sandbox.CoopSandboxState.Flags flags = service.role() == CoopConnectionRole.HOST
+                ? (sandboxAuthority == null ? coop.sandbox.CoopSandboxState.Flags.NONE
+                        : sandboxAuthority.flags())
+                : (sandboxClientState == null ? coop.sandbox.CoopSandboxState.Flags.NONE
+                        : sandboxClientState.flags());
+        java.util.List<String> counters = service.role() == CoopConnectionRole.HOST
+                ? (sandboxAuthority == null ? java.util.List.of()
+                        : sandboxAuthority.diagnostics().panelLines())
+                : (sandboxClientState == null ? java.util.List.of()
+                        : java.util.List.of(sandboxClientState.counters().line()));
+        coop.sandbox.CoopSandboxPanel.Scene scene = new coop.sandbox.CoopSandboxPanel.Scene(
+                flags.paused(), flags.timeMult(), flags.spawnPointMode(), flags.verbose(),
+                counters, hullLine);
+        sandboxPanel.setReadOnly(sandboxObserverMode());
+        return new coop.sandbox.CoopSandboxPanel.View(sandboxHulls, hull, sandboxVariants, variantId,
+                ships, ship, coop.sandbox.CoopSandboxFilters.factions(sandboxCatalog.hulls()),
+                slots, weapons, mods, vents, caps, status, bays, wings, budget, stockFit, savedFit,
+                scene);
+    }
+
+    /** R11.2: true when this client is the arena's observer - a guest that left its seat. */
+    private boolean sandboxObserverMode() {
+        return service.role() != CoopConnectionRole.HOST && sandboxGuestReleasedSeat;
+    }
+
+    /**
+     * R11.2: the guest's half of the arena scene. The host owns the arena, so its pause and its
+     * speed arrive as state; each is written into this client's own engine once, on change, so the
+     * guest sees the same frozen or slow battle the host is looking at.
+     */
+    private void sandboxApplyClientScene(com.fs.starfarer.api.combat.CombatEngineAPI engine) {
+        if (engine == null || sandboxClientState == null) {
+            return;
+        }
+        try {
+            boolean paused = sandboxClientState.flags().paused();
+            if (paused != sandboxClientPaused) {
+                sandboxClientPaused = paused;
+                engine.setPaused(paused);
+            }
+            float mult = sandboxClientState.flags().timeMult();
+            if (mult != sandboxClientTimeMult) {
+                sandboxClientTimeMult = mult;
+                if (mult == coop.sandbox.CoopSandboxControls.TIME_FULL) {
+                    engine.getTimeMult().unmodify("coop_sandbox_speed");
+                } else {
+                    engine.getTimeMult().modifyMult("coop_sandbox_speed", mult);
+                }
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop sandbox: could not apply the arena scene", ex);
+        }
     }
 
     /**
@@ -14741,6 +14866,7 @@ public class CoopNetPump implements EveryFrameScript {
                 if (ship == null) {
                     return;
                 }
+                sandboxGuestReleasedSeat = false;
                 if (host) {
                     if (sandboxAuthority == null || !sandboxAuthority.seat(author, ship.id())) {
                         sandboxFeed("cannot take that hull (enemy, or somebody is flying it)", true);
@@ -14754,6 +14880,9 @@ public class CoopNetPump implements EveryFrameScript {
                 if (host) {
                     sandboxFeed("the host cannot leave the cockpit - switch ship instead", true);
                 } else {
+                    sandboxGuestReleasedSeat = true;
+                    sandboxFeed("left the seat: the panel is read-only now, the camera focus is"
+                            + " under the Camera focus rows", true);
                     sendSandboxOpFrame(coop.sandbox.CoopSandboxOp.releaseSeat(
                             "sbx-op-" + (++sandboxInviteSeq), author));
                 }
@@ -14788,6 +14917,11 @@ public class CoopNetPump implements EveryFrameScript {
             }
             case REMOVE_SHIP -> {
                 if (ship == null) {
+                    return;
+                }
+                if (!host && !coop.sandbox.CoopSandboxControls.mayRemoveHull(author,
+                        ship.authorPlayerId(), ship.isSeated(), false)) {
+                    sandboxFeed("a guest cannot remove another player's hull", true);
                     return;
                 }
                 if (host) {
@@ -14872,6 +15006,151 @@ public class CoopNetPump implements EveryFrameScript {
                         false);
             }
             case COPY_REPORT -> copySandboxReport();
+            // ---- R11.2: hull controls ----
+            case TELEPORT_TO_CURSOR -> {
+                if (ship == null || ship.netId() <= 0) {
+                    sandboxFeed("that hull is not in the battle stream yet", true);
+                    return;
+                }
+                float[] at = sandboxCursorWorld();
+                if (at == null) {
+                    sandboxFeed("the cursor is not over the battlefield", true);
+                    return;
+                }
+                sandboxApplySceneOp(coop.sandbox.CoopSandboxSceneOp.teleport(sandboxOpId(), author,
+                        ship.netId(), at[0], at[1]));
+            }
+            case ROTATE_90, ROTATE_180 -> {
+                if (ship == null || ship.netId() <= 0) {
+                    return;
+                }
+                int turns = action.act() == coop.sandbox.CoopSandboxPanel.Act.ROTATE_90 ? 1 : 2;
+                sandboxApplySceneOp(coop.sandbox.CoopSandboxSceneOp.rotate(sandboxOpId(), author,
+                        ship.netId(), turns));
+            }
+            case CLONE -> {
+                if (ship == null || ship.netId() <= 0) {
+                    return;
+                }
+                sandboxApplySceneOp(coop.sandbox.CoopSandboxSceneOp.clone(sandboxOpId(), author,
+                        ship.netId(), 120f, -120f));
+            }
+            case KILL -> {
+                if (ship == null || ship.netId() <= 0) {
+                    return;
+                }
+                sandboxApplySceneOp(coop.sandbox.CoopSandboxSceneOp.kill(sandboxOpId(), author,
+                        ship.netId()));
+            }
+            case HP_DOWN, HP_UP, HP_FULL, HP_HALF -> {
+                if (ship == null || ship.netId() <= 0) {
+                    return;
+                }
+                coop.sandbox.CoopSandboxState.Entry status = sandboxStatusOf(ship);
+                float base = status == null ? 1f : status.hpFraction();
+                float fraction = switch (action.act()) {
+                    case HP_FULL -> 1f;
+                    case HP_HALF -> 0.5f;
+                    case HP_DOWN -> coop.sandbox.CoopSandboxControls.stepFraction(base, -1);
+                    default -> coop.sandbox.CoopSandboxControls.stepFraction(base, 1);
+                };
+                sandboxApplySceneOp(coop.sandbox.CoopSandboxSceneOp.hp(sandboxOpId(), author,
+                        ship.netId(), fraction));
+            }
+            case FLUX_ZERO, FLUX_HALF, FLUX_FULL -> {
+                if (ship == null || ship.netId() <= 0) {
+                    return;
+                }
+                float fraction = action.act() == coop.sandbox.CoopSandboxPanel.Act.FLUX_ZERO ? 0f
+                        : action.act() == coop.sandbox.CoopSandboxPanel.Act.FLUX_HALF ? 0.5f : 1f;
+                sandboxApplySceneOp(coop.sandbox.CoopSandboxSceneOp.flux(sandboxOpId(), author,
+                        ship.netId(), fraction));
+            }
+            case CR_FULL, CR_HALF, CR_ZERO -> {
+                if (ship == null || ship.netId() <= 0) {
+                    return;
+                }
+                float fraction = action.act() == coop.sandbox.CoopSandboxPanel.Act.CR_FULL ? 1f
+                        : action.act() == coop.sandbox.CoopSandboxPanel.Act.CR_HALF ? 0.5f : 0f;
+                sandboxApplySceneOp(coop.sandbox.CoopSandboxSceneOp.cr(sandboxOpId(), author,
+                        ship.netId(), fraction));
+            }
+            case TOGGLE_INVULN -> {
+                if (ship == null || ship.netId() <= 0) {
+                    return;
+                }
+                sandboxApplySceneOp(coop.sandbox.CoopSandboxSceneOp.invuln(sandboxOpId(), author,
+                        ship.netId(), !ship.invulnerable()));
+            }
+            case TOGGLE_FREEZE -> {
+                if (ship == null || ship.netId() <= 0) {
+                    return;
+                }
+                sandboxApplySceneOp(coop.sandbox.CoopSandboxSceneOp.freeze(sandboxOpId(), author,
+                        ship.netId(), !ship.frozen()));
+            }
+            case TEAM_ALLY, TEAM_ENEMY, TEAM_NEUTRAL -> {
+                if (ship == null || ship.netId() <= 0) {
+                    return;
+                }
+                int team = action.act() == coop.sandbox.CoopSandboxPanel.Act.TEAM_ENEMY
+                        ? coop.sandbox.CoopSandboxShip.TEAM_ENEMY
+                        : action.act() == coop.sandbox.CoopSandboxPanel.Act.TEAM_NEUTRAL
+                                ? coop.sandbox.CoopSandboxShip.TEAM_NEUTRAL
+                                : coop.sandbox.CoopSandboxShip.TEAM_PLAYER;
+                sandboxApplySceneOp(coop.sandbox.CoopSandboxSceneOp.team(sandboxOpId(), author,
+                        ship.netId(), team));
+            }
+            // ---- R11.2: the scene ----
+            case TIME_CYCLE -> sandboxApplySceneOp(coop.sandbox.CoopSandboxSceneOp.time(
+                    sandboxOpId(), author,
+                    coop.sandbox.CoopSandboxControls.nextTimeMult(sandboxSceneTimeMult())));
+            case TOGGLE_PAUSE -> sandboxApplySceneOp(coop.sandbox.CoopSandboxSceneOp.paused(
+                    sandboxOpId(), author, !sandboxScenePaused()));
+            case SPAWN_AT_CURSOR, SPAWN_AT_SHIP, SPAWN_ON_LINE -> {
+                coop.sandbox.CoopSandboxControls.SpawnPoint point =
+                        action.act() == coop.sandbox.CoopSandboxPanel.Act.SPAWN_AT_CURSOR
+                                ? coop.sandbox.CoopSandboxControls.SpawnPoint.CURSOR
+                                : action.act() == coop.sandbox.CoopSandboxPanel.Act.SPAWN_ON_LINE
+                                        ? coop.sandbox.CoopSandboxControls.SpawnPoint.LINE
+                                        : coop.sandbox.CoopSandboxControls.SpawnPoint.OWN_SHIP;
+                sandboxApplySceneOp(coop.sandbox.CoopSandboxSceneOp.spawnPoint(sandboxOpId(),
+                        author, point));
+            }
+            case CLEAR_ALL -> sandboxApplySceneOp(
+                    coop.sandbox.CoopSandboxSceneOp.clearAll(sandboxOpId(), author));
+            case RESET_ARENA -> {
+                coop.sandbox.CoopSandboxControls.Spot spot = sandboxAnchor(
+                        coop.sandbox.CoopSandboxShip.TEAM_PLAYER, view.ships().size());
+                sandboxApplySceneOp(coop.sandbox.CoopSandboxSceneOp.reset(sandboxOpId(), author,
+                        spot.x(), spot.y()));
+            }
+            case WAVE -> {
+                coop.sandbox.CoopSandboxControls.Spot spot = sandboxWaveAnchor(
+                        view.ships().size());
+                sandboxApplySceneOp(coop.sandbox.CoopSandboxSceneOp.wave(sandboxOpId(), author,
+                        sandboxPanel.waveId(), spot.x(), spot.y()));
+            }
+            case PRESET -> {
+                coop.sandbox.CoopSandboxControls.Spot spot = sandboxAnchor(
+                        coop.sandbox.CoopSandboxShip.TEAM_PLAYER, view.ships().size());
+                sandboxApplySceneOp(coop.sandbox.CoopSandboxSceneOp.preset(sandboxOpId(), author,
+                        action.text(), spot.x(), spot.y()));
+            }
+            case TOGGLE_VERBOSE -> {
+                if (host) {
+                    if (sandboxAuthority != null) {
+                        sandboxAuthority.setVerbose(!sandboxAuthority.isVerbose());
+                    }
+                } else {
+                    sandboxFeed("only the host can toggle the detailed log", true);
+                }
+            }
+            case FOCUS_NEXT, FOCUS_PREV -> sandboxApplyCameraFocus(host);
+            case FOCUS_OFF -> {
+                sandboxPanel.setFocusNetId(-1);
+                sandboxApplyCameraFocus(host);
+            }
             case END_SANDBOX -> {
                 if (!host) {
                     sandboxFeed("only the host can end the sandbox", true);
@@ -14968,24 +15247,157 @@ public class CoopNetPump implements EveryFrameScript {
 
     /** A spot next to the local pilot's hull, fanned out so eight spawns do not stack. */
     private float[] sandboxSpawnSpot(int existing) {
-        float x = 0f;
-        float y = 0f;
-        float facing = 0f;
+        coop.sandbox.CoopSandboxControls.Spot spot = sandboxAnchor(
+                coop.sandbox.CoopSandboxShip.TEAM_PLAYER, existing);
+        return new float[]{spot.x(), spot.y(), spot.facing()};
+    }
+
+    // ---- R11.2: the scene helpers ---------------------------------------------------------------
+
+    /** A fresh operation id; unique per command, as the roster ops are. */
+    private String sandboxOpId() {
+        return "sbx-op-" + (++sandboxInviteSeq);
+    }
+
+    /** Where the next hull of {@code team} goes, per the scene's spawn point. */
+    private coop.sandbox.CoopSandboxControls.Spot sandboxAnchor(int team, int existing) {
+        float[] cursor = sandboxCursorWorld();
+        float[] own = sandboxOwnShipPosition();
+        float[] point = cursor == null ? own : cursor;
+        return coop.sandbox.CoopSandboxControls.spot(sandboxSpawnPoint(), point[0], point[1],
+                own[0], own[1], own[2], team, existing);
+    }
+
+    /**
+     * A wave's anchor: the cursor, the enemy line, or 900 units in front of the pilot. Enemies
+     * fanned around the player's own hull would spawn on top of it, which is not a wave.
+     */
+    private coop.sandbox.CoopSandboxControls.Spot sandboxWaveAnchor(int existing) {
+        coop.sandbox.CoopSandboxControls.SpawnPoint mode = sandboxSpawnPoint();
+        if (mode == coop.sandbox.CoopSandboxControls.SpawnPoint.LINE) {
+            return sandboxAnchor(coop.sandbox.CoopSandboxShip.TEAM_ENEMY, existing);
+        }
+        float[] cursor = sandboxCursorWorld();
+        if (mode == coop.sandbox.CoopSandboxControls.SpawnPoint.CURSOR && cursor != null) {
+            return new coop.sandbox.CoopSandboxControls.Spot(cursor[0], cursor[1], 270f);
+        }
+        float[] own = sandboxOwnShipPosition();
+        return new coop.sandbox.CoopSandboxControls.Spot(own[0], own[1] + 900f, 270f);
+    }
+
+    /** The spawn point this side currently shows: the host's arena or the guest's snapshot. */
+    private coop.sandbox.CoopSandboxControls.SpawnPoint sandboxSpawnPoint() {
+        if (service.role() == CoopConnectionRole.HOST) {
+            return sandboxAuthority == null ? coop.sandbox.CoopSandboxControls.SpawnPoint.OWN_SHIP
+                    : sandboxAuthority.spawnPoint();
+        }
+        return sandboxClientState == null ? coop.sandbox.CoopSandboxControls.SpawnPoint.OWN_SHIP
+                : sandboxClientState.flags().spawnPointMode();
+    }
+
+    private boolean sandboxScenePaused() {
+        if (service.role() == CoopConnectionRole.HOST) {
+            return sandboxAuthority != null && sandboxAuthority.isPaused();
+        }
+        return sandboxClientState != null && sandboxClientState.flags().paused();
+    }
+
+    private float sandboxSceneTimeMult() {
+        if (service.role() == CoopConnectionRole.HOST) {
+            return sandboxAuthority == null ? 1f : sandboxAuthority.timeMult();
+        }
+        return sandboxClientState == null ? 1f : sandboxClientState.flags().timeMult();
+    }
+
+    /** The selected hull's live row in the snapshot: hp, flux, CR and the flags. */
+    private coop.sandbox.CoopSandboxState.Entry sandboxStatusOf(
+            coop.sandbox.CoopSandboxShip ship) {
+        if (ship == null || ship.netId() <= 0) {
+            return null;
+        }
+        if (service.role() == CoopConnectionRole.HOST) {
+            return sandboxAuthority == null ? null : sandboxAuthority.snapshot().byNetId(
+                    ship.netId());
+        }
+        return sandboxClientState == null ? null : sandboxClientState.byNetId(ship.netId());
+    }
+
+    /** The cursor in world units, or null when no viewport is reachable. */
+    private float[] sandboxCursorWorld() {
+        try {
+            com.fs.starfarer.api.combat.CombatEngineAPI engine =
+                    com.fs.starfarer.api.Global.getCombatEngine();
+            if (engine == null || engine.getViewport() == null) {
+                return null;
+            }
+            return new float[]{
+                    engine.getViewport().convertScreenXToWorldX(org.lwjgl.input.Mouse.getX()),
+                    engine.getViewport().convertScreenYToWorldY(org.lwjgl.input.Mouse.getY())};
+        } catch (RuntimeException | LinkageError ex) {
+            return null;
+        }
+    }
+
+    /** The local pilot's hull position and facing, or the arena centre when there is none. */
+    private float[] sandboxOwnShipPosition() {
         try {
             com.fs.starfarer.api.combat.CombatEngineAPI engine =
                     com.fs.starfarer.api.Global.getCombatEngine();
             com.fs.starfarer.api.combat.ShipAPI player =
                     engine == null ? null : engine.getPlayerShip();
             if (player != null && player.getLocation() != null) {
-                x = player.getLocation().x;
-                y = player.getLocation().y;
-                facing = player.getFacing();
+                return new float[]{player.getLocation().x, player.getLocation().y,
+                        player.getFacing()};
             }
         } catch (RuntimeException | LinkageError ignored) {
         }
-        double angle = Math.toRadians(-90d + (Math.max(0, existing) % 8) * 40d);
-        return new float[]{x + (float) Math.cos(angle) * 260f,
-                y + (float) Math.sin(angle) * 260f, facing};
+        return new float[]{0f, 0f, 0f};
+    }
+
+    /**
+     * R11.2: the observer's camera. A focused hull puts the viewport under the sandbox's control and
+     * centres it; the overview releases the viewport, which is the state vanilla expects.
+     */
+    private void sandboxApplyCameraFocus(boolean host) {
+        try {
+            com.fs.starfarer.api.combat.CombatEngineAPI engine =
+                    com.fs.starfarer.api.Global.getCombatEngine();
+            if (engine == null || engine.getViewport() == null) {
+                return;
+            }
+            int netId = sandboxPanel.focusNetId();
+            com.fs.starfarer.api.combat.ViewportAPI viewport = engine.getViewport();
+            if (netId <= 0) {
+                viewport.setExternalControl(false);
+                CoopLog.info(CoopNetPump.class,
+                        "Coop sandbox focus: back to the overview (the viewport is vanilla's)");
+                return;
+            }
+            com.fs.starfarer.api.combat.ShipAPI target = sandboxShipByNetId(netId);
+            if (target == null || target.getLocation() == null) {
+                return;
+            }
+            viewport.setExternalControl(true);
+            viewport.setCenter(new org.lwjgl.util.vector.Vector2f(target.getLocation()));
+            CoopLog.info(CoopNetPump.class, "Coop sandbox focus: hull netId=" + netId
+                    + (host ? " (host)" : " (guest)"));
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop sandbox: could not move the camera", ex);
+        }
+    }
+
+    /** The engine hull behind a net id, on whichever side this client can see it. */
+    private com.fs.starfarer.api.combat.ShipAPI sandboxShipByNetId(int netId) {
+        try {
+            if (liveCombatAuthority != null) {
+                return liveCombatAuthority.shipOfNetId(netId);
+            }
+            if (liveCombatClient != null) {
+                return liveCombatClient.shipOfNetId(netId);
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+        }
+        return null;
     }
 
     private void copySandboxReport() {
@@ -15023,6 +15435,11 @@ public class CoopNetPump implements EveryFrameScript {
     /** Forgets the panel and the mirror when the arena is over or the session ends. */
     private void resetSandboxUi() {
         sandboxPanel.close();
+        sandboxPanel.setReadOnly(false);
+        sandboxPanel.setFocusNetId(-1);
+        sandboxGuestReleasedSeat = false;
+        sandboxClientPaused = false;
+        sandboxClientTimeMult = 1f;
         sandboxOverlay.update(sandboxPanel, false);
         sandboxClientState = null;
         sandboxClientRevision = 0L;

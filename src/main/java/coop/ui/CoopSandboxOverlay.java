@@ -154,13 +154,27 @@ public final class CoopSandboxOverlay {
             return;
         }
         CoopSandboxPanel.Tab[] tabs = CoopSandboxPanel.Tab.values();
-        String[] labels = {"[1] Spawn", "[2] Ships", "[3] Fit"};
         float x = rect.x() + 150f;
         for (int i = 0; i < tabs.length; i++) {
             boolean on = panel.tab() == tabs[i];
-            font.draw(labels[i], x, top - 21f, on ? TAB_ACTIVE : TAB_IDLE);
-            x += font.width(labels[i]) + 18f;
+            String label = tabLabel(i + 1, tabs[i]);
+            font.draw(label, x, top - 21f, on ? TAB_ACTIVE : TAB_IDLE);
+            x += font.width(label) + 18f;
         }
+    }
+
+    /**
+     * R11.2: the tab strip is built from the tab enum, so a new tab gets a label instead of an
+     * ArrayIndexOutOfBounds at the first draw. The numbering is the panel's own reading order.
+     */
+    static String tabLabel(int number, CoopSandboxPanel.Tab tab) {
+        String name = switch (tab) {
+            case SPAWN -> "Spawn";
+            case SHIPS -> "Ships";
+            case FIT -> "Fit";
+            case SCENE -> "Scene";
+        };
+        return "[" + number + "] " + name;
     }
 
     private void renderButton(CoopBitmapFont font) {

@@ -43,7 +43,12 @@ public final class CoopSandboxArena {
         TEAM,
         AI,
         CLEAR,
-        ARENA
+        ARENA,
+        /** R11.2: a scene command - pause, time, spawn point, teleport, HP/flux/CR, invulnerability,
+         * kill, freeze, clone, wave, reset. */
+        SCENE,
+        /** R11.2: a preset or a wave placed its hulls. */
+        PRESET
     }
 
     /** One line in the arena's event log. {@code seq} is monotonic and is the dedupe key. */
@@ -256,6 +261,30 @@ public final class CoopSandboxArena {
     }
 
     /**
+     * R11.2: removes the newest unseated hull {@code authorPlayerId} may remove - its own, or an
+     * unowned one. A guest's "remove the newest" must not take the host's hull with it, and the
+     * authority and the panel both read this rule from {@link CoopSandboxControls#mayRemoveHull}.
+     */
+    public CoopSandboxShip removeLastOwnedBy(String authorPlayerId, long nowMillis) {
+        String who = trim(authorPlayerId);
+        for (int i = ships.size() - 1; i >= 0; i--) {
+            CoopSandboxShip ship = ships.get(i);
+            if (ship.isSeated()) {
+                continue;
+            }
+            String owner = trim(ship.authorPlayerId());
+            if (!owner.isEmpty() && !owner.equals(who)) {
+                continue;
+            }
+            ships.remove(i);
+            removals++;
+            note(EventKind.REMOVE, authorPlayerId, "", "removed " + ship.describe(), nowMillis);
+            return ship;
+        }
+        return null;
+    }
+
+    /**
      * Removes every unseated hull. Returns the removed list, which is empty when every hull is
      * flown - the caller says so instead of claiming a clear that did nothing.
      */
@@ -359,8 +388,7 @@ public final class CoopSandboxArena {
         if (ship == null || ship.isSeated()) {
             return null;
         }
-        int next = team == CoopSandboxShip.TEAM_ENEMY
-                ? CoopSandboxShip.TEAM_ENEMY : CoopSandboxShip.TEAM_PLAYER;
+        int next = CoopSandboxControls.normaliseTeam(team);
         if (next == ship.team()) {
             return ship;
         }
@@ -370,6 +398,56 @@ public final class CoopSandboxArena {
         note(EventKind.TEAM, authorPlayerId, "",
                 "made " + updated.describe(), nowMillis);
         return updated;
+    }
+
+    /**
+     * R11.2: freezes a hull or releases it. A seated hull is refused, exactly as an AI toggle is:
+     * freezing the ship under a pilot would take the controls away without telling them.
+     */
+    public CoopSandboxShip setFrozen(long id, boolean frozen, String authorPlayerId, long nowMillis) {
+        CoopSandboxShip ship = findById(id);
+        if (ship == null || (frozen && ship.isSeated())) {
+            return null;
+        }
+        if (ship.frozen() == frozen) {
+            return ship;
+        }
+        CoopSandboxShip updated = ship.withFrozen(frozen);
+        replaceShip(id, updated);
+        note(EventKind.SCENE, authorPlayerId, "",
+                (frozen ? "froze " : "released ") + updated.describe(), nowMillis);
+        return updated;
+    }
+
+    /**
+     * R11.2: turns damage immunity on or off. Allowed on a seated hull - a pilot testing a weapon
+     * against their own ship wants exactly that - and it survives a refit.
+     */
+    public CoopSandboxShip setInvulnerable(long id, boolean invulnerable, String authorPlayerId,
+                                           long nowMillis) {
+        CoopSandboxShip ship = findById(id);
+        if (ship == null) {
+            return null;
+        }
+        if (ship.invulnerable() == invulnerable) {
+            return ship;
+        }
+        CoopSandboxShip updated = ship.withInvulnerable(invulnerable);
+        replaceShip(id, updated);
+        note(EventKind.SCENE, authorPlayerId, "",
+                (invulnerable ? "made " : "unmade ") + updated.describe()
+                        + (invulnerable ? " invulnerable" : ""), nowMillis);
+        return updated;
+    }
+
+    /** R11.2: one scene line in the log - pause, time, teleport, kill and the rest. */
+    public Event noteScene(String authorPlayerId, String text, long nowMillis) {
+        return note(EventKind.SCENE, authorPlayerId, "", text, nowMillis);
+    }
+
+    /** R11.2: one preset/wave line in the log, with how many hulls it placed. */
+    public Event notePreset(String authorPlayerId, String text, long nowMillis) {
+        return note(EventKind.PRESET, authorPlayerId, "", text, nowMillis);
     }
 
     /** Turns a hull's AI on or off. A seated hull is refused for the same reason a team flip is. */

@@ -139,6 +139,22 @@ public final class CoopLog {
         }
     }
 
+    /**
+     * R11.2: raises or restores one logger's level for the sandbox's verbose session switch.
+     *
+     * <p>The shipped log4j level is INFO, so the mod's DEBUG lines are written but filtered out;
+     * a sandbox test that needs the per-second stream detail asks for it here instead of shipping a
+     * verbose build. {@code null} hands the logger back to its inherited level, which is what the
+     * arena does when it ends, so a verbose session cannot outlive the battle that asked for it.
+     */
+    public static void setDebugLevel(Class<?> source, boolean debug) {
+        try {
+            getLogger(source).setLevel(debug ? org.apache.log4j.Level.DEBUG : null);
+        } catch (RuntimeException | LinkageError ignored) {
+            // A logger that refuses its level only costs log detail; the arena continues.
+        }
+    }
+
     private static void record(String level, String message) {
         try {
             String text = message == null ? "" : message;

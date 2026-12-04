@@ -27,11 +27,13 @@ import java.util.List;
  */
 public final class CoopSandboxPanel {
 
-    /** The three things a sandbox player does: make a hull, use a hull, fit a hull. */
+    /** The tabs a sandbox player works through: make a hull, use a hull, fit it, drive the scene. */
     public enum Tab {
         SPAWN,
         SHIPS,
-        FIT
+        FIT,
+        /** R11.2: the scene (pause, time, spawn point, waves, presets) and the session counters. */
+        SCENE
     }
 
     /** Inside the fit tab: the fit itself, the weapons for one slot, or the wing for one bay. */
@@ -91,7 +93,51 @@ public final class CoopSandboxPanel {
         /** Reset the draft to the saved fit this hull was spawned from. */
         RESET_SAVED,
         COPY_REPORT,
-        END_SANDBOX
+        END_SANDBOX,
+        // ---- R11.2: hull controls on the selected hull ----
+        /** Move the selected hull to the point the caller read from the cursor. */
+        TELEPORT_TO_CURSOR,
+        ROTATE_90,
+        ROTATE_180,
+        /** Spawn a copy of the selected hull next to it. */
+        CLONE,
+        /** Blow the selected hull up through the damage model. */
+        KILL,
+        HP_DOWN,
+        HP_UP,
+        HP_FULL,
+        HP_HALF,
+        FLUX_ZERO,
+        FLUX_HALF,
+        FLUX_FULL,
+        CR_FULL,
+        CR_HALF,
+        CR_ZERO,
+        TOGGLE_INVULN,
+        TOGGLE_FREEZE,
+        TEAM_ALLY,
+        TEAM_ENEMY,
+        TEAM_NEUTRAL,
+        // ---- R11.2: the scene ----
+        /** Cycle the arena's time multiplier (1x -> 0.5x -> 0.25x -> 1x). */
+        TIME_CYCLE,
+        TOGGLE_PAUSE,
+        SPAWN_AT_CURSOR,
+        SPAWN_AT_SHIP,
+        SPAWN_ON_LINE,
+        CLEAR_ALL,
+        RESET_ARENA,
+        /** Cycle the wave template the "spawn the wave" row uses. */
+        WAVE_NEXT,
+        /** Spawn the selected wave template around the anchor. */
+        WAVE,
+        /** Place one of the eight feature presets. */
+        PRESET,
+        TOGGLE_VERBOSE,
+        // ---- R11.2: the observer's camera ----
+        FOCUS_NEXT,
+        FOCUS_PREV,
+        FOCUS_OFF
     }
 
     /** One engine action, with the arena ship it concerns (0 for a global action). */
@@ -208,6 +254,27 @@ public final class CoopSandboxPanel {
     }
 
     /**
+     * R11.2: what the scene rows and the counters block need, supplied by the caller each frame.
+     * {@code counterLines} are already formatted ({@link CoopSandboxDiagnostics#panelLines()}), and
+     * {@code hullLine} is the selected hull's live numbers, so the panel draws and nothing else.
+     */
+    public record Scene(boolean paused, float timeMult,
+                        CoopSandboxControls.SpawnPoint spawnPoint, boolean verbose,
+                        List<String> counterLines, String hullLine) {
+
+        /** A scene nobody has told us about: running at 1x, no counters. */
+        public static final Scene EMPTY = new Scene(false, CoopSandboxControls.TIME_FULL,
+                CoopSandboxControls.SpawnPoint.OWN_SHIP, false, List.of(), "");
+
+        public Scene {
+            timeMult = CoopSandboxControls.sanitiseTimeMult(timeMult);
+            spawnPoint = spawnPoint == null ? CoopSandboxControls.SpawnPoint.OWN_SHIP : spawnPoint;
+            counterLines = counterLines == null ? List.of() : List.copyOf(counterLines);
+            hullLine = hullLine == null ? "" : hullLine.trim();
+        }
+    }
+
+    /**
      * Everything the panel draws, supplied by the caller each frame. Lists are already filtered and
      * ordered; the panel only selects from them. Null lists are treated as empty.
      */
@@ -217,9 +284,9 @@ public final class CoopSandboxPanel {
                        List<String> factions, List<SlotRow> slots, List<WeaponRow> weapons,
                        List<ModRow> mods, int vents, int caps, String status,
                        List<BayRow> bays, List<WingRow> wings, CoopSandboxOpBudget budget,
-                       CoopSandboxFit stockFit, CoopSandboxFit savedFit) {
+                       CoopSandboxFit stockFit, CoopSandboxFit savedFit, Scene scene) {
 
-        /** Kept for callers that predate the fighter-wing section. */
+        /** The R11 view: no scene data, so the scene rows show their defaults. */
         public View(List<CoopSandboxHull> hulls, CoopSandboxHull hull,
                     List<CoopSandboxVariants.Choice> variants, String variantId,
                     List<CoopSandboxShip> ships, CoopSandboxShip ship, List<String> factions,
@@ -227,7 +294,7 @@ public final class CoopSandboxPanel {
                     int vents, int caps, String status) {
             this(hulls, hull, variants, variantId, ships, ship, factions, slots, weapons, mods,
                     vents, caps, status, List.of(), List.of(), CoopSandboxOpBudget.unknown(),
-                    CoopSandboxFit.empty(), CoopSandboxFit.empty());
+                    CoopSandboxFit.empty(), CoopSandboxFit.empty(), Scene.EMPTY);
         }
 
         /** Kept for callers that predate the OP budget. */
@@ -238,7 +305,7 @@ public final class CoopSandboxPanel {
                     int vents, int caps, String status, List<BayRow> bays, List<WingRow> wings) {
             this(hulls, hull, variants, variantId, ships, ship, factions, slots, weapons, mods,
                     vents, caps, status, bays, wings, CoopSandboxOpBudget.unknown(),
-                    CoopSandboxFit.empty(), CoopSandboxFit.empty());
+                    CoopSandboxFit.empty(), CoopSandboxFit.empty(), Scene.EMPTY);
         }
 
         /** Kept for callers that predate the saved-fit reset rows. */
@@ -250,7 +317,29 @@ public final class CoopSandboxPanel {
                     CoopSandboxOpBudget budget) {
             this(hulls, hull, variants, variantId, ships, ship, factions, slots, weapons, mods,
                     vents, caps, status, bays, wings, budget, CoopSandboxFit.empty(),
-                    CoopSandboxFit.empty());
+                    CoopSandboxFit.empty(), Scene.EMPTY);
+        }
+
+        /** Kept for the R11.2 fits callers: the scene rows show their defaults. */
+        public View(List<CoopSandboxHull> hulls, CoopSandboxHull hull,
+                    List<CoopSandboxVariants.Choice> variants, String variantId,
+                    List<CoopSandboxShip> ships, CoopSandboxShip ship, List<String> factions,
+                    List<SlotRow> slots, List<WeaponRow> weapons, List<ModRow> mods,
+                    int vents, int caps, String status, List<BayRow> bays, List<WingRow> wings,
+                    CoopSandboxOpBudget budget, CoopSandboxFit stockFit, CoopSandboxFit savedFit) {
+            this(hulls, hull, variants, variantId, ships, ship, factions, slots, weapons, mods,
+                    vents, caps, status, bays, wings, budget, stockFit, savedFit, Scene.EMPTY);
+        }
+
+        /** The R11.2 scene callers: the fit sections show their defaults. */
+        public View(List<CoopSandboxHull> hulls, CoopSandboxHull hull,
+                    List<CoopSandboxVariants.Choice> variants, String variantId,
+                    List<CoopSandboxShip> ships, CoopSandboxShip ship, List<String> factions,
+                    List<SlotRow> slots, List<WeaponRow> weapons, List<ModRow> mods,
+                    int vents, int caps, String status, Scene scene) {
+            this(hulls, hull, variants, variantId, ships, ship, factions, slots, weapons, mods,
+                    vents, caps, status, List.of(), List.of(), CoopSandboxOpBudget.unknown(),
+                    CoopSandboxFit.empty(), CoopSandboxFit.empty(), scene);
         }
 
         public View {
@@ -268,13 +357,15 @@ public final class CoopSandboxPanel {
             budget = budget == null ? CoopSandboxOpBudget.unknown() : budget;
             stockFit = stockFit == null ? CoopSandboxFit.empty() : stockFit;
             savedFit = savedFit == null ? CoopSandboxFit.empty() : savedFit;
+            scene = scene == null ? Scene.EMPTY : scene;
         }
 
         /** An empty view, for a panel that has no world yet. */
         public static View empty() {
             return new View(List.of(), null, List.of(), "", List.of(), null, List.of(), List.of(),
                     List.of(), List.of(), 0, 0, "", List.of(), List.of(),
-                    CoopSandboxOpBudget.unknown(), CoopSandboxFit.empty(), CoopSandboxFit.empty());
+                    CoopSandboxOpBudget.unknown(), CoopSandboxFit.empty(), CoopSandboxFit.empty(),
+                    Scene.EMPTY);
         }
     }
 
@@ -344,6 +435,13 @@ public final class CoopSandboxPanel {
     private Rect panelRect = new Rect(0f, 0f, 0f, 0f);
     private List<Spec> specs = List.of();
     private List<Row> rows = List.of();
+
+    /** R11.2: an observer's panel - the same rows, every mutating one greyed out. */
+    private boolean readOnly;
+    /** R11.2: the hull the observer's camera is on, by net id; -1 means the overview. */
+    private int focusNetId = -1;
+    /** R11.2: which wave template the "spawn the wave" row uses. */
+    private String waveId = "";
 
     // ---- state ----------------------------------------------------------------------------------
 
@@ -423,6 +521,35 @@ public final class CoopSandboxPanel {
         return panelRect;
     }
 
+    /** True when this panel is the observer's: it shows everything, but changes nothing. */
+    public boolean isReadOnly() {
+        return readOnly;
+    }
+
+    /**
+     * Switches the panel between an observer's copy and a player's. The observer keeps the focus
+     * rows and the seat row (taking a hull is how a seat-less guest gets back into the arena) and
+     * loses every mutating row; nothing local is changed by the switch itself.
+     */
+    public void setReadOnly(boolean value) {
+        readOnly = value;
+    }
+
+    /** The net id of the hull the observer's camera is on, or -1 for the overview. */
+    public int focusNetId() {
+        return focusNetId;
+    }
+
+    /** Sets the observer's focus explicitly; a net id of 0 or less means the overview. */
+    public void setFocusNetId(int netId) {
+        focusNetId = netId > 0 ? netId : -1;
+    }
+
+    /** The wave template the "spawn the wave" row currently names. */
+    public String waveId() {
+        return waveId;
+    }
+
     /** Switches the tab, resetting the selection to the first row of the new one. */
     public void setTab(Tab value) {
         tab = value == null ? Tab.SPAWN : value;
@@ -487,7 +614,7 @@ public final class CoopSandboxPanel {
         panelRect = new Rect(px, py, pw, ph);
 
         // A tab that acts on a ship starts on the first one; the next frame's view carries its fit.
-        if (tab != Tab.SPAWN && shipId <= 0 && !value.ships().isEmpty()) {
+        if ((tab == Tab.SHIPS || tab == Tab.FIT) && shipId <= 0 && !value.ships().isEmpty()) {
             shipId = value.ships().get(0).id();
         }
         specs = buildSpecs(value);
@@ -659,6 +786,11 @@ public final class CoopSandboxPanel {
         if (action == null || action.isNone()) {
             return Action.NONE;
         }
+        if (readOnly && !allowedWhileReadOnly(action.act())) {
+            // An observer's panel is read-only even if a click slips past a greyed row: the rule is
+            // enforced here, not only in the label.
+            return Action.NONE;
+        }
         switch (action.act()) {
             case SELECT_HULL -> {
                 hullIndex = Math.max(0, action.index());
@@ -807,10 +939,64 @@ public final class CoopSandboxPanel {
                 draft = view.savedFit();
                 return Action.NONE;
             }
+            // R11.2: the scene and hull-control rows change the arena, so the caller runs them;
+            // the panel's own state only moves for the wave template and the observer's focus.
+            case WAVE_NEXT -> {
+                waveId = CoopSandboxPresets.nextWaveId(waveId);
+                return Action.NONE;
+            }
+            case FOCUS_NEXT -> {
+                return focusStep(1, view);
+            }
+            case FOCUS_PREV -> {
+                return focusStep(-1, view);
+            }
+            case FOCUS_OFF -> {
+                focusNetId = -1;
+                return action;
+            }
             default -> {
                 return action;
             }
         }
+    }
+
+    /**
+     * R11.2: which actions an observer may take. Everything that reads, selects, closes, copies the
+     * report - and the camera focus and taking a seat, which is how a seat-less guest gets back into
+     * the arena - is allowed; spawning, fitting, killing, teams, the scene and the fit edits are not.
+     */
+    private static boolean allowedWhileReadOnly(Act act) {
+        return switch (act) {
+            case NONE, SELECT_HULL, SELECT_VARIANT, SELECT_SHIP, SELECT_SLOT, BACK, CLOSE,
+                 COPY_REPORT, SEAT, FOCUS_NEXT, FOCUS_PREV, FOCUS_OFF, CYCLE_SIZE, CYCLE_FACTION ->
+                    true;
+            default -> false;
+        };
+    }
+
+    /** One step of the observer's camera through the roster, wrapping; -1 is the overview. */
+    private Action focusStep(int step, View view) {
+        List<CoopSandboxShip> ships = new ArrayList<>();
+        if (view != null) {
+            for (CoopSandboxShip ship : view.ships()) {
+                if (ship.netId() > 0) {
+                    // A hull the stream has not named yet cannot be looked at: the camera moves by
+                    // net id, and 0 is the overview.
+                    ships.add(ship);
+                }
+            }
+        }
+        int current = -1;
+        for (int i = 0; i < ships.size(); i++) {
+            if (ships.get(i).netId() == focusNetId) {
+                current = i;
+                break;
+            }
+        }
+        int next = CoopSandboxControls.nextFocusIndex(current, ships.size(), step);
+        focusNetId = next < 0 ? -1 : ships.get(next).netId();
+        return Action.of(step > 0 ? Act.FOCUS_NEXT : Act.FOCUS_PREV);
     }
 
     private void move(int delta) {
@@ -898,7 +1084,18 @@ public final class CoopSandboxPanel {
             case SPAWN -> spawnSpecs(view);
             case SHIPS -> shipSpecs(view);
             case FIT -> fitSpecs(view);
+            case SCENE -> sceneSpecs(view);
         };
+    }
+
+    /** R11.2: a row that changes the arena, or the same row greyed out for an observer. */
+    private Spec mutating(String text, Action action) {
+        return readOnly ? Spec.disabled(text) : Spec.action(text, action);
+    }
+
+    /** R11.2: a toggle that changes the arena, or the same row greyed out for an observer. */
+    private Spec mutatingToggle(String text, Action action, boolean on) {
+        return readOnly ? Spec.disabled(text) : Spec.toggle(text, action, on);
     }
 
     private List<Spec> spawnSpecs(View view) {
@@ -956,8 +1153,10 @@ public final class CoopSandboxPanel {
         }
         for (CoopSandboxShip ship : view.ships()) {
             String mark = ship.id() == shipId ? "[X] " : "[ ] ";
-            String state = (ship.isEnemy() ? "enemy" : "ally")
+            String state = CoopSandboxControls.teamLabel(ship.team())
                     + (ship.aiEnabled() ? "" : ", AI off")
+                    + (ship.frozen() ? ", frozen" : "")
+                    + (ship.invulnerable() ? ", invuln" : "")
                     + (ship.isSeated() ? ", flown by " + shortName(ship.seatPlayerId()) : "");
             String net = ship.isLive() ? " #" + ship.netId() : "";
             out.add(Spec.action(mark + ship.name() + net + " (" + state + ")",
@@ -966,35 +1165,147 @@ public final class CoopSandboxPanel {
         out.add(Spec.header("Actions"));
         if (selected == null) {
             out.add(Spec.disabled("(select a ship above to act on it)"));
-            out.add(Spec.action("Remove the newest unseated hull", Action.of(Act.REMOVE_LAST)));
-            out.add(Spec.action("Remove every unseated hull", Action.of(Act.REMOVE_ALL)));
+            out.add(mutating("Remove the newest unseated hull", Action.of(Act.REMOVE_LAST)));
+            out.add(mutating("Remove every unseated hull", Action.of(Act.REMOVE_ALL)));
             out.add(Spec.action("Copy the sandbox report", Action.of(Act.COPY_REPORT)));
-            out.add(Spec.action("End the sandbox (back to the campaign)",
+            out.add(mutating("End the sandbox (back to the campaign)",
                     Action.of(Act.END_SANDBOX)));
             out.add(Spec.action("Close", Action.of(Act.CLOSE)));
             return out;
         }
+        if (!view.scene().hullLine().isEmpty()) {
+            out.add(Spec.header(view.scene().hullLine()));
+        }
         if (selected.isSeated()) {
-            out.add(Spec.action("Leave this seat",
+            out.add(mutating("Leave this seat",
                     new Action(Act.RELEASE_SEAT, selected.id(), 0, "")));
         } else if (selected.team() == CoopSandboxShip.TEAM_PLAYER) {
+            // Taking a hull is the observer's way back into the arena, so it survives read-only.
             out.add(Spec.action("Take this ship", new Action(Act.SEAT, selected.id(), 0, "")));
         } else {
-            out.add(Spec.disabled("(enemy hull - turn it ally before taking it)"));
+            out.add(Spec.disabled("(an enemy hull - turn it ally before taking it)"));
         }
-        out.add(Spec.toggle("AI: " + (selected.aiEnabled() ? "on" : "off"),
+        out.add(Spec.header("Hull controls"));
+        out.add(mutating("Teleport to the cursor",
+                new Action(Act.TELEPORT_TO_CURSOR, selected.id(), 0, "")));
+        out.add(mutating("Turn 90 degrees", new Action(Act.ROTATE_90, selected.id(), 0, "")));
+        out.add(mutating("Turn 180 degrees", new Action(Act.ROTATE_180, selected.id(), 0, "")));
+        out.add(mutating("Clone beside it", new Action(Act.CLONE, selected.id(), 0, "")));
+        out.add(mutating("Kill it (explode)", new Action(Act.KILL, selected.id(), 0, "")));
+        out.add(mutating("Hull -10%", new Action(Act.HP_DOWN, selected.id(), 0, "")));
+        out.add(mutating("Hull +10%", new Action(Act.HP_UP, selected.id(), 0, "")));
+        out.add(mutating("Set hull 100%", new Action(Act.HP_FULL, selected.id(), 0, "")));
+        out.add(mutating("Set hull 50%", new Action(Act.HP_HALF, selected.id(), 0, "")));
+        out.add(mutating("Flux 0%", new Action(Act.FLUX_ZERO, selected.id(), 0, "")));
+        out.add(mutating("Flux 50%", new Action(Act.FLUX_HALF, selected.id(), 0, "")));
+        out.add(mutating("Flux 100%", new Action(Act.FLUX_FULL, selected.id(), 0, "")));
+        out.add(mutating("CR 100%", new Action(Act.CR_FULL, selected.id(), 0, "")));
+        out.add(mutating("CR 50%", new Action(Act.CR_HALF, selected.id(), 0, "")));
+        out.add(mutating("CR 0%", new Action(Act.CR_ZERO, selected.id(), 0, "")));
+        out.add(mutatingToggle((selected.invulnerable() ? "[X] " : "[ ] ") + "Invulnerable",
+                new Action(Act.TOGGLE_INVULN, selected.id(), 0, ""), selected.invulnerable()));
+        out.add(mutatingToggle((selected.frozen() ? "[X] " : "[ ] ") + "Frozen",
+                new Action(Act.TOGGLE_FREEZE, selected.id(), 0, ""), selected.frozen()));
+        out.add(Spec.header("Team"));
+        out.add(mutatingToggle((selected.team() == CoopSandboxShip.TEAM_PLAYER ? "[X] " : "[ ] ")
+                        + "Ally",
+                new Action(Act.TEAM_ALLY, selected.id(), 0, ""),
+                selected.team() == CoopSandboxShip.TEAM_PLAYER));
+        out.add(mutatingToggle((selected.isEnemy() ? "[X] " : "[ ] ") + "Enemy",
+                new Action(Act.TEAM_ENEMY, selected.id(), 0, ""), selected.isEnemy()));
+        out.add(mutatingToggle((selected.isNeutral() ? "[X] " : "[ ] ") + "Neutral",
+                new Action(Act.TEAM_NEUTRAL, selected.id(), 0, ""), selected.isNeutral()));
+        out.add(Spec.header("Other"));
+        out.add(mutatingToggle("AI: " + (selected.aiEnabled() ? "on" : "off"),
                 new Action(Act.TOGGLE_AI, selected.id(), 0, ""), selected.aiEnabled()));
-        out.add(Spec.toggle("Team: " + (selected.isEnemy() ? "enemy" : "ally"),
-                new Action(Act.TOGGLE_TEAM, selected.id(), 0, ""), selected.isEnemy()));
-        out.add(Spec.action("Refit this ship...", new Action(Act.OPEN_FIT, selected.id(), 0, "")));
-        out.add(Spec.action("Remove this ship", new Action(Act.REMOVE_SHIP, selected.id(), 0, "")));
-        out.add(Spec.action("Remove the newest unseated hull", Action.of(Act.REMOVE_LAST)));
-        out.add(Spec.action("Remove every unseated hull", Action.of(Act.REMOVE_ALL)));
+        out.add(mutating("Refit this ship...", new Action(Act.OPEN_FIT, selected.id(), 0, "")));
+        out.add(mutating("Remove this ship", new Action(Act.REMOVE_SHIP, selected.id(), 0, "")));
+        out.add(mutating("Remove the newest unseated hull", Action.of(Act.REMOVE_LAST)));
+        out.add(mutating("Remove every unseated hull", Action.of(Act.REMOVE_ALL)));
+        out.addAll(focusSpecs(view));
         out.add(Spec.action("Copy the sandbox report", Action.of(Act.COPY_REPORT)));
-        out.add(Spec.action("End the sandbox (back to the campaign)",
+        out.add(mutating("End the sandbox (back to the campaign)",
                 Action.of(Act.END_SANDBOX)));
         out.add(Spec.action("Close", Action.of(Act.CLOSE)));
         return out;
+    }
+
+    /**
+     * R11.2: the observer's camera rows. They are the observer's whole job, so they are the one
+     * group that stays enabled when the panel is read-only; a pilot gets them too (peeking at a
+     * target before switching to it is the same action).
+     */
+    private List<Spec> focusSpecs(View view) {
+        List<Spec> out = new ArrayList<>();
+        out.add(Spec.header("Camera focus"));
+        String current = focusNetId <= 0 ? "the overview" : "hull #" + focusNetId;
+        out.add(Spec.disabled("now: " + current));
+        out.add(Spec.action("Focus the next hull", Action.of(Act.FOCUS_NEXT)));
+        out.add(Spec.action("Focus the previous hull", Action.of(Act.FOCUS_PREV)));
+        if (focusNetId > 0) {
+            out.add(Spec.action("Back to the overview", Action.of(Act.FOCUS_OFF)));
+        }
+        return out;
+    }
+
+    /**
+     * R11.2: the scene tab. Pause, speed, where hulls spawn, waves, the eight presets and the
+     * session counters - the whole "drive the arena" surface in one list, so a test is a handful
+     * of rows rather than a walk between tabs.
+     */
+    private List<Spec> sceneSpecs(View view) {
+        Scene scene = view.scene();
+        List<Spec> out = new ArrayList<>();
+        out.add(Spec.header("Scene"));
+        out.add(mutatingToggle("Pause the arena: " + (scene.paused() ? "paused" : "running"),
+                Action.of(Act.TOGGLE_PAUSE), scene.paused()));
+        out.add(mutating("Time: " + CoopSandboxControls.timeLabel(scene.timeMult())
+                + "  (Enter to cycle 1x / 0.5x / 0.25x)", Action.of(Act.TIME_CYCLE)));
+        out.add(Spec.header("Spawn point"));
+        out.add(spawnPointRow("At the cursor", CoopSandboxControls.SpawnPoint.CURSOR, scene,
+                Act.SPAWN_AT_CURSOR));
+        out.add(spawnPointRow("Next to my ship", CoopSandboxControls.SpawnPoint.OWN_SHIP, scene,
+                Act.SPAWN_AT_SHIP));
+        out.add(spawnPointRow("On the line of battle", CoopSandboxControls.SpawnPoint.LINE, scene,
+                Act.SPAWN_ON_LINE));
+        out.add(Spec.header("Arena"));
+        out.add(mutating("Clear every unseated hull", Action.of(Act.CLEAR_ALL)));
+        out.add(mutating("Reset the arena (base pair)", Action.of(Act.RESET_ARENA)));
+        String waveLabel = waveLabel();
+        out.add(mutating("Wave: " + waveLabel + "  (Enter for the next template)",
+                Action.of(Act.WAVE_NEXT)));
+        out.add(mutating("Spawn that wave", Action.of(Act.WAVE)));
+        out.add(Spec.header("Feature presets"));
+        for (CoopSandboxPresets.Blueprint preset : CoopSandboxPresets.presets()) {
+            out.add(mutating(preset.label() + " - " + preset.hint(),
+                    new Action(Act.PRESET, 0L, 0, preset.id())));
+        }
+        out.add(Spec.header("Diagnostics"));
+        for (String line : scene.counterLines()) {
+            out.add(Spec.disabled(line));
+        }
+        out.add(mutatingToggle("Detailed log for this session: "
+                        + (scene.verbose() ? "on" : "off"),
+                Action.of(Act.TOGGLE_VERBOSE), scene.verbose()));
+        out.add(Spec.action("Copy the sandbox report", Action.of(Act.COPY_REPORT)));
+        out.addAll(focusSpecs(view));
+        out.add(Spec.action("Close", Action.of(Act.CLOSE)));
+        return out;
+    }
+
+    /** One spawn-point row: {@code [X] at the cursor}, or greyed out for an observer. */
+    private Spec spawnPointRow(String label, CoopSandboxControls.SpawnPoint point, Scene scene,
+                               Act act) {
+        String text = (scene.spawnPoint() == point ? "[X] " : "[ ] ") + label;
+        return mutating(text, Action.of(act));
+    }
+
+    private String waveLabel() {
+        CoopSandboxPresets.Blueprint wave = CoopSandboxPresets.waveById(waveId);
+        if (wave == null) {
+            wave = CoopSandboxPresets.waves().isEmpty() ? null : CoopSandboxPresets.waves().get(0);
+        }
+        return wave == null ? "(none)" : wave.label();
     }
 
     private List<Spec> fitSpecs(View view) {

@@ -151,7 +151,7 @@ class CoopSandboxPanelTest {
     }
 
     @Test
-    void tabCyclesTheThreeTabsAndEscapeCloses() {
+    void tabCyclesTheFourTabsAndEscapeCloses() {
         CoopSandboxPanel panel = new CoopSandboxPanel();
         panel.open();
         panel.layout(view(), 1280f, 720f);
@@ -159,6 +159,8 @@ class CoopSandboxPanelTest {
         assertEquals(CoopSandboxPanel.Tab.SHIPS, panel.tab());
         panel.onKey(Keyboard.KEY_TAB, '\0', view());
         assertEquals(CoopSandboxPanel.Tab.FIT, panel.tab());
+        panel.onKey(Keyboard.KEY_TAB, '\0', view());
+        assertEquals(CoopSandboxPanel.Tab.SCENE, panel.tab());
         panel.onKey(Keyboard.KEY_TAB, '\0', view());
         assertEquals(CoopSandboxPanel.Tab.SPAWN, panel.tab());
         CoopSandboxPanel.Action closed = panel.onKey(Keyboard.KEY_ESCAPE, '\0', view());
@@ -176,11 +178,7 @@ class CoopSandboxPanelTest {
         assertNotNull(hound);
         click(panel, hound);
         assertEquals(2L, panel.shipId());
-        panel.layout(view(), 1280f, 720f);
-        CoopSandboxPanel.Row refit = row(panel, "Refit this ship");
-        assertNotNull(refit);
-        CoopSandboxPanel.Action action = panel.onClick(refit.rect().x() + 4f,
-                refit.rect().y() + 4f, view());
+        CoopSandboxPanel.Action action = findAndClick(panel, view(), "Refit this ship");
         assertEquals(CoopSandboxPanel.Act.OPEN_FIT, action.act());
         assertEquals(2L, action.shipId());
     }
@@ -519,5 +517,190 @@ class CoopSandboxPanelTest {
                 panel.onKey(Keyboard.KEY_RETURN, '\0', view()).act());
         assertEquals(CoopSandboxPanel.Act.NONE, panel.onClick(10f, 10f, view()).act());
         assertFalse(panel.contains(10f, 10f));
+    }
+
+    // ---- R11.2: hull controls, the scene tab and the observer's read-only panel ----------------
+
+    private static CoopSandboxPanel.View sceneView(boolean paused, boolean verbose) {
+        CoopSandboxPanel.View base = view();
+        CoopSandboxPanel.Scene scene = new CoopSandboxPanel.Scene(paused,
+                paused ? CoopSandboxControls.TIME_HALF : CoopSandboxControls.TIME_FULL,
+                paused ? CoopSandboxControls.SpawnPoint.CURSOR
+                        : CoopSandboxControls.SpawnPoint.OWN_SHIP,
+                verbose, List.of("spawns 3  presets 1  waves 0  kills 2",
+                        "samples 40  shots 12/30  hits 7  switches 1  groups 0"),
+                "Wolf #1: hull 40%  flux 20%  CR 70%");
+        List<CoopSandboxShip> ships = List.of(
+                new CoopSandboxShip(1L, 11, "wolf", "wolf_Standard", "Wolf #1", 0, true, "", "host",
+                        1_000L, true, true),
+                new CoopSandboxShip(2L, 12, "hound", "", "Hound", 1, false, "", "guest", 2_000L));
+        return new CoopSandboxPanel.View(base.hulls(), base.hull(), base.variants(),
+                base.variantId(), ships, ships.get(0), base.factions(), base.slots(),
+                base.weapons(), base.mods(), base.vents(), base.caps(), "ready", scene);
+    }
+
+    /**
+     * R11.2: the ships and scene tabs are taller than 720 px, so a test walks the row list instead
+     * of assuming the row it wants is in the first window. Returns the row when it is drawn (and,
+     * with {@code wantEnabled}, only when it is clickable), leaving the panel on that row.
+     */
+    private static CoopSandboxPanel.Row findRow(CoopSandboxPanel panel,
+                                                CoopSandboxPanel.View view, String needle,
+                                                boolean wantEnabled) {
+        panel.onKey(Keyboard.KEY_HOME, '\0', view);
+        for (int step = 0; step < 400; step++) {
+            panel.layout(view, 1280f, 720f);
+            CoopSandboxPanel.Row hit = null;
+            for (CoopSandboxPanel.Row candidate : panel.rows()) {
+                if (candidate.label().contains(needle)
+                        && (!wantEnabled || candidate.enabled())) {
+                    hit = candidate;
+                    break;
+                }
+            }
+            if (hit != null) {
+                return hit;
+            }
+            int before = panel.rowIndex();
+            panel.onKey(Keyboard.KEY_DOWN, '\0', view);
+            if (panel.rowIndex() == before) {
+                break;
+            }
+        }
+        return null;
+    }
+
+    private static CoopSandboxPanel.Action findAndClick(CoopSandboxPanel panel,
+                                                        CoopSandboxPanel.View view,
+                                                        String needle) {
+        CoopSandboxPanel.Row hit = findRow(panel, view, needle, true);
+        assertNotNull(hit, "clickable row not found: " + needle);
+        return panel.onClick(hit.rect().x() + 4f, hit.rect().y() + 4f, view);
+    }
+
+    @Test
+    void theShipsTabExposesEveryHullControlOnTheSelectedHull() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        panel.open();
+        panel.setTab(CoopSandboxPanel.Tab.SHIPS);
+        CoopSandboxPanel.View view = sceneView(false, false);
+        assertNotNull(findRow(panel, view, "Wolf #1: hull 40%", false), "the live numbers");
+        assertNotNull(findRow(panel, view, "Teleport to the cursor", true));
+        assertNotNull(findRow(panel, view, "Turn 90 degrees", true));
+        assertNotNull(findRow(panel, view, "Turn 180 degrees", true));
+        assertNotNull(findRow(panel, view, "Clone beside it", true));
+        assertNotNull(findRow(panel, view, "Kill it (explode)", true));
+        assertNotNull(findRow(panel, view, "Set hull 100%", true));
+        assertNotNull(findRow(panel, view, "Hull -10%", true));
+        assertNotNull(findRow(panel, view, "Flux 100%", true));
+        assertNotNull(findRow(panel, view, "CR 0%", true));
+        assertNotNull(findRow(panel, view, "[X] Invulnerable", true));
+        assertNotNull(findRow(panel, view, "[X] Frozen", true));
+        assertNotNull(findRow(panel, view, "[X] Ally", true));
+        assertNotNull(findRow(panel, view, "[ ] Enemy", true));
+        assertNotNull(findRow(panel, view, "[ ] Neutral", true));
+        assertEquals(CoopSandboxPanel.Act.ROTATE_90,
+                findAndClick(panel, view, "Turn 90 degrees").act());
+        assertEquals(CoopSandboxPanel.Act.KILL,
+                findAndClick(panel, view, "Kill it (explode)").act());
+        assertEquals(CoopSandboxPanel.Act.TOGGLE_FREEZE,
+                findAndClick(panel, view, "[X] Frozen").act());
+        assertEquals(CoopSandboxPanel.Act.TEAM_NEUTRAL,
+                findAndClick(panel, view, "[ ] Neutral").act());
+    }
+
+    @Test
+    void theSceneTabShowsPauseSpeedSpawnPointWavesPresetsAndCounters() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        panel.open();
+        panel.setTab(CoopSandboxPanel.Tab.SCENE);
+        CoopSandboxPanel.View view = sceneView(true, true);
+        assertNotNull(findRow(panel, view, "Pause the arena: paused", true));
+        assertNotNull(findRow(panel, view, "Time: 0.5x", true));
+        assertNotNull(findRow(panel, view, "[X] At the cursor", true));
+        assertNotNull(findRow(panel, view, "[ ] Next to my ship", true));
+        assertNotNull(findRow(panel, view, "Clear every unseated hull", true));
+        assertNotNull(findRow(panel, view, "Reset the arena (base pair)", true));
+        assertNotNull(findRow(panel, view, "Spawn that wave", true));
+        assertNotNull(findRow(panel, view, "spawns 3", false));
+        assertNotNull(findRow(panel, view, "Detailed log for this session: on", true));
+        for (CoopSandboxPresets.Blueprint preset : CoopSandboxPresets.presets()) {
+            assertNotNull(findRow(panel, view, preset.label(), true),
+                    "missing preset row " + preset.label());
+        }
+        assertEquals(CoopSandboxPanel.Act.TOGGLE_PAUSE,
+                findAndClick(panel, view, "Pause the arena: paused").act());
+        assertEquals(CoopSandboxPanel.Act.TIME_CYCLE,
+                findAndClick(panel, view, "Time: 0.5x").act());
+        assertEquals(CoopSandboxPanel.Act.SPAWN_ON_LINE,
+                findAndClick(panel, view, "On the line of battle").act());
+    }
+
+    @Test
+    void aPresetRowAsksForThatPresetById() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        panel.open();
+        panel.setTab(CoopSandboxPanel.Tab.SCENE);
+        CoopSandboxPanel.View view = sceneView(false, false);
+        CoopSandboxPanel.Action action = findAndClick(panel, view, "Shield -");
+        assertEquals(CoopSandboxPanel.Act.PRESET, action.act());
+        assertEquals("shield", action.text());
+    }
+
+    @Test
+    void theWaveRowCyclesTheTemplateWithoutSpawning() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        panel.open();
+        panel.setTab(CoopSandboxPanel.Tab.SCENE);
+        CoopSandboxPanel.View view = sceneView(false, false);
+        assertTrue(panel.waveId().isEmpty());
+        assertEquals(CoopSandboxPanel.Act.NONE, findAndClick(panel, view, "Wave:").act());
+        assertEquals("frigates3", panel.waveId());
+        assertNotNull(findRow(panel, view, "3 enemy frigates", true));
+    }
+
+    @Test
+    void anObserverSeesTheSceneReadOnlyButKeepsTheCamera() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        panel.open();
+        panel.setReadOnly(true);
+        panel.setTab(CoopSandboxPanel.Tab.SCENE);
+        CoopSandboxPanel.View view = sceneView(false, false);
+        CoopSandboxPanel.Row remove = findRow(panel, view, "Clear every unseated hull", false);
+        assertNotNull(remove);
+        assertFalse(remove.enabled(), "an observer cannot clear the arena");
+        CoopSandboxPanel.Row preset = findRow(panel, view, "Shield -", false);
+        assertNotNull(preset);
+        assertFalse(preset.enabled(), "an observer cannot place a preset");
+        CoopSandboxPanel.Row focus = findRow(panel, view, "Focus the next hull", true);
+        assertNotNull(focus);
+        assertTrue(focus.enabled(), "the camera is the observer's job");
+        assertEquals(CoopSandboxPanel.Act.FOCUS_NEXT,
+                panel.onClick(focus.rect().x() + 4f, focus.rect().y() + 4f, view).act());
+        // Even a click that slips past a greyed row cannot act.
+        assertEquals(CoopSandboxPanel.Act.NONE, panel.onClick(remove.rect().x() + 4f,
+                remove.rect().y() + 4f, view).act());
+    }
+
+    @Test
+    void theObserverFocusStepsThroughTheRosterAndWraps() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        panel.open();
+        panel.setReadOnly(true);
+        panel.setTab(CoopSandboxPanel.Tab.SHIPS);
+        CoopSandboxPanel.View view = sceneView(false, false);
+        assertEquals(-1, panel.focusNetId());
+        assertEquals(CoopSandboxPanel.Act.FOCUS_NEXT,
+                findAndClick(panel, view, "Focus the next hull").act());
+        assertEquals(11, panel.focusNetId());
+        findAndClick(panel, view, "Focus the next hull");
+        assertEquals(12, panel.focusNetId());
+        findAndClick(panel, view, "Focus the next hull");
+        assertEquals(11, panel.focusNetId(), "the cycle wraps");
+        findAndClick(panel, view, "Focus the previous hull");
+        assertEquals(12, panel.focusNetId());
+        assertEquals(CoopSandboxPanel.Act.FOCUS_OFF,
+                findAndClick(panel, view, "Back to the overview").act());
+        assertEquals(-1, panel.focusNetId());
     }
 }

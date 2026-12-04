@@ -83,4 +83,80 @@ class CoopSandboxStateTest {
         assertTrue(state.events().isEmpty());
         assertEquals(0L, state.lastEventSeq());
     }
+
+    // ---- R11.2: the scene, the live hull numbers and the counters -------------------------------
+
+    @Test
+    void theSceneAndTheHullNumbersTravelWithTheSnapshot() {
+        CoopSandboxArena arena = arena();
+        arena.setInvulnerable(arena.ships().get(0).id(), true, "host", 4_000L);
+        CoopSandboxState.Flags flags = new CoopSandboxState.Flags(true,
+                CoopSandboxControls.TIME_HALF, CoopSandboxControls.SpawnPoint.LINE.id(), true);
+        CoopSandboxDiagnostics diagnostics = new CoopSandboxDiagnostics();
+        diagnostics.noteSpawn();
+        diagnostics.noteHitpoints(11, 100f);
+        diagnostics.noteHitpoints(11, 40f);
+        CoopSandboxState state = CoopSandboxState.of(arena, "ready", 9L, true,
+                id -> new CoopSandboxState.HullStatus(0.4f, 0.25f, 0.8f, true, true, true),
+                flags, diagnostics.counters());
+        CoopSandboxState.Entry entry = state.byNetId(11);
+        assertNotNull(entry);
+        assertEquals(0.4f, entry.hpFraction());
+        assertEquals(0.25f, entry.fluxFraction());
+        assertEquals(0.8f, entry.crFraction());
+        assertTrue(entry.frozen(), "the engine's status wins for the flag");
+        assertTrue(entry.invulnerable());
+        assertTrue(state.flags().paused());
+        assertEquals(CoopSandboxControls.SpawnPoint.LINE, state.flags().spawnPointMode());
+        assertEquals(1, state.counters().spawns());
+        assertEquals(1, state.counters().hits());
+    }
+
+    @Test
+    void theWholeR112SnapshotRoundTripsIncludingFlagsAndCounters() {
+        CoopSandboxArena arena = arena();
+        arena.setFrozen(arena.ships().get(1).id(), true, "guest", 5_000L);
+        CoopSandboxState.Flags flags = new CoopSandboxState.Flags(false,
+                CoopSandboxControls.TIME_QUARTER, CoopSandboxControls.SpawnPoint.CURSOR.id(), true);
+        CoopSandboxDiagnostics diagnostics = new CoopSandboxDiagnostics();
+        diagnostics.noteSpawn();
+        diagnostics.notePresets(1);
+        CoopSandboxState state = CoopSandboxState.of(arena, "ready", 12L, true, null, flags,
+                diagnostics.counters());
+        CoopSandboxState decoded = CoopSandboxState.decode(state.encode());
+        assertNotNull(decoded);
+        assertEquals(state.flags(), decoded.flags());
+        assertEquals(state.counters(), decoded.counters());
+        assertEquals(state.ships().size(), decoded.ships().size());
+        assertTrue(decoded.byNetId(12).frozen());
+        assertEquals(CoopSandboxControls.TIME_QUARTER, decoded.flags().timeMult());
+        assertEquals(1, decoded.counters().presets());
+    }
+
+    @Test
+    void anOldRowWithoutTheR112FieldsStillDecodes() {
+        // The exact R11 shape: 9 fields on the S line, no flags on the header, no D line.
+        String body = "SBXS1|arena-1|3|7|ready"
+                + "\nS|11|wolf|wolf_Standard|Wolf #1|0|1|host|1"
+                + "\nE|1|host: spawned Wolf #1";
+        CoopSandboxState decoded = CoopSandboxState.decode(body);
+        assertNotNull(decoded);
+        assertEquals(1, decoded.ships().size());
+        assertEquals(1f, decoded.byNetId(11).hpFraction());
+        assertEquals(1f, decoded.byNetId(11).crFraction());
+        assertFalse(decoded.byNetId(11).frozen());
+        assertEquals(CoopSandboxState.Flags.NONE, decoded.flags());
+        assertEquals(CoopSandboxDiagnostics.Counters.NONE, decoded.counters());
+    }
+
+    @Test
+    void aHullWithNoEngineHandleReportsNotAliveRatherThanFullHull() {
+        CoopSandboxArena arena = arena();
+        CoopSandboxState state = CoopSandboxState.of(arena, "ready", 1L, true,
+                id -> CoopSandboxState.HullStatus.MISSING, CoopSandboxState.Flags.NONE,
+                CoopSandboxDiagnostics.Counters.NONE);
+        assertNotNull(state.byNetId(11));
+        assertFalse(state.byNetId(11).alive());
+        assertEquals(0f, state.byNetId(11).hpFraction());
+    }
 }
