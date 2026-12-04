@@ -17,6 +17,7 @@ import com.fs.starfarer.api.impl.campaign.CoreReputationPlugin.RepActions;
 import com.fs.starfarer.api.impl.campaign.intel.PersonBountyIntel;
 import com.fs.starfarer.api.impl.campaign.intel.PersonBountyIntel.BountyResult;
 import com.fs.starfarer.api.impl.campaign.intel.PersonBountyIntel.BountyResultType;
+import com.fs.starfarer.api.impl.campaign.intel.BaseIntelPlugin;
 import com.fs.starfarer.api.impl.campaign.intel.SystemBountyIntel;
 import coop.combat.CoopBattleResult;
 import coop.fleet.CoopFleetSnapshot;
@@ -675,6 +676,17 @@ public final class CoopBountyAuthority {
 
     static final class LiveGuestWorld implements GuestWorld {
 
+        private final java.util.function.Consumer<IntelManagerAPI> vanillaPersonBountyCleanup;
+
+        LiveGuestWorld() {
+            this(LiveGuestWorld::clearVanillaPersonBounties);
+        }
+
+        LiveGuestWorld(java.util.function.Consumer<IntelManagerAPI> vanillaPersonBountyCleanup) {
+            this.vanillaPersonBountyCleanup = java.util.Objects.requireNonNull(
+                    vanillaPersonBountyCleanup, "vanillaPersonBountyCleanup");
+        }
+
         @Override
         public void reconcile(BountySet set) {
             SectorAPI sector = sectorOrNull();
@@ -682,6 +694,14 @@ public final class CoopBountyAuthority {
                 return;
             }
             IntelManagerAPI manager = sector.getIntelManager();
+
+            // A guest save made before co-op (or before the host's BOUNTY_SET existed) can still
+            // carry vanilla PersonBountyIntel entries. The guest's PersonBountyManager is
+            // suppressed, so nothing will ever end them and the player sees dead bounties whose
+            // fleets are no longer in the shared world. The host is authoritative for person
+            // bounties; retire every vanilla entry at the start of the first sync (and every sync,
+            // which is a no-op once the list is empty).
+            vanillaPersonBountyCleanup.accept(manager);
 
             // Person bounties
             Map<String, CoopPersonBountyIntel> existingPersons = new LinkedHashMap<>();
@@ -734,6 +754,33 @@ public final class CoopBountyAuthority {
                     manager.removeIntel(gone);
                 }
             }
+        }
+
+        /**
+         * Ends and removes every vanilla {@link PersonBountyIntel} the guest still holds. The
+         * host's {@code BOUNTY_SET} replaces them with {@link CoopPersonBountyIntel} mirrors; a
+         * vanilla entry left behind is dead weight the suppressed manager will never clean up.
+         */
+        static int clearVanillaPersonBounties(IntelManagerAPI manager) {
+            return endAndRemove(manager.getIntel(PersonBountyIntel.class), manager);
+        }
+
+        /** Shared loop, also used by tests with a fake intel list and a recording manager. */
+        static int endAndRemove(List<? extends IntelInfoPlugin> plugins, IntelManagerAPI manager) {
+            if (plugins == null) {
+                return 0;
+            }
+            int removed = 0;
+            for (IntelInfoPlugin plugin : new ArrayList<>(plugins)) {
+                if (!(plugin instanceof BaseIntelPlugin base)
+                        || base.isEnded() || base.isEnding()) {
+                    continue;
+                }
+                base.endImmediately();
+                manager.removeIntel(base);
+                removed++;
+            }
+            return removed;
         }
 
         @Override

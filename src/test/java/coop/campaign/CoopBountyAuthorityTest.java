@@ -1,10 +1,18 @@
 package coop.campaign;
 
+import com.fs.starfarer.api.Global;
+import com.fs.starfarer.api.campaign.SectorAPI;
+import com.fs.starfarer.api.campaign.comm.IntelInfoPlugin;
+import com.fs.starfarer.api.campaign.comm.IntelManagerAPI;
+import com.fs.starfarer.api.impl.campaign.intel.BaseIntelPlugin;
 import coop.combat.CoopBattleResult;
 import coop.fleet.CoopNpcFleetSuppressor;
 import coop.net.CoopMessages;
+import coop.testing.ProxyDefaults;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
@@ -14,6 +22,11 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CoopBountyAuthorityTest {
+
+    @AfterEach
+    void clearGlobals() {
+        Global.setSector(null);
+    }
 
     @Test
     void bountySetRoundTripsBothPersonAndSystemBounties() {
@@ -146,6 +159,55 @@ class CoopBountyAuthorityTest {
         assertEquals(30_000, CoopBountyAuthority.computeSystemBountyReward(1500, 20));
         assertEquals(CoopMessages.MAX_CREDITS_GRANT,
                 CoopBountyAuthority.computeSystemBountyReward(1_000_000, 5_000));
+    }
+
+    @Test
+    void endAndRemoveEndsLiveVanillaIntelAndLeavesAlreadyEndedOnesAlone() {
+        BaseIntelPlugin live = new BaseIntelPlugin() { };
+        BaseIntelPlugin ended = new BaseIntelPlugin() { };
+        ended.endImmediately();
+        List<IntelInfoPlugin> plugins = new ArrayList<>(List.of(live, ended));
+        List<IntelInfoPlugin> removed = new ArrayList<>();
+        IntelManagerAPI manager = intelManager(removed);
+
+        int count = CoopBountyAuthority.LiveGuestWorld.endAndRemove(plugins, manager);
+
+        assertEquals(1, count);
+        assertTrue(live.isEnded(), "a stale save entry is ended, not merely hidden");
+        assertEquals(List.of(live), removed);
+    }
+
+    @Test
+    void guestReconcileRunsTheVanillaPersonBountyCleanup() {
+        IntelManagerAPI manager = intelManager(new ArrayList<>());
+        SectorAPI sector = (SectorAPI) Proxy.newProxyInstance(
+                SectorAPI.class.getClassLoader(), new Class<?>[]{SectorAPI.class},
+                (proxy, method, args) -> method.getName().equals("getIntelManager")
+                        ? manager : ProxyDefaults.defaultValue(method.getReturnType()));
+        Global.setSector(sector);
+        List<IntelManagerAPI> cleaned = new ArrayList<>();
+
+        CoopBountyAuthority.LiveGuestWorld world =
+                new CoopBountyAuthority.LiveGuestWorld(cleaned::add);
+        world.reconcile(CoopBountyAuthority.BountySet.EMPTY);
+
+        assertEquals(List.of(manager), cleaned,
+                "every BOUNTY_SET sync retires leftover vanilla person bounties first");
+    }
+
+    private static IntelManagerAPI intelManager(List<IntelInfoPlugin> removed) {
+        return (IntelManagerAPI) Proxy.newProxyInstance(
+                IntelManagerAPI.class.getClassLoader(), new Class<?>[]{IntelManagerAPI.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getIntel" -> List.of();
+                    case "removeIntel" -> {
+                        removed.add((IntelInfoPlugin) args[0]);
+                        yield true;
+                    }
+                    case "addIntel", "addIntelToTextPanel" -> null;
+                    case "toString" -> "FakeIntelManager";
+                    default -> ProxyDefaults.defaultValue(method.getReturnType());
+                });
     }
 
     @Test

@@ -77,10 +77,18 @@ public final class CoopColonyIncome {
      *
      * @param colonyCount how many player-owned market nodes were counted. On the wire so a drift line
      *                    can say whether the two engines even agree on the colony set.
+     * @param reportTimestamp the settled report's campaign timestamp; zero for hand-built totals.
+     *                        Used by {@code CoopCommissionRewardSync} to pay a stipend once per
+     *                        genuine month even when the tutorial re-fires the month-end callback.
      */
-    public record MonthTotals(float income, float upkeep, int colonyCount) {
+    public record MonthTotals(float income, float upkeep, int colonyCount, long reportTimestamp) {
 
-        public static final MonthTotals EMPTY = new MonthTotals(0f, 0f, 0);
+        /** Hand-built totals, e.g. tests: no report timestamp, so no commission stipend. */
+        public MonthTotals(float income, float upkeep, int colonyCount) {
+            this(income, upkeep, colonyCount, 0L);
+        }
+
+        public static final MonthTotals EMPTY = new MonthTotals(0f, 0f, 0, 0L);
 
         public float net() {
             return income - upkeep;
@@ -126,7 +134,7 @@ public final class CoopColonyIncome {
             upkeep += node.totalUpkeep;
             count++;
         }
-        return new MonthTotals(income, upkeep, count);
+        return new MonthTotals(income, upkeep, count, report.getTimestamp());
     }
 
     /**

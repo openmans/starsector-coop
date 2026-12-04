@@ -471,21 +471,6 @@ public final class CoopSlipstreamWorld implements CoopSlipstreamAuthority.Stream
     }
 
     @Override
-    public void despawn(CoopSlipstreamRecord.Despawn record) {
-        Objects.requireNonNull(record, "record");
-        for (CampaignTerrainAPI terrain : hyperspace(sector()).getTerrainCopy()) {
-            if (record.hostId().equals(ownedId(terrain)) && eligible(terrain)) {
-                SlipstreamTerrainPlugin2 plugin = plugin(terrain);
-                Handles h = handles();
-                h.despawnNoise.write(plugin, record.noise());
-                h.despawnDelay.write(plugin, record.delay());
-                h.despawnDays.write(plugin, record.days());
-                h.despawnElapsed.write(plugin, record.elapsed());
-            }
-        }
-    }
-
-    @Override
     public void remove(String id) {
         if (id == null) return;
         PENDING.remove(id);

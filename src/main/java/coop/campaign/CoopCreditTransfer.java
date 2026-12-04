@@ -75,6 +75,12 @@ public final class CoopCreditTransfer implements coop.net.CoopOutboundDiscardLis
      */
     public static final String REASON_BOUNTY = "bounty";
 
+    /**
+     * The prefix for commission rewards ({@code "commission:..."}). The host holds the commission;
+     * {@code CoopCommissionRewardSync} credits the guest's stipend and battle bounty with it.
+     */
+    public static final String REASON_COMMISSION = "commission";
+
     /** Ceiling on the pending amount, matching the codec's. */
     public static final int MAX_AMOUNT = coop.net.CoopMessages.MAX_CREDITS_GRANT;
 
@@ -345,6 +351,7 @@ public final class CoopCreditTransfer implements coop.net.CoopOutboundDiscardLis
         return switch (prefix) {
             case REASON_GIFT -> partnerLabel() + " sent you " + format(amount) + " credits.";
             case REASON_BOUNTY -> "Bounty payout: " + format(amount) + " credits.";
+            case REASON_COMMISSION -> "Commission payout: " + format(amount) + " credits.";
             default -> "Received " + format(amount) + " credits.";
         };
     }

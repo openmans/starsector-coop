@@ -236,7 +236,9 @@ removes it from the other map. Survey data stays with the player who performed t
 
 **Shared bounties, local contacts.** Host person bounties and system bounties are replicated to
 guests as co-op intel entries (`BOUNTY_SET`), and the guest's divergent local `SystemBountyManager`
-is suppressed. When a guest destroys a bounty target, the host settles the vanilla bounty and pays
+is suppressed. Any vanilla person-bounty entries left over in an old guest save are ended and
+removed on the first sync, because the guest's own `PersonBountyManager` no longer runs and nothing
+would ever clear them. When a guest destroys a bounty target, the host settles the vanilla bounty and pays
 the guest via `CREDITS_GRANT` before the battle reconciler despawns the fleet. Contacts and
 contact-offered missions remain local to each player.
 
@@ -272,12 +274,13 @@ gone when you get there. What a trade *causes* stays local: your smuggling suspi
 being scanned, blueprints learned from a sale and the price impact of a big trade are each game's
 own, so the two of you can read different suspicion strings at the same market.
 
-**A commission is the host's, and the guest gets the door it opens.** (By design, not a gap: the
-salary and the commission's own bounties are paid to the host's engine. Replicating them would invent
-money for the guest, so the guest gets the access the flag unlocks and nothing else.) While the host holds one, the
-guest can buy the commission-gated items at that faction's military submarket. The salary and the
-commission's own bounties are paid to the host. The guest cannot sign or resign a commission of its
-own; those dialog options are removed on the guest's game.
+**A commission is the host's, and both players are paid for it.** While the host holds one, the
+guest can buy the commission-gated items at that faction's military submarket. The host's engine
+pays the host the monthly stipend and the bounty for the host's own kills; the mod pays each guest
+the same monthly stipend, and for a battle the guest fights it computes the bounty vanilla would
+have paid for those kills before the destroyed fleets are reconciled, then pays it through the
+ordinary `CREDITS_GRANT` ledger. The guest cannot sign or resign a commission of its own; those
+dialog options are removed on the guest's game.
 
 **Credits move from the Coop Options page.** Open the intel screen, Coop Options, the Send credits
 block: type the amount into the field, press Send credits, confirm. The money leaves your account

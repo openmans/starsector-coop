@@ -79,8 +79,6 @@ public final class CoopMessages {
         STREAM_SET,
         /** Phase 26: one resolved host stream, including geometry and current live fade state. */
         STREAM_ADD,
-        /** Phase 26: only the noise and timers changed when the host starts despawning a stream. */
-        STREAM_DESPAWN,
         /** Phase 26: host terrain has expired; remove the replica with this stream id. */
         STREAM_REMOVE,
         /** Complete host hyperspace-wreck manifest, followed by every resolved record. */
@@ -555,7 +553,7 @@ public final class CoopMessages {
                   ORBIT_SNAPSHOT, NPC_FLEET_SET, NPC_FLEET_MOTION, BASE_SET, ENC_SET, STATE_DATAGRAM,
                   // Phase 26: resume sends a fresh manifest and every live stream. Replaying an old
                   // upsert after that set could recreate terrain the host has already removed.
-                  STREAM_SET, STREAM_ADD, STREAM_DESPAWN, STREAM_REMOVE,
+                  STREAM_SET, STREAM_ADD, STREAM_REMOVE,
                   WRECK_SET, WRECK_ADD, WRECK_REMOVE, WRECK_CONSUME, WRECK_MUTATION, WRECK_MUTATION_ACK,
                   LIGHT_SET, LIGHT_REQUEST, LIGHT_RESULT,
                   STORM_SET, STORM_GRID, STORM_CONTROL,
@@ -1503,12 +1501,6 @@ public final class CoopMessages {
     public static Message streamAdd(String sessionId, long seq, long sentAtMillis, String encodedStream) {
         return new Message(Type.STREAM_ADD, requireText(sessionId, "sessionId"), seq, sentAtMillis,
                 "{\"stream\":\"" + escapeJson(requireText(encodedStream, "stream")) + "\"}");
-    }
-
-    public static Message streamDespawn(String sessionId, long seq, long sentAtMillis,
-                                        String encodedDespawn) {
-        return new Message(Type.STREAM_DESPAWN, requireText(sessionId, "sessionId"), seq, sentAtMillis,
-                "{\"stream\":\"" + escapeJson(requireText(encodedDespawn, "stream")) + "\"}");
     }
 
     public static Message streamRemove(String sessionId, long seq, long sentAtMillis, String streamId) {
