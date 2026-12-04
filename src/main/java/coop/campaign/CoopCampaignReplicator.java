@@ -458,6 +458,18 @@ public final class CoopCampaignReplicator
     private final CoopBarAcceptanceWatcher barAcceptanceWatcher = new CoopBarAcceptanceWatcher();
     private long lastBarPoolPollMillis;
 
+    // R5 contacts: each player owns their own contact roster, so this channel is a two-way journal
+    // of accepted contact missions rather than a host-authoritative pool. Every client watches its
+    // own intel manager and describes the visible result; the receiver only renders a mirror.
+    static final long CONTACT_POLL_INTERVAL_MILLIS = 1000L;
+    private final CoopContactMissionWatcher contactWatcher = new CoopContactMissionWatcher();
+    private final CoopContactMissionLedger contactLedger = new CoopContactMissionLedger();
+    private final CoopContactMissionWorld contactWorld = new CoopContactMissionWorld();
+    private long lastContactPollMillis;
+    /** One full {@code CONTACT_SYNC} per session edge, so a late join or resume starts from truth. */
+    private boolean contactSnapshotSent;
+    private boolean contactCompatLogged;
+
     private CoopCampaignEventListener listener;
     private boolean factionRelationsSeeded;
 
@@ -520,6 +532,18 @@ public final class CoopCampaignReplicator
         barPoolInjector.reset();
         barAcceptanceWatcher.reset();
         lastBarPoolPollMillis = 0L;
+        // R5 contacts: a new session re-states this side's own missions and must not inherit a
+        // mirror from a session that never tore down cleanly (a crash, a save taken mid-session).
+        contactWatcher.reset();
+        contactLedger.clear();
+        contactSnapshotSent = false;
+        lastContactPollMillis = 0L;
+        int staleContactMirrors = contactWorld.clearAll();
+        if (staleContactMirrors > 0) {
+            CoopLog.info(CoopCampaignReplicator.class, "Coop cleared " + staleContactMirrors
+                    + " stale mirrored contact mission entries on session start");
+        }
+        logContactCompatOnce();
         // CargoScreenListener is dispatched through the listener manager, not the campaign-event
         // list, so it needs its own transient registration (Phase 12d: cargo pod replication).
         try {
@@ -700,6 +724,19 @@ public final class CoopCampaignReplicator
         barPoolCapture.reset();
         barPoolInjector.reset();
         barAcceptanceWatcher.reset();
+        // The contact mirror is coop-owned intel with no meaning outside a session; leaving it in
+        // the save would show a frozen "accepted" job forever. Clear entries before forgetting the
+        // ledger that explains them.
+        int clearedContactMirrors = contactWorld.clearAll();
+        if (clearedContactMirrors > 0) {
+            CoopLog.info(CoopCampaignReplicator.class, "Coop cleared " + clearedContactMirrors
+                    + " mirrored contact mission entries on session end");
+        }
+        contactWatcher.reset();
+        contactLedger.clear();
+        contactSnapshotSent = false;
+        lastContactPollMillis = 0L;
+        contactCompatLogged = false;
         skeletonWatcher.clear();
         repTable.clear();
         factionRelations.clear();
@@ -751,6 +788,8 @@ public final class CoopCampaignReplicator
             case MISSION_CLAIM_REQUEST -> hostHandleMissionClaim(message);
             case MISSION_CLAIM_ACCEPT -> guestApplyMissionAccept(message);
             case MISSION_CLAIM_REJECT -> guestApplyMissionReject(message);
+            case CONTACT_SYNC -> handleContactSync(message);
+            case CONTACT_MISSION -> handleContactMission(message);
             case MARKET_OPEN -> handleMarketOpen(message);
             case MARKET_SNAPSHOT -> applyMarketSnapshot(message);
             case MARKET_TXN -> handleMarketTxn(message);
@@ -1980,6 +2019,241 @@ public final class CoopCampaignReplicator
     private String partnerName() {
         String name = session.remoteName();
         return name == null || name.trim().isEmpty() ? "Your partner" : name.trim();
+    }
+
+    // ---- Contact missions (R5) ----------------------------------------------------------------
+    //
+    // Each player owns their own contacts, and neither engine can see the other's. What both can
+    // see, through public API, is which contact missions each side has accepted and how they ended
+    // (BaseHubMission is itself an intel entry with getMissionId/getPerson/getResult). So this is a
+    // two-way journal: every client watches its own intel manager and describes changes, and the
+    // receiver renders them as read-only Coop intel entries. Nothing is paid on the receiving side,
+    // and the revision in each record is the dedupe key for a replay or a three-seat relay.
+
+    /**
+     * Both roles, every frame: send the one full {@code CONTACT_SYNC} this session owes, then poll
+     * the local intel manager on a one-second cadence and send one {@code CONTACT_MISSION} per
+     * change.
+     *
+     * <p>One second is chosen against what the player can observe: an intel entry updating a beat
+     * after the partner's mission ends is not a divergence, and a faster walk of the intel manager
+     * would re-read every accepted mission's stage text for nothing. Unlike {@code tickBarPool},
+     * this runs on both roles — the facts belong to whoever accepted the job.
+     */
+    public void tickContactMissions() {
+        if (!isActive()) {
+            return;
+        }
+        String owner = session.localPlayerId();
+        if (owner == null || owner.trim().isEmpty()) {
+            return;
+        }
+        long nowMillis = now();
+        if (nowMillis - lastContactPollMillis < CONTACT_POLL_INTERVAL_MILLIS) {
+            return;
+        }
+        lastContactPollMillis = nowMillis;
+        if (!contactSnapshotSent) {
+            // The session edge states the whole local subset once; a late join or a resume after a
+            // split therefore starts from truth instead of from whatever events happened to land.
+            if (sendContactSnapshot(owner, nowMillis)) {
+                contactSnapshotSent = true;
+            }
+            contactWorld.touchAll();
+            return;
+        }
+        try {
+            List<CoopContactMission> events = contactWatcher.poll(owner);
+            for (CoopContactMission event : events) {
+                CoopContactMission stamped = event.withOwner(owner, localDisplayName());
+                send(CoopMessages.contactMission(session.sessionId(), service.nextSeq(), nowMillis,
+                        stamped.encode()));
+            }
+            if (!events.isEmpty()) {
+                CoopLog.info(CoopCampaignReplicator.class, "Coop contact journal sent "
+                        + events.size() + " event(s)");
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopCampaignReplicator.class,
+                    "Coop failed to poll contact missions; the journal will retry", ex);
+        }
+        contactWorld.touchAll();
+    }
+
+    /** Sends the current local set. False when the engine could not be read (retry next second). */
+    private boolean sendContactSnapshot(String owner, long nowMillis) {
+        List<CoopContactMission> current;
+        try {
+            current = contactWatcher.captureStamped(owner);
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopCampaignReplicator.class,
+                    "Coop failed to capture contact missions; the snapshot will retry", ex);
+            return false;
+        }
+        if (current == null) {
+            return false;
+        }
+        List<CoopContactMission> stamped = new ArrayList<>(current.size());
+        for (CoopContactMission record : current) {
+            stamped.add(record.withOwner(owner, localDisplayName()));
+        }
+        send(CoopMessages.contactSync(session.sessionId(), service.nextSeq(), nowMillis, owner,
+                CoopContactMission.encodeSet(stamped)));
+        // Adopt the snapshot as the diff baseline so the next poll does not re-announce every
+        // mission the partner just received in full.
+        contactWatcher.adoptBaseline(stamped);
+        CoopLog.info(CoopCampaignReplicator.class,
+                "Coop contact journal snapshot missions=" + stamped.size());
+        return true;
+    }
+
+    private void handleContactMission(CoopMessages.Message message) {
+        CoopContactMission record;
+        try {
+            record = CoopContactMission.decode(
+                    CoopMessages.payload(message).requiredString("record"));
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopCampaignReplicator.class,
+                    "Coop dropped a malformed CONTACT_MISSION", ex);
+            return;
+        }
+        if (isHost() && !record.ownerPlayerId().equals(session.localPlayerId())
+                && contactWatcher.currentMissionIds(session.localPlayerId())
+                        .contains(record.missionId())) {
+            // The guest loaded this host's shared save, so its intel started out holding the host's
+            // own mission. Reporting it would mirror the same job twice; the host's own watcher is
+            // already the authority for this id.
+            CoopLog.debug(CoopCampaignReplicator.class, "Coop ignored a guest copy of the host's own"
+                    + " contact mission id=" + record.missionId());
+            return;
+        }
+        boolean relay = isHost() && isActive()
+                && !record.ownerPlayerId().equals(session.localPlayerId());
+        applyMirroredContactMission(record);
+        if (relay) {
+            // Three-seat session: a guest's frame reaches only us. Forward the same record so the
+            // other guests see it too; the origin drops its own echo in the ledger by owner id.
+            send(CoopMessages.contactMission(session.sessionId(), service.nextSeq(), now(),
+                    record.encode()));
+        }
+    }
+
+    private void handleContactSync(CoopMessages.Message message) {
+        CoopMessages.Payload payload = CoopMessages.payload(message);
+        String owner;
+        List<CoopContactMission> records;
+        try {
+            owner = payload.requiredString("owner");
+            records = CoopContactMission.decodeSet(payload.requiredString("missions"));
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopCampaignReplicator.class, "Coop dropped a malformed CONTACT_SYNC", ex);
+            return;
+        }
+        if (owner.equals(session.localPlayerId())) {
+            return;
+        }
+        if (isHost()) {
+            // Same shared-save rule as the single-event path: the guest's loaded intel starts out
+            // with the host's own missions, and mirroring those under the guest's id would duplicate
+            // every one of them. Filter before the ownership validation so the relayed snapshot is
+            // the filtered one too.
+            List<CoopContactMission> filtered = CoopContactMissionWatcher.excludingMissionIds(
+                    records, contactWatcher.currentMissionIds(session.localPlayerId()));
+            if (filtered.size() != records.size()) {
+                CoopLog.info(CoopCampaignReplicator.class, "Coop contact snapshot owner=" + owner
+                        + ": dropped " + (records.size() - filtered.size())
+                        + " mission(s) already held by the host (shared-save copies)");
+                records = filtered;
+            }
+        }
+        for (CoopContactMission record : records) {
+            if (!owner.equals(record.ownerPlayerId())) {
+                // A mixed batch means the sender and receiver disagree about ownership; applying
+                // part of it would misattribute a mission, so reject the whole snapshot.
+                CoopLog.warn(CoopCampaignReplicator.class, "Coop rejected CONTACT_SYNC owner="
+                        + owner + ": it carries a record owned by " + record.ownerPlayerId());
+                return;
+            }
+        }
+        List<CoopContactMissionLedger.Change> changes;
+        try {
+            changes = contactLedger.applySnapshot(owner, records, session.localPlayerId());
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopCampaignReplicator.class, "Coop could not apply CONTACT_SYNC", ex);
+            return;
+        }
+        for (CoopContactMissionLedger.Change change : changes) {
+            applyContactChange(change);
+        }
+        CoopLog.info(CoopCampaignReplicator.class, "Coop contact journal applied snapshot owner="
+                + owner + " missions=" + records.size() + " changes=" + changes.size());
+        if (isHost() && isActive()) {
+            send(CoopMessages.contactSync(session.sessionId(), service.nextSeq(), now(), owner,
+                    CoopContactMission.encodeSet(records)));
+        }
+    }
+
+    /** Records one inbound mission in the ledger and applies the resulting engine action. */
+    private void applyMirroredContactMission(CoopContactMission record) {
+        CoopContactMissionLedger.Change change;
+        try {
+            change = contactLedger.apply(record, session.localPlayerId());
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopCampaignReplicator.class,
+                    "Coop could not apply a contact mission record", ex);
+            return;
+        }
+        applyContactChange(change);
+    }
+
+    private void applyContactChange(CoopContactMissionLedger.Change change) {
+        if (change == null || !change.touchedEngine()) {
+            return;
+        }
+        CoopContactMission record = change.mission();
+        replayGuard.begin();
+        try {
+            switch (change.outcome()) {
+                case ADDED, UPDATED -> contactWorld.upsert(record);
+                case REMOVED -> contactWorld.remove(record.missionId(), record.ownerPlayerId());
+                default -> {
+                    // IGNORED_* outcomes never reach touchedEngine(), so nothing to do.
+                }
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopCampaignReplicator.class,
+                    "Coop failed to apply a mirrored contact mission " + record.missionId(), ex);
+        } finally {
+            replayGuard.end();
+        }
+        CoopLog.info(CoopCampaignReplicator.class, "Coop contact mirror " + change.outcome()
+                + " id=" + record.missionId() + " state=" + record.state()
+                + " owner=" + record.ownerPlayerId());
+    }
+
+    /** One line per session naming the mod-compat decision; see {@link CoopContactCompat}. */
+    private void logContactCompatOnce() {
+        if (contactCompatLogged) {
+            return;
+        }
+        contactCompatLogged = true;
+        try {
+            boolean nexerelin = CoopContactCompat.nexerelinEnabled();
+            CoopLog.info(CoopCampaignReplicator.class, "Coop contact mission journal active"
+                    + "; nexerelin=" + nexerelin
+                    + (nexerelin
+                    ? " (its agents, invasions and own contact intel stay local: no reflection into"
+                            + " another mod's classes)"
+                    : ""));
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.debug(CoopCampaignReplicator.class,
+                    "Coop mod-presence check failed at session start: " + ex);
+        }
+    }
+
+    private String localDisplayName() {
+        String name = session.localName();
+        return name == null ? "" : name.trim();
     }
 
     // ---- Market contents + transactions -------------------------------------------------------

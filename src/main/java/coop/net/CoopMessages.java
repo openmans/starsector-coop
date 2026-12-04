@@ -56,6 +56,30 @@ public final class CoopMessages {
         MISSION_CLAIM_REQUEST,
         MISSION_CLAIM_ACCEPT,
         MISSION_CLAIM_REJECT,
+        /**
+         * Both roles &rarr; partner: the complete set of <em>this</em> player's accepted contact
+         * missions, as a counted {@link coop.campaign.CoopContactMission#encodeSet(java.util.List)}
+         * string. Sent once per session edge, after a reconnect, and whenever a handler needs to
+         * re-state the subset it owns; revision-limited on the receiver, so a stale copy is
+         * harmless.
+         *
+         * <p>Deliberately not host-authoritative: each player owns their own contact roster and
+         * their own accepted jobs, and neither engine can see the other's. The host relays a guest's
+         * frame to the other guests in a three-seat session, which is the only forwarding this
+         * message gets.
+         */
+        CONTACT_SYNC,
+        /**
+         * Both roles &rarr; partner: one contact-mission change — accepted, completed, failed, or
+         * gone — carried as a single record. Reliable one-shot: no producer ever re-derives "the
+         * partner's mission ended", and a lost frame would leave the mirror frozen on "accepted".
+         *
+         * <p>The receiver never pays anything for it. It updates the {@code Coop} intel entry and
+         * nothing else; the owner's engine already settled the reward on the owner's side. The
+         * record's revision is the dedupe key, so a relayed copy, a reliable replay or a snapshot
+         * that repeats the same completion is applied once.
+         */
+        CONTACT_MISSION,
         MARKET_OPEN,
         MARKET_SNAPSHOT,
         MARKET_TXN,
@@ -572,6 +596,9 @@ public final class CoopMessages {
                   // One order, no repeat: if it is lost the partner keeps playing a campaign that
                   // has just been abandoned, which is exactly the divergence it exists to prevent.
                   SESSION_LOAD,
+                  // The one report that a contact mission ended. Nothing re-derives it, and a lost
+                  // frame leaves the partner's mirror claiming a finished job is still running.
+                  CONTACT_MISSION,
                   // R8.8: one press, one request. Nothing re-derives "the player asked the host to
                   // re-send its colonies", and a lost request leaves the button looking broken.
                   CANONICAL_REQUEST -> true;
@@ -589,6 +616,9 @@ public final class CoopMessages {
                   LIGHT_SET, LIGHT_REQUEST, LIGHT_RESULT,
                   STORM_SET, STORM_GRID, STORM_CONTROL,
                   PLAYER_REP_SNAPSHOT, MISSION_POOL_SNAPSHOT,
+                  // A whole-state snapshot: the session edge re-sends it, and a stale copy is
+                  // absorbed by the receiver's revision check rather than needed as a fact.
+                  CONTACT_SYNC,
                   MISSION_CLAIM_REQUEST, MISSION_CLAIM_ACCEPT, MISSION_CLAIM_REJECT,
                   MARKET_OPEN, MARKET_SNAPSHOT, COLONY_INCOME, EXPEDITION_WARNING, BOUNTY_SET,
                   STORY_STATE, TRADE_SYNC,
@@ -1282,6 +1312,27 @@ public final class CoopMessages {
         return new Message(Type.MISSION_CLAIM_REJECT, requireText(sessionId, "sessionId"), seq, sentAtMillis,
                 "{\"missionId\":\"" + escapeJson(requireText(missionId, "missionId")) + "\","
                         + "\"reason\":\"" + escapeJson(reason == null ? "" : reason) + "\"}");
+    }
+
+    /**
+     * Both roles &rarr; partner: this player's own accepted contact missions, as one counted set.
+     *
+     * <p>{@code ownerPlayerId} is repeated outside the records on purpose: a snapshot with zero
+     * missions must still name whose subset it replaces, or an empty set could never clear anything.
+     */
+    public static Message contactSync(String sessionId, long seq, long sentAtMillis,
+                                      String ownerPlayerId, String encodedMissions) {
+        return new Message(Type.CONTACT_SYNC, requireText(sessionId, "sessionId"), seq, sentAtMillis,
+                "{\"owner\":\"" + escapeJson(requireText(ownerPlayerId, "ownerPlayerId")) + "\","
+                        + "\"missions\":\"" + escapeJson(encodedMissions == null ? "" : encodedMissions)
+                        + "\"}");
+    }
+
+    /** Both roles &rarr; partner: one contact-mission record (see {@link Type#CONTACT_MISSION}). */
+    public static Message contactMission(String sessionId, long seq, long sentAtMillis,
+                                         String encodedRecord) {
+        return new Message(Type.CONTACT_MISSION, requireText(sessionId, "sessionId"), seq, sentAtMillis,
+                "{\"record\":\"" + escapeJson(requireText(encodedRecord, "encodedRecord")) + "\"}");
     }
 
     /**

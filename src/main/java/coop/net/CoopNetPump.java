@@ -249,6 +249,7 @@ public class CoopNetPump implements EveryFrameScript {
     private static final String SECTION_REPLICATOR_ORBIT_SYNC = "replicator.orbitSync";
     private static final String SECTION_REPLICATOR_REP_SYNC = "replicator.playerRepSync";
     private static final String SECTION_REPLICATOR_BAR_POOL = "replicator.barPool";
+    private static final String SECTION_REPLICATOR_CONTACTS = "replicator.contacts";
     private static final String SECTION_REPLICATOR_BAR_ACCEPT = "replicator.barAccept";
     private static final String SECTION_REPLICATOR_COLONY = "replicator.colonyLifecycle";
     private static final String SECTION_REPLICATOR_COLONY_MGMT = "replicator.colonyManagement";
@@ -4907,6 +4908,8 @@ public class CoopNetPump implements EveryFrameScript {
         t = profiler.split(SECTION_REPLICATOR_BAR_ACCEPT, t);
         campaignReplicator.tickBarPool();
         t = profiler.split(SECTION_REPLICATOR_BAR_POOL, t);
+        campaignReplicator.tickContactMissions();
+        t = profiler.split(SECTION_REPLICATOR_CONTACTS, t);
         campaignReplicator.tickColonyLifecycle();
         t = profiler.split(SECTION_REPLICATOR_COLONY, t);
         campaignReplicator.tickColonyManagement();
@@ -6300,6 +6303,9 @@ public class CoopNetPump implements EveryFrameScript {
                  BOUNTY_SET,
                  MISSION_POOL_SNAPSHOT, MISSION_CLAIM_REQUEST, MISSION_CLAIM_ACCEPT,
                  MISSION_CLAIM_REJECT,
+                 // A contact mission's accepted/completed/failed fact outlives the socket, and the
+                 // snapshot behind it is a full statement the resume refreshes anyway.
+                 CONTACT_SYNC, CONTACT_MISSION,
                  REP_DELTA, GUEST_REP_DELTA, PLAYER_REP_SNAPSHOT, FACTION_REL_DELTA,
                  ABILITY_ACTIVATE,
                  BATTLE_BEGIN, BATTLE_STATUS, BATTLE_END, BATTLE_RESULT, ENGAGE_GUEST,
