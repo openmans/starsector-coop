@@ -732,6 +732,17 @@ public class CoopNetPump implements EveryFrameScript {
      */
     private coop.trade.CoopTradeTransfer activeTradeBridge;
     /**
+     * Sessions a new trade replaced whose ABORT the partner has not acknowledged yet. They no longer
+     * own the dialog, but their abort frame is still owed, so the retransmission tick keeps repeating
+     * it for them (bounded: see {@link coop.trade.CoopTradeSession#MAX_PHASE_REPEATS}).
+     */
+    private final java.util.List<coop.trade.CoopTradeSession> retiredTradeSessions = new java.util.ArrayList<>();
+    /** How often an unacknowledged trade phase frame is repeated while the partner stays silent. */
+    static final long TRADE_RESEND_INTERVAL_MILLIS = 1_500L;
+    /** How long the pump waits between "anything to repeat?" checks when nothing is owed. */
+    static final long TRADE_IDLE_POLL_MILLIS = 500L;
+    private long nextTradeResendAtMillis;
+    /**
      * The marker itself: the per-session counter, both log lines, the partner's copy and the HUD
      * acknowledgement. Every seam is a bound {@code this::} reference rather than a lambda over a
      * field, because the fields below it are not assigned yet when this initialiser runs.
@@ -12438,7 +12449,7 @@ public class CoopNetPump implements EveryFrameScript {
     }
 
     /** Bidirectional direct player-to-player trade frame (two-phase, see {@link coop.trade.CoopTradeSession}). */
-    private void handleTradeSync(CoopMessages.Message message) {
+    void handleTradeSync(CoopMessages.Message message) {
         if (droppedBeforeTheSession(message.type())) {
             return;
         }
@@ -12460,8 +12471,12 @@ public class CoopNetPump implements EveryFrameScript {
             if (abortFrame) {
                 if (activeTradeSession != null && activeTradeSession.tradeId().equals(frame.tradeId())) {
                     // Rolls this side's half back if it had already been applied: an abort after a
-                    // commit must not leave one fleet holding the goods.
-                    activeTradeSession.abortFromRemote(remoteId, tradeBridge(), frame.reason());
+                    // commit must not leave one fleet holding the goods. The echoed ABORT is how the
+                    // partner learns its own frame landed and stops repeating it.
+                    for (String wire : activeTradeSession.abortFromRemote(remoteId, tradeBridge(),
+                            frame.reason())) {
+                        sendTradeFrame(remoteId, wire);
+                    }
                     if (!tradeDialogs.isShown()) {
                         tradeDialogs.close();
                         coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
@@ -12474,14 +12489,19 @@ public class CoopNetPump implements EveryFrameScript {
             }
             boolean newlyOpened = false;
             if (activeTradeSession == null || !activeTradeSession.tradeId().equals(frame.tradeId())) {
+                // A trade for a different id replaces whatever this machine was in the middle of. The
+                // previous one is retired first — rolled back and announced — because simply dropping
+                // the reference leaves the old partner able to confirm a trade that no longer exists
+                // here, and leaves this fleet holding a half that nobody will ever settle.
+                retireActiveTrade(localId, "superseded");
                 activeTradeSession = new coop.trade.CoopTradeSession(frame.tradeId(), remoteId, localId);
                 activeTradeBridge = new coop.trade.CoopTradeTransfer(coop.trade.CoopTradeFleet.local());
                 newlyOpened = true;
             }
             // The session owns the handshake: it answers with the frames this client must send back
-            // (READY / COMMITTED / ABORT), and never applies anything on CONFIRM alone.
+            // (READY / COMMITTED / ABORT / ACK), and never applies anything on CONFIRM alone.
             for (String wire : activeTradeSession.onRemote(remoteId, frame.action(), frame.reason(),
-                    frame.offer(), tradeBridge())) {
+                    frame.offer(), frame.pairDigest(), tradeBridge())) {
                 sendTradeFrame(remoteId, wire);
             }
             if (newlyOpened) {
@@ -14825,15 +14845,10 @@ public class CoopNetPump implements EveryFrameScript {
                 && (partnerId.equals(activeTradeSession.partnerId())
                 || partnerId.equals(activeTradeSession.initiatorId()));
         if (!reuseExisting) {
-            if (activeTradeSession != null
-                    && activeTradeSession.state() != coop.trade.CoopTradeSession.State.COMMITTED
-                    && activeTradeSession.state() != coop.trade.CoopTradeSession.State.CANCELLED) {
-                String oldPartner = activeTradeSession.otherPlayerId(localId);
-                activeTradeSession.cancel("superseded");
-                sendTradeFrame(oldPartner, coop.trade.CoopTradeSession.encodeOffer(
-                        activeTradeSession.tradeId(), localId, "CANCEL",
-                        coop.trade.CoopTradeSession.Offer.EMPTY));
-            }
+            // "Trade with Partner" replaces whatever trade this machine was in: the old one is rolled
+            // back and its partner told, never just forgotten (the dialog path used to drop the
+            // session and send a bare CANCEL that skipped the rollback).
+            retireActiveTrade(localId, "superseded");
             activeTradeSession = new coop.trade.CoopTradeSession(
                     "trade-" + clockMillis.getAsLong(), localId, partnerId);
             activeTradeBridge = new coop.trade.CoopTradeTransfer(coop.trade.CoopTradeFleet.local());
@@ -14845,6 +14860,95 @@ public class CoopNetPump implements EveryFrameScript {
             dialogSpectatorDialogs.close();
         }
         openTradeDialog(activeTradeSession, localId, partnerId);
+    }
+
+    /**
+     * Ends the live direct trade without a replacement: the local half is rolled back and the partner
+     * is told, and the session is parked so the frame tick keeps repeating the ABORT until it is
+     * acknowledged. Every path that drops a session — a new trade, a different trade id arriving, the
+     * player starting another one — goes through here, because a session that is merely forgotten
+     * leaves the other side able to lock and confirm a trade this machine no longer has.
+     */
+    private void retireActiveTrade(String localId, String reason) {
+        coop.trade.CoopTradeSession session = activeTradeSession;
+        if (session == null) {
+            return;
+        }
+        coop.trade.CoopTradeSession.TradeBridge bridge = tradeBridge();
+        String partner = session.otherPlayerId(localId);
+        activeTradeSession = null;
+        activeTradeBridge = null;
+        List<String> frames = session.localAbort(localId, bridge, reason);
+        for (String wire : frames) {
+            sendTradeFrame(partner, wire);
+        }
+        if (!frames.isEmpty()) {
+            // The abort is still owed until the partner echoes it; the frame tick keeps repeating it.
+            retiredTradeSessions.add(session);
+            while (retiredTradeSessions.size() > 3) {
+                retiredTradeSessions.remove(0);
+            }
+        }
+        tradeDialogs.close();
+    }
+
+    /**
+     * One tick of the trade retransmission loop: repeats whatever phase frame the partner has not
+     * acknowledged, for the live trade and for any recently retired one whose ABORT is still out
+     * there. Polled rather than per-frame — a phase frame is minutes of no news away from needing a
+     * second copy, and this runs in the same frame path as everything else.
+     */
+    private void tickTradeSession() {
+        long now = clockMillis.getAsLong();
+        if (now < nextTradeResendAtMillis) {
+            return;
+        }
+        String localId = sessionState.localPlayerId();
+        if (localId == null || localId.isBlank()) {
+            return;
+        }
+        boolean sent = false;
+        coop.trade.CoopTradeSession active = activeTradeSession;
+        if (active != null) {
+            sent |= repeatTradePhase(active, localId);
+        }
+        for (int i = retiredTradeSessions.size() - 1; i >= 0; i--) {
+            coop.trade.CoopTradeSession retired = retiredTradeSessions.get(i);
+            if (!repeatTradePhase(retired, localId)) {
+                retiredTradeSessions.remove(i);
+            } else {
+                sent = true;
+            }
+        }
+        nextTradeResendAtMillis = now + (sent
+                ? TRADE_RESEND_INTERVAL_MILLIS : TRADE_IDLE_POLL_MILLIS);
+    }
+
+    /** @return true when a frame went out, so the caller keeps the tight retry cadence */
+    private boolean repeatTradePhase(coop.trade.CoopTradeSession session, String localId) {
+        String wire = session.unacknowledgedPhaseFrame(localId);
+        if (wire == null) {
+            return false;
+        }
+        sendTradeFrame(session.otherPlayerId(localId), wire);
+        return true;
+    }
+
+    /** The live direct-trade session, or null. Package-visible for the trade pump tests. */
+    coop.trade.CoopTradeSession activeTradeSessionForTest() {
+        return activeTradeSession;
+    }
+
+    /** Swaps the live session so a test can drive phases without a dialog. Package-visible. */
+    void setActiveTradeSessionForTest(coop.trade.CoopTradeSession session) {
+        activeTradeSession = session;
+        activeTradeBridge = null;
+    }
+
+    /** One retransmission tick, exactly as the frame path runs it (timing gate disabled). */
+    void tickTradeSessionForTest() {
+        nextTradeResendAtMillis = 0L;
+        tickTradeSession();
     }
 
     private void openTradeDialog(coop.trade.CoopTradeSession session, String localId, String partnerId) {
@@ -14890,6 +14994,7 @@ public class CoopNetPump implements EveryFrameScript {
     private void tickCommsDialogs() {
         chatDialogs.tick();
         tradeDialogs.tick();
+        tickTradeSession();
         partnerFleetCardsDialogs.tick();
         tickLiveCombatCampaign();
     }
