@@ -725,8 +725,6 @@ public class CoopNetPump implements EveryFrameScript {
     /** R11.2: the guest's last applied arena pause and speed, so the engine is written on change. */
     private boolean sandboxClientPaused;
     private float sandboxClientTimeMult = 1f;
-    /** R11.2: the guest's last applied camera focus, so the viewport is written on change. */
-    private int sandboxClientFocusNetId = -1;
     /** R11.2: true when the guest has left its seat: the panel is then its read-only observer view. */
     private boolean sandboxGuestReleasedSeat;
     /** When the session was armed for a sandbox that has not produced a battle yet; 0 when none. */
@@ -15277,7 +15275,6 @@ public class CoopNetPump implements EveryFrameScript {
             com.fs.starfarer.api.combat.ViewportAPI viewport = engine.getViewport();
             if (netId <= 0) {
                 viewport.setExternalControl(false);
-                sandboxClientFocusNetId = -1;
                 CoopLog.info(CoopNetPump.class,
                         "Coop sandbox focus: back to the overview (the viewport is vanilla's)");
                 return;
@@ -15288,7 +15285,6 @@ public class CoopNetPump implements EveryFrameScript {
             }
             viewport.setExternalControl(true);
             viewport.setCenter(new org.lwjgl.util.vector.Vector2f(target.getLocation()));
-            sandboxClientFocusNetId = netId;
             CoopLog.info(CoopNetPump.class, "Coop sandbox focus: hull netId=" + netId
                     + (host ? " (host)" : " (guest)"));
         } catch (RuntimeException | LinkageError ex) {
@@ -15350,7 +15346,6 @@ public class CoopNetPump implements EveryFrameScript {
         sandboxGuestReleasedSeat = false;
         sandboxClientPaused = false;
         sandboxClientTimeMult = 1f;
-        sandboxClientFocusNetId = -1;
         sandboxOverlay.update(sandboxPanel, false);
         sandboxClientState = null;
         sandboxClientRevision = 0L;

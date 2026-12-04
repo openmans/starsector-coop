@@ -77,6 +77,8 @@ public final class CoopSandboxAuthority {
     private boolean paused;
     private boolean verbose;
     private long lastVerboseAtMillis;
+    /** R11.2: the diagnostics run at ~10 Hz, not every frame: the watchers build small strings. */
+    private int diagnosticsFrame;
 
     /** The stat keys the sandbox owns; unmodified on release, so nothing else is overwritten. */
     private static final String SPEED_KEY = "coop_sandbox_speed";
@@ -293,7 +295,9 @@ public final class CoopSandboxAuthority {
             keepFrozen();
             keepInvulnerable();
             keepPaused(engine);
-            sampleDiagnostics(engine);
+            if (diagnosticsFrame++ % 6 == 0) {
+                sampleDiagnostics(engine);
+            }
             dropPendingRemovals(engine);
             flushFeed();
             if (verbose) {
