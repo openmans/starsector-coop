@@ -516,7 +516,16 @@ public final class CoopSandboxAuthority {
             float oldCr = Math.max(0.05f, Math.min(1f, old.getCurrentCR()));
             String name = nameOf(old);
             String hullId = hullIdOf(old);
-            ShipVariantAPI variant = catalog.buildVariant(hullId, "", fit);
+            List<String> refusedMods = new ArrayList<>();
+            CoopSandboxFit applied = catalog.sanitizeHullMods(old, fit, refusedMods);
+            if (!refusedMods.isEmpty()) {
+                transport.postFeed(CoopUiLang.tr(
+                        "Sandbox: the hull refuses hullmod(s) " + String.join(", ", refusedMods)
+                                + "; the rest of the fit was applied.",
+                        "Песочница: корпус не принимает модификаци(и) " + String.join(", ", refusedMods)
+                                + "; остальной фит применён."), true);
+            }
+            ShipVariantAPI variant = catalog.buildVariant(hullId, "", applied);
             if (variant == null) {
                 return false;
             }
@@ -557,7 +566,7 @@ public final class CoopSandboxAuthority {
             }
             shipsById.put(arenaId, fresh);
             memberIdById.put(arenaId, memberId);
-            fitsById.put(arenaId, fit);
+            fitsById.put(arenaId, applied);
             idleAiById.remove(arenaId);
             if (!entry.aiEnabled() && !localSeat && guestSeat.isEmpty()) {
                 applyIdleAi(arenaId, fresh);
@@ -566,7 +575,7 @@ public final class CoopSandboxAuthority {
                 pendingReseat.put(arenaId, guestSeat);
             }
             CoopSandboxShip updated = arena.noteRefit(arenaId, variant.getHullVariantId(),
-                    authorPlayerId, fit.summary(), nowMillis);
+                    authorPlayerId, applied.summary(), nowMillis);
             stateDirty = true;
             return updated != null;
         } catch (RuntimeException | LinkageError ex) {

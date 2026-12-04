@@ -288,6 +288,31 @@ class CoopSandboxPanelTest {
     }
 
     @Test
+    void anInstalledHullmodCanBeBuiltInAndTakenBackWithTheSModRow() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        panel.open();
+        CoopSandboxShip ship = new CoopSandboxShip(1L, 11, "wolf", "", "Wolf #1", 0, true, "",
+                "host", 1_000L);
+        panel.beginFit(ship, CoopSandboxFit.empty().withHullMod("heavyauth", true));
+        CoopSandboxPanel.View base = view();
+        List<CoopSandboxPanel.ModRow> mods = List.of(
+                new CoopSandboxPanel.ModRow("heavyauth", "Heavy Armor", true, false, true));
+        CoopSandboxPanel.View withSMod = new CoopSandboxPanel.View(base.hulls(), base.hull(),
+                base.variants(), base.variantId(), base.ships(), base.ship(), base.factions(),
+                base.slots(), base.weapons(), mods, base.vents(), base.caps(), base.status());
+        panel.layout(withSMod, 1280f, 720f);
+        CoopSandboxPanel.Row sRow = row(panel, "S: Heavy Armor");
+        assertNotNull(sRow);
+        panel.onClick(sRow.rect().x() + 4f, sRow.rect().y() + 4f, withSMod);
+        assertTrue(panel.draftFit().hasSMod("heavyauth"));
+        panel.layout(withSMod, 1280f, 720f);
+        CoopSandboxPanel.Row back = row(panel, "S: Heavy Armor");
+        assertNotNull(back);
+        panel.onClick(back.rect().x() + 4f, back.rect().y() + 4f, withSMod);
+        assertFalse(panel.draftFit().hasSMod("heavyauth"));
+    }
+
+    @Test
     void aLaunchBayOpensItsWingPickerAndThePickLandsInTheDraft() {
         CoopSandboxPanel panel = new CoopSandboxPanel();
         panel.open();

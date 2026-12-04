@@ -133,6 +133,22 @@ public final class CoopSandboxCatalog {
         }
     }
 
+    /** A civilian hull takes {@code civOnly} hullmods; the hint and the spec both count. */
+    private static boolean isCivilianHull(ShipHullSpecAPI spec) {
+        if (spec == null) {
+            return false;
+        }
+        if (safeCivilian(spec)) {
+            return true;
+        }
+        try {
+            return spec.getHints() != null
+                    && spec.getHints().contains(ShipHullSpecAPI.ShipTypeHints.CIVILIAN);
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
     // ---- variants -------------------------------------------------------------------------------
 
     /** The stock + saved + empty choices for one hull, cached. */
@@ -259,12 +275,7 @@ public final class CoopSandboxCatalog {
                     variant.clearSlot(slot);
                 }
             }
-            if (variant.getNonBuiltInHullmods() != null) {
-                for (String mod : new ArrayList<>(variant.getNonBuiltInHullmods())) {
-                    variant.removeMod(mod);
-                }
-            }
-            variant.clearPermaMods();
+            clearFittedMods(variant, spec);
             for (CoopSandboxFit.Fitted fitted : value.weapons()) {
                 if (!fitted.isFitted()) {
                     continue;
@@ -278,6 +289,11 @@ public final class CoopSandboxCatalog {
                 }
             }
             for (String mod : value.hullMods()) {
+                if (value.hasSMod(mod)) {
+                    // An S-mod is the stronger install; adding the plain mod too would be a double
+                    // install of the same hullmod.
+                    continue;
+                }
                 try {
                     if (!variant.hasHullMod(mod)) {
                         variant.addMod(mod);
@@ -289,6 +305,13 @@ public final class CoopSandboxCatalog {
             }
             for (String mod : value.sMods()) {
                 try {
+                    HullModSpecAPI modSpec = settings.getHullModSpec(mod);
+                    if (modSpec != null && (modSpec.hasTag("dmod") || modSpec.hasTag("no_build_in")
+                            || modSpec.hasTag("DO_can_not_add"))) {
+                        CoopLog.info(CoopSandboxCatalog.class, "Coop sandbox: hullmod " + mod
+                                + " cannot be built in; the fit continues without it");
+                        continue;
+                    }
                     variant.addPermaMod(mod, true);
                 } catch (RuntimeException | LinkageError ex) {
                     CoopLog.info(CoopSandboxCatalog.class,
@@ -322,16 +345,74 @@ public final class CoopSandboxCatalog {
                     }
                 }
             }
-            List<String> mods = variant.getNonBuiltInHullmods() == null ? List.of()
-                    : new ArrayList<>(variant.getNonBuiltInHullmods());
             List<String> sMods = variant.getSMods() == null ? List.of()
                     : new ArrayList<>(variant.getSMods());
+            List<String> mods = new ArrayList<>();
+            Set<String> builtIn = builtInMods(variant);
+            if (variant.getHullMods() != null) {
+                for (String mod : variant.getHullMods()) {
+                    if (mod != null && !mod.isBlank() && !builtIn.contains(mod)
+                            && !sMods.contains(mod)) {
+                        mods.add(mod);
+                    }
+                }
+            }
             return new CoopSandboxFit(weapons, mods, sMods, variant.getNumFluxVents(),
                     variant.getNumFluxCapacitors(), captureWeaponGroups(variant),
                     captureWings(variant));
         } catch (RuntimeException | LinkageError ex) {
             return CoopSandboxFit.empty();
         }
+    }
+
+    /** The hull's own built-in mods, which a fit never removes and never lists as a choice. */
+    static Set<String> builtInMods(ShipVariantAPI variant) {
+        Set<String> out = new LinkedHashSet<>();
+        try {
+            ShipHullSpecAPI spec = variant == null ? null : variant.getHullSpec();
+            if (spec != null && spec.getBuiltInMods() != null) {
+                for (String mod : spec.getBuiltInMods()) {
+                    if (mod != null && !mod.isBlank()) {
+                        out.add(mod.trim());
+                    }
+                }
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+        }
+        return out;
+    }
+
+    /**
+     * Removes every hullmod the fit is allowed to choose, D-mods included, plus the suppressed list.
+     * A D-hull rebuilt through this path therefore loses its damaged mods when the player unchecks
+     * them instead of inheriting them from the stock variant, which is the bug this closes.
+     */
+    static void clearFittedMods(ShipVariantAPI variant, ShipHullSpecAPI spec) {
+        Set<String> builtIn = new LinkedHashSet<>();
+        if (spec != null && spec.getBuiltInMods() != null) {
+            for (String mod : spec.getBuiltInMods()) {
+                if (mod != null && !mod.isBlank()) {
+                    builtIn.add(mod.trim());
+                }
+            }
+        }
+        if (variant.getHullMods() != null) {
+            for (String mod : new ArrayList<>(variant.getHullMods())) {
+                if (mod != null && !mod.isBlank() && !builtIn.contains(mod)) {
+                    try {
+                        variant.removeMod(mod);
+                    } catch (RuntimeException | LinkageError ex) {
+                        CoopLog.info(CoopSandboxCatalog.class,
+                                "Coop sandbox: hullmod " + mod + " would not come off");
+                    }
+                }
+            }
+        }
+        try {
+            variant.clearSuppressedMods();
+        } catch (RuntimeException | LinkageError ignored) {
+        }
+        variant.clearPermaMods();
     }
 
     /**
@@ -636,6 +717,7 @@ public final class CoopSandboxCatalog {
             ShipHullSpecAPI spec = settings == null ? null : settings.getHullSpec(id);
             if (spec != null && settings.getAllHullModSpecs() != null) {
                 boolean dHull = spec.isDHull();
+                boolean civHull = isCivilianHull(spec);
                 Set<String> builtIn = new LinkedHashSet<>();
                 if (spec.getBuiltInMods() != null) {
                     for (String mod : spec.getBuiltInMods()) {
@@ -649,10 +731,17 @@ public final class CoopSandboxCatalog {
                             || builtIn.contains(mod.getId())) {
                         continue;
                     }
+                    Set<String> tags = mod.getTags() == null ? Set.of() : mod.getTags();
+                    int cost = 0;
+                    try {
+                        cost = spec.getHullSize() == null ? 0 : mod.getCostFor(spec.getHullSize());
+                    } catch (RuntimeException | LinkageError ignored) {
+                    }
                     CoopSandboxFitRules.Mod value = new CoopSandboxFitRules.Mod(mod.getId(),
                             mod.getDisplayName(), mod.isHidden(), mod.isHiddenEverywhere(),
-                            mod.hasTag("dmod"), 0);
-                    if (value.selectable(dHull)) {
+                            tags.contains("dmod"), cost, tags.contains("no_build_in"),
+                            tags.contains("DO_can_not_add"), tags.contains("civOnly"));
+                    if (value.selectable(dHull, civHull, false)) {
                         out.add(value);
                     }
                 }
@@ -755,6 +844,77 @@ public final class CoopSandboxCatalog {
         } catch (RuntimeException | LinkageError ignored) {
         }
         return id;
+    }
+
+    /**
+     * Drops hullmods the engine itself refuses on this live hull, using its own
+     * {@code HullModEffect.isApplicableToShip} and the tag rules a fit cannot override. A refused
+     * mod is reported through {@code refusedOut} so the authority can say so in the feed instead of
+     * silently building a different ship than the dialog showed.
+     *
+     * <p>The live hull is the only place the engine's mutual-exclusion code can be asked: it needs a
+     * {@code ShipAPI}, which does not exist until the hull does.
+     */
+    public CoopSandboxFit sanitizeHullMods(ShipAPI ship, CoopSandboxFit fit,
+                                           List<String> refusedOut) {
+        if (fit == null) {
+            return CoopSandboxFit.empty();
+        }
+        List<String> mods = new ArrayList<>();
+        Set<String> sMods = new LinkedHashSet<>(fit.sMods());
+        SettingsAPI settings = null;
+        try {
+            settings = Global.getSettings();
+        } catch (RuntimeException | LinkageError ignored) {
+        }
+        for (String mod : fit.hullMods()) {
+            if (!addable(ship, settings, mod, false)) {
+                refusedOut.add(mod);
+            } else {
+                mods.add(mod);
+            }
+        }
+        List<String> builtIn = new ArrayList<>();
+        for (String mod : sMods) {
+            if (!addable(ship, settings, mod, true)) {
+                refusedOut.add(mod);
+            } else {
+                builtIn.add(mod);
+            }
+        }
+        if (mods.size() == fit.hullMods().size() && builtIn.size() == sMods.size()) {
+            return fit;
+        }
+        return new CoopSandboxFit(fit.weapons(), mods, builtIn, fit.vents(), fit.caps(),
+                fit.groups(), fit.wings());
+    }
+
+    private static boolean addable(ShipAPI ship, SettingsAPI settings, String modId,
+                                   boolean forSMod) {
+        String id = modId == null ? "" : modId.trim();
+        if (id.isEmpty()) {
+            return false;
+        }
+        try {
+            HullModSpecAPI spec = settings == null ? null : settings.getHullModSpec(id);
+            if (spec == null) {
+                // A mod this build does not know may still be a live mod's hullmod; keep it, the
+                // engine will decide.
+                return true;
+            }
+            Set<String> tags = spec.getTags() == null ? Set.of() : spec.getTags();
+            if (tags.contains("DO_can_not_add")) {
+                return false;
+            }
+            if (forSMod && (tags.contains("dmod") || tags.contains("no_build_in"))) {
+                return false;
+            }
+            if (ship != null && spec.getEffect() != null) {
+                return spec.getEffect().isApplicableToShip(ship);
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+        }
+        return true;
     }
 
     /** A weapon's display name, or its id when the catalog cannot name it. Cached. */

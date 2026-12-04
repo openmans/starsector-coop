@@ -79,9 +79,16 @@ public final class CoopSandboxFitRules {
         }
     }
 
-    /** One hullmod the dialog may toggle. */
+    /**
+     * One hullmod the dialog may toggle.
+     *
+     * <p>The flags are the game's own tags: {@code dmod} marks a D-mod, {@code no_build_in} a mod
+     * that cannot be made a built-in (S-mod), {@code DO_can_not_add} a mod the campaign refuses to
+     * install, {@code civOnly} a civilian-only mod. {@code hidden} covers both hide flags.
+     */
     public record Mod(String modId, String name, boolean hidden, boolean hiddenEverywhere,
-                      boolean dMod, int cost) {
+                      boolean dMod, int cost, boolean noBuildIn, boolean notAddable,
+                      boolean civOnly) {
 
         public Mod {
             modId = trim(modId);
@@ -89,15 +96,42 @@ public final class CoopSandboxFitRules {
             cost = Math.max(0, cost);
         }
 
+        /** Kept for callers that predate the tag flags; assumes a plain, installable hullmod. */
+        public Mod(String modId, String name, boolean hidden, boolean hiddenEverywhere,
+                   boolean dMod, int cost) {
+            this(modId, name, hidden, hiddenEverywhere, dMod, cost, false, false, false);
+        }
+
         /**
          * A mod is offered when the game does not hide it and it belongs to the hull's family:
-         * D-mods only on a D-hull, normal mods only on a non-D hull. Built-in mods are not choices.
+         * D-mods only on a D-hull, civilian-only mods only on a civilian hull. Ordinary mods are
+         * offered on every hull, including a D-hull (a damaged ship can still be fitted).
          */
         public boolean selectable(boolean hullIsDHull) {
-            if (modId.isEmpty() || hidden || hiddenEverywhere) {
+            return selectable(hullIsDHull, true, false);
+        }
+
+        /**
+         * The full rule. {@code forSMod} asks the stricter question: can this be built in? A D-mod
+         * cannot, and neither can a mod tagged {@code no_build_in}.
+         */
+        public boolean selectable(boolean hullIsDHull, boolean hullIsCivilian, boolean forSMod) {
+            if (modId.isEmpty() || hidden || hiddenEverywhere || notAddable) {
                 return false;
             }
-            return dMod == hullIsDHull;
+            if (forSMod && (dMod || noBuildIn)) {
+                return false;
+            }
+            if (dMod && !hullIsDHull) {
+                return false;
+            }
+            return !civOnly || hullIsCivilian;
+        }
+
+        /** True when this mod may be made a built-in (S-mod). */
+        public boolean canSMod() {
+            return !modId.isEmpty() && !hidden && !hiddenEverywhere && !notAddable && !dMod
+                    && !noBuildIn;
         }
 
         public String label() {

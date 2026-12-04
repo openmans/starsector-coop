@@ -14513,7 +14513,7 @@ public class CoopNetPump implements EveryFrameScript {
                         new java.util.ArrayList<>();
                 for (coop.sandbox.CoopSandboxFitRules.Mod mod : sandboxCatalog.mods(fitHull)) {
                     rows.add(new coop.sandbox.CoopSandboxPanel.ModRow(mod.modId(),
-                            mod.label(), false));
+                            mod.label(), false, false, mod.canSMod()));
                 }
                 sandboxMods = rows;
                 sandboxModsKey = modKey;
@@ -14522,7 +14522,8 @@ public class CoopNetPump implements EveryFrameScript {
                     new java.util.ArrayList<>();
             for (coop.sandbox.CoopSandboxPanel.ModRow row : sandboxMods) {
                 modRows.add(new coop.sandbox.CoopSandboxPanel.ModRow(row.modId(), row.label(),
-                        sandboxPanel.draftFit().hasHullMod(row.modId())));
+                        sandboxPanel.draftFit().hasHullMod(row.modId()),
+                        sandboxPanel.draftFit().hasSMod(row.modId()), row.sModAllowed()));
             }
             mods = modRows;
             String bayKey = fitHull + "\u0001" + sandboxPanel.draftFit().hashCode();

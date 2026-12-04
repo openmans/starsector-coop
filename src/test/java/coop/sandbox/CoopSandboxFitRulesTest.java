@@ -128,16 +128,50 @@ class CoopSandboxFitRulesTest {
     }
 
     @Test
-    void ventsAndCapsAreClampedAndModsFollowTheirHullFamily() {
+    void ventsAndCapsAreClamped() {
         assertEquals(0, CoopSandboxFitRules.clampVents(-4));
         assertEquals(CoopSandboxFitRules.MAX_VENTS, CoopSandboxFitRules.clampVents(99_999));
         assertEquals(7, CoopSandboxFitRules.clampCaps(7));
-        assertTrue(new CoopSandboxFitRules.Mod("m", "M", false, false, false, 5)
-                .selectable(false));
-        assertFalse(new CoopSandboxFitRules.Mod("m", "M", false, false, false, 5)
-                .selectable(true));
-        assertTrue(new CoopSandboxFitRules.Mod("d", "D", false, false, true, 0).selectable(true));
-        assertFalse(new CoopSandboxFitRules.Mod("d", "D", false, false, true, 0).selectable(false));
+    }
+
+    @Test
+    void ordinaryModsAreOfferedOnEveryHullDModsOnlyOnADHull() {
+        CoopSandboxFitRules.Mod normal = new CoopSandboxFitRules.Mod("m", "M", false, false,
+                false, 5);
+        assertTrue(normal.selectable(false));
+        assertTrue(normal.selectable(true));
+        assertTrue(normal.selectable(false, false, true));
+        CoopSandboxFitRules.Mod dmod = new CoopSandboxFitRules.Mod("d", "D", false, false, true, 0);
+        assertTrue(dmod.selectable(true));
+        assertFalse(dmod.selectable(false));
         assertFalse(new CoopSandboxFitRules.Mod("h", "H", true, false, false, 0).selectable(false));
+    }
+
+    @Test
+    void aDMODAndANoBuildInModCannotBecomeSModsButAnOrdinaryOneCan() {
+        CoopSandboxFitRules.Mod normal = new CoopSandboxFitRules.Mod("m", "M", false, false,
+                false, 5);
+        assertTrue(normal.canSMod());
+        assertTrue(normal.selectable(false, false, true));
+        CoopSandboxFitRules.Mod dmod = new CoopSandboxFitRules.Mod("d", "D", false, false, true, 0);
+        assertFalse(dmod.canSMod());
+        assertFalse(dmod.selectable(true, false, true));
+        CoopSandboxFitRules.Mod noBuildIn = new CoopSandboxFitRules.Mod("n", "N", false, false,
+                false, 5, true, false, false);
+        assertFalse(noBuildIn.canSMod());
+        assertFalse(noBuildIn.selectable(false, false, true));
+        assertTrue(noBuildIn.selectable(false, false, false));
+    }
+
+    @Test
+    void aModTheCampaignRefusesToAddIsNeverOfferedAndCivilianOnlyNeedsACivilianHull() {
+        CoopSandboxFitRules.Mod refused = new CoopSandboxFitRules.Mod("r", "R", false, false,
+                false, 5, false, true, false);
+        assertFalse(refused.selectable(false, false, false));
+        assertFalse(refused.canSMod());
+        CoopSandboxFitRules.Mod civ = new CoopSandboxFitRules.Mod("c", "C", false, false,
+                false, 0, false, false, true);
+        assertTrue(civ.selectable(false, true, false));
+        assertFalse(civ.selectable(false, false, false));
     }
 }

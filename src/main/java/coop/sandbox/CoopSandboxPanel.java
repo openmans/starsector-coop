@@ -61,6 +61,8 @@ public final class CoopSandboxPanel {
         /** Toggle the picked slot's group autofire default. */
         TOGGLE_GROUP_AUTOFIRE,
         TOGGLE_MOD,
+        /** Make an installed hullmod a built-in (S-mod), or take that back. */
+        TOGGLE_SMOD,
         VENTS_MINUS,
         VENTS_PLUS,
         CAPS_MINUS,
@@ -184,7 +186,12 @@ public final class CoopSandboxPanel {
     }
 
     /** One hullmod in the fit screen. */
-    public record ModRow(String modId, String label, boolean on) {
+    public record ModRow(String modId, String label, boolean on, boolean sMod, boolean sModAllowed) {
+
+        /** Kept for callers that only know the plain install state. */
+        public ModRow(String modId, String label, boolean on) {
+            this(modId, label, on, false, false);
+        }
 
         public ModRow {
             modId = modId == null ? "" : modId.trim();
@@ -692,6 +699,12 @@ public final class CoopSandboxPanel {
                 }
                 return Action.NONE;
             }
+            case TOGGLE_SMOD -> {
+                if (!action.text().isEmpty()) {
+                    draft = draft.withSMod(action.text(), !draft.hasSMod(action.text()));
+                }
+                return Action.NONE;
+            }
             case VENTS_MINUS -> {
                 draft = draft.withVents(draft.vents() - 1);
                 return Action.NONE;
@@ -986,6 +999,19 @@ public final class CoopSandboxPanel {
         for (ModRow mod : view.mods()) {
             out.add(Spec.toggle((mod.on() ? "[X] " : "[ ] ") + mod.label(),
                     new Action(Act.TOGGLE_MOD, 0L, 0, mod.modId()), mod.on()));
+        }
+        out.add(Spec.header("S-mods (built-in)"));
+        boolean anySMod = false;
+        for (ModRow mod : view.mods()) {
+            if (!mod.sModAllowed() || (!mod.on() && !mod.sMod())) {
+                continue;
+            }
+            anySMod = true;
+            out.add(Spec.toggle((mod.sMod() ? "[X] S: " : "[ ] S: ") + mod.label(),
+                    new Action(Act.TOGGLE_SMOD, 0L, 0, mod.modId()), mod.sMod()));
+        }
+        if (!anySMod) {
+            out.add(Spec.disabled("(install a hullmod to build it in)"));
         }
         out.add(Spec.header("Fighter wings (" + view.bays().size() + ")"));
         if (view.bays().isEmpty()) {
