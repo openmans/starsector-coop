@@ -8,6 +8,8 @@ import com.fs.starfarer.api.combat.ShipHullSpecAPI;
 import com.fs.starfarer.api.combat.ShipVariantAPI;
 import com.fs.starfarer.api.loading.HullModSpecAPI;
 import com.fs.starfarer.api.loading.VariantSource;
+import com.fs.starfarer.api.loading.WeaponGroupSpec;
+import com.fs.starfarer.api.loading.WeaponGroupType;
 import com.fs.starfarer.api.loading.WeaponSlotAPI;
 import com.fs.starfarer.api.loading.WeaponSpecAPI;
 import coop.util.CoopLog;
@@ -292,7 +294,7 @@ public final class CoopSandboxCatalog {
             }
             variant.setNumFluxVents(value.vents());
             variant.setNumFluxCapacitors(value.caps());
-            variant.autoGenerateWeaponGroups();
+            applyWeaponGroups(variant, value);
             return variant;
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopSandboxCatalog.class,
@@ -321,9 +323,98 @@ public final class CoopSandboxCatalog {
             List<String> sMods = variant.getSMods() == null ? List.of()
                     : new ArrayList<>(variant.getSMods());
             return new CoopSandboxFit(weapons, mods, sMods, variant.getNumFluxVents(),
-                    variant.getNumFluxCapacitors());
+                    variant.getNumFluxCapacitors(), captureWeaponGroups(variant));
         } catch (RuntimeException | LinkageError ex) {
             return CoopSandboxFit.empty();
+        }
+    }
+
+    /**
+     * The variant's firing groups as slot assignments, so opening the dialog on a stock variant keeps
+     * its layout instead of silently flattening it to group 1 on the next refit. Group numbers are
+     * 1-based here because the cockpit keys are.
+     */
+    static List<CoopSandboxFit.Group> captureWeaponGroups(ShipVariantAPI variant) {
+        List<CoopSandboxFit.Group> out = new ArrayList<>();
+        try {
+            List<WeaponGroupSpec> specs = variant == null ? null : variant.getWeaponGroups();
+            if (specs == null) {
+                return out;
+            }
+            for (int index = 0; index < specs.size(); index++) {
+                WeaponGroupSpec spec = specs.get(index);
+                if (spec == null || spec.getSlots() == null) {
+                    continue;
+                }
+                String type = spec.getType() == WeaponGroupType.ALTERNATING
+                        ? CoopSandboxFit.Group.ALTERNATING : CoopSandboxFit.Group.LINKED;
+                for (String slot : spec.getSlots()) {
+                    if (slot != null && !slot.isBlank()) {
+                        out.add(new CoopSandboxFit.Group(slot, index + 1, type,
+                                spec.isAutofireOnByDefault()));
+                    }
+                }
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.info(CoopSandboxCatalog.class,
+                    "Coop sandbox: could not read the variant's weapon groups");
+        }
+        return out;
+    }
+
+    /**
+     * Rebuilds the variant's firing groups from the fit. The plan is dense from group 1 to the
+     * highest group used, empty groups included, so the cockpit's key N always means the dialog's
+     * group N. A variant whose groups the engine refuses falls back to autogeneration rather than
+     * shipping no groups at all.
+     */
+    static void applyWeaponGroups(ShipVariantAPI variant, CoopSandboxFit fit) {
+        if (variant == null) {
+            return;
+        }
+        try {
+            List<String> fitted = new ArrayList<>();
+            if (variant.getFittedWeaponSlots() != null) {
+                for (String slot : variant.getFittedWeaponSlots()) {
+                    if (slot != null && !slot.isBlank()) {
+                        fitted.add(slot);
+                    }
+                }
+            }
+            List<CoopSandboxWeaponGroups.Plan> plan = CoopSandboxWeaponGroups.build(fitted,
+                    fit == null ? List.of() : fit.groups());
+            List<WeaponGroupSpec> live = variant.getWeaponGroups();
+            if (plan.isEmpty() || live == null) {
+                variant.autoGenerateWeaponGroups();
+                return;
+            }
+            live.clear();
+            int nonEmpty = 0;
+            for (CoopSandboxWeaponGroups.Plan group : plan) {
+                WeaponGroupSpec spec = new WeaponGroupSpec(group.alternating()
+                        ? WeaponGroupType.ALTERNATING : WeaponGroupType.LINKED);
+                spec.setAutofireOnByDefault(group.autofire());
+                for (String slot : group.slots()) {
+                    if (variant.getWeaponId(slot) != null) {
+                        spec.addSlot(slot);
+                    }
+                }
+                if (!spec.getSlots().isEmpty()) {
+                    nonEmpty++;
+                }
+                variant.addWeaponGroup(spec);
+            }
+            if (nonEmpty == 0) {
+                live.clear();
+                variant.autoGenerateWeaponGroups();
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopSandboxCatalog.class,
+                    "Coop sandbox: could not apply the fit's weapon groups; autogenerating", ex);
+            try {
+                variant.autoGenerateWeaponGroups();
+            } catch (RuntimeException | LinkageError ignored) {
+            }
         }
     }
 

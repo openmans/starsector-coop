@@ -14488,9 +14488,11 @@ public class CoopNetPump implements EveryFrameScript {
                     String weaponId = sandboxPanel.draftFit().weaponOf(slot.slotId());
                     String weaponName = weaponId.isEmpty() ? ""
                             : sandboxCatalog.weaponName(weaponId);
+                    coop.sandbox.CoopSandboxFit.Group group =
+                            sandboxPanel.draftFit().groupOf(slot.slotId());
                     rows.add(new coop.sandbox.CoopSandboxPanel.SlotRow(slot.slotId(),
                             coop.sandbox.CoopSandboxCatalog.slotLabel(slot), weaponId,
-                            weaponName));
+                            weaponName, group.group(), group.type(), group.autofire()));
                 }
                 sandboxSlots = rows;
                 sandboxSlotsKey = slotKey;

@@ -4,8 +4,10 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 
 /**
  * R11: the fit a sandbox player edits, as data - and the wire form it travels in.
@@ -21,13 +23,24 @@ import java.util.Set;
  * an immutable copy. A fit that came off the wire therefore cannot carry a duplicate slot into
  * {@code ShipVariantAPI.addWeapon}.
  *
- * <p>Wire form is one field, no newlines: {@code W:slot=weapon;...~M:mod,mod~S:smod~V:12~C:34}.
+ * <p>Wire form is one field, no newlines: {@code W:slot=weapon;...~M:mod,mod~S:smod~G:slot=1:L:1~V:12~C:34}.
  * Empty sections are omitted; a missing section is an empty value. {@code ~}, {@code :}, {@code ;},
  * {@code =} and {@code ,} are not legal characters in slot, weapon or hullmod ids, so the encoding
  * needs no escaping inside the fit itself.
+ *
+ * <p><b>Weapon groups are part of the fit.</b> A refit re-creates the hull, so a layout the engine
+ * auto-generated would come back in its default shape; the player's 1-5 layout, linked/alternating
+ * type and autofire default are therefore stored here and rebuilt explicitly by the catalog. A slot
+ * with no assignment is group 1, linked, autofire on - the engine's own default - so an old wire
+ * body without a {@code G} section keeps the behaviour it had.
  */
 public record CoopSandboxFit(List<Fitted> weapons, List<String> hullMods, List<String> sMods,
-                             int vents, int caps) {
+                             int vents, int caps, List<Group> groups) {
+
+    /** The highest weapon group the dialog offers, matching the cockpit's 1-5 keys. */
+    public static final int MAX_GROUP = 5;
+    /** The lowest weapon group; groups are 1-based because that is what the player presses. */
+    public static final int MIN_GROUP = 1;
 
     /** One weapon in one slot. An empty {@code weaponId} means the slot is cleared. */
     public record Fitted(String slotId, String weaponId) {
@@ -40,6 +53,60 @@ public record CoopSandboxFit(List<Fitted> weapons, List<String> hullMods, List<S
         public boolean isFitted() {
             return !slotId.isEmpty() && !weaponId.isEmpty();
         }
+    }
+
+    /**
+     * One slot's weapon-group assignment. The engine stores type and autofire per group, not per
+     * slot; this record repeats them so the wire and the dialog can carry a complete answer for one
+     * slot. Normalisation clamps the group into 1-5 and canonicalises the type, so a malformed body
+     * cannot produce a group the cockpit has no key for.
+     */
+    public record Group(String slotId, int group, String type, boolean autofire) {
+
+        /** Linked fire: one trigger pull fires every weapon in the group. */
+        public static final String LINKED = "LINKED";
+        /** Alternating fire: the group cycles through its weapons. */
+        public static final String ALTERNATING = "ALTERNATING";
+
+        public Group {
+            slotId = slotId == null ? "" : slotId.trim();
+            group = Math.max(MIN_GROUP, Math.min(MAX_GROUP, group));
+            type = canonGroupType(type);
+        }
+
+        public boolean isAlternating() {
+            return ALTERNATING.equals(type);
+        }
+
+        /** True for the engine default: group 1, linked, autofire on. */
+        public boolean isDefault() {
+            return group == MIN_GROUP && LINKED.equals(type) && autofire;
+        }
+    }
+
+    /** A default assignment for a slot: group 1, linked, autofire on. */
+    public static Group defaultGroup(String slotId) {
+        return new Group(slotId, MIN_GROUP, Group.LINKED, true);
+    }
+
+    /** Canonical type: unknown or blank input is {@code LINKED}, never null. */
+    static String canonGroupType(String value) {
+        String text = value == null ? "" : value.trim().toUpperCase(Locale.ROOT);
+        if (text.startsWith("A")) {
+            return Group.ALTERNATING;
+        }
+        return Group.LINKED;
+    }
+
+    /** The 1-5 group number a player presses, clamped so a bad wire value cannot break the HUD. */
+    public static int clampGroup(int value) {
+        return Math.max(MIN_GROUP, Math.min(MAX_GROUP, value));
+    }
+
+    /** Kept for the pre-groups call sites: a fit with no explicit layout. */
+    public CoopSandboxFit(List<Fitted> weapons, List<String> hullMods, List<String> sMods,
+                          int vents, int caps) {
+        this(weapons, hullMods, sMods, vents, caps, List.of());
     }
 
     public CoopSandboxFit {
@@ -60,6 +127,15 @@ public record CoopSandboxFit(List<Fitted> weapons, List<String> hullMods, List<S
         sMods = normaliseIds(sMods);
         vents = CoopSandboxFitRules.clampVents(vents);
         caps = CoopSandboxFitRules.clampCaps(caps);
+        Map<String, Group> groupBySlot = new LinkedHashMap<>();
+        if (groups != null) {
+            for (Group group : groups) {
+                if (group != null && !group.slotId().isEmpty()) {
+                    groupBySlot.put(group.slotId(), group);
+                }
+            }
+        }
+        groups = List.copyOf(groupBySlot.values());
     }
 
     /** A fit with no weapons and no mods, which is the empty hull the picker offers. */
@@ -105,25 +181,123 @@ public record CoopSandboxFit(List<Fitted> weapons, List<String> hullMods, List<S
         for (Map.Entry<String, String> entry : bySlot.entrySet()) {
             next.add(new Fitted(entry.getKey(), entry.getValue()));
         }
-        return new CoopSandboxFit(next, hullMods, sMods, vents, caps);
+        return new CoopSandboxFit(next, hullMods, sMods, vents, caps, groups);
     }
 
     /** The same fit with one hullmod on or off. */
     public CoopSandboxFit withHullMod(String modId, boolean on) {
-        return new CoopSandboxFit(weapons, toggled(hullMods, modId, on), sMods, vents, caps);
+        return new CoopSandboxFit(weapons, toggled(hullMods, modId, on), sMods, vents, caps, groups);
     }
 
     /** The same fit with one S-mod on or off. */
     public CoopSandboxFit withSMod(String modId, boolean on) {
-        return new CoopSandboxFit(weapons, hullMods, toggled(sMods, modId, on), vents, caps);
+        return new CoopSandboxFit(weapons, hullMods, toggled(sMods, modId, on), vents, caps, groups);
     }
 
     public CoopSandboxFit withVents(int value) {
-        return new CoopSandboxFit(weapons, hullMods, sMods, value, caps);
+        return new CoopSandboxFit(weapons, hullMods, sMods, value, caps, groups);
     }
 
     public CoopSandboxFit withCaps(int value) {
-        return new CoopSandboxFit(weapons, hullMods, sMods, vents, value);
+        return new CoopSandboxFit(weapons, hullMods, sMods, vents, value, groups);
+    }
+
+    // ---- weapon groups --------------------------------------------------------------------------
+
+    /** The assignment of one slot, or the group-1 default when the slot was never assigned. */
+    public Group groupOf(String slotId) {
+        String slot = slotId == null ? "" : slotId.trim();
+        if (slot.isEmpty()) {
+            return defaultGroup("");
+        }
+        for (Group group : groups) {
+            if (group.slotId().equals(slot)) {
+                return group;
+            }
+        }
+        return new Group(slot, MIN_GROUP, groupType(MIN_GROUP), groupAutofire(MIN_GROUP));
+    }
+
+    /** The group number of one slot, 1-5. */
+    public int groupNumberOf(String slotId) {
+        return groupOf(slotId).group();
+    }
+
+    /** The type every slot of {@code group} shares; blank groups are linked. */
+    public String groupType(int group) {
+        for (Group value : groups) {
+            if (value.group() == group) {
+                return value.type();
+            }
+        }
+        return Group.LINKED;
+    }
+
+    /** The autofire default of {@code group}; a blank group is autofire-on. */
+    public boolean groupAutofire(int group) {
+        for (Group value : groups) {
+            if (value.group() == group) {
+                return value.autofire();
+            }
+        }
+        return true;
+    }
+
+    /** The group numbers that have an explicit assignment, ascending. */
+    public List<Integer> groupNumbers() {
+        Set<Integer> numbers = new TreeSet<>();
+        for (Group group : groups) {
+            numbers.add(group.group());
+        }
+        return List.copyOf(numbers);
+    }
+
+    /**
+     * Moves one slot to {@code group}. The target group's type and autofire are adopted, because the
+     * engine stores those per group: moving a linked slot into an alternating group must make it
+     * alternate, or the dialog and the battle would disagree.
+     */
+    public CoopSandboxFit withGroup(String slotId, int group) {
+        String slot = slotId == null ? "" : slotId.trim();
+        if (slot.isEmpty()) {
+            return this;
+        }
+        int target = clampGroup(group);
+        return withGroup(new Group(slot, target, groupType(target), groupAutofire(target)));
+    }
+
+    /** The same fit with one slot's full assignment replaced. */
+    public CoopSandboxFit withGroup(Group value) {
+        if (value == null || value.slotId().isEmpty()) {
+            return this;
+        }
+        Map<String, Group> bySlot = new LinkedHashMap<>();
+        for (Group existing : groups) {
+            bySlot.put(existing.slotId(), existing);
+        }
+        for (Map.Entry<String, Group> entry : new ArrayList<>(bySlot.entrySet())) {
+            Group existing = entry.getValue();
+            if (existing.group() == value.group() && !existing.slotId().equals(value.slotId())) {
+                // The engine's group has one type and one autofire flag; keep every slot that is
+                // already in this group consistent with the new answer.
+                bySlot.put(entry.getKey(),
+                        new Group(existing.slotId(), existing.group(), value.type(), value.autofire()));
+            }
+        }
+        bySlot.put(value.slotId(), value);
+        return new CoopSandboxFit(weapons, hullMods, sMods, vents, caps,
+                new ArrayList<>(bySlot.values()));
+    }
+
+    /** The same fit with one slot's group, type and autofire set in one edit. */
+    public CoopSandboxFit withGroup(String slotId, int group, String type, boolean autofire) {
+        return withGroup(new Group(slotId, group, type, autofire));
+    }
+
+    /** Drops the explicit layout: every slot falls back to group 1, linked, autofire on. */
+    public CoopSandboxFit clearGroups() {
+        return groups.isEmpty() ? this
+                : new CoopSandboxFit(weapons, hullMods, sMods, vents, caps, List.of());
     }
 
     public boolean hasHullMod(String modId) {
@@ -200,6 +374,23 @@ public record CoopSandboxFit(List<Fitted> weapons, List<String> hullMods, List<S
             sb.append("S:").append(String.join(",", sMods));
             any = true;
         }
+        if (!groups.isEmpty()) {
+            if (any) {
+                sb.append('~');
+            }
+            sb.append("G:");
+            boolean firstGroup = true;
+            for (Group group : groups) {
+                if (!firstGroup) {
+                    sb.append(';');
+                }
+                sb.append(group.slotId()).append('=').append(group.group()).append(':')
+                        .append(group.isAlternating() ? 'A' : 'L').append(':')
+                        .append(group.autofire() ? '1' : '0');
+                firstGroup = false;
+            }
+            any = true;
+        }
         if (vents > 0) {
             if (any) {
                 sb.append('~');
@@ -224,6 +415,7 @@ public record CoopSandboxFit(List<Fitted> weapons, List<String> hullMods, List<S
         List<Fitted> weapons = new ArrayList<>();
         List<String> mods = new ArrayList<>();
         List<String> sMods = new ArrayList<>();
+        List<Group> groups = new ArrayList<>();
         int vents = 0;
         int caps = 0;
         for (String section : body.split("~")) {
@@ -252,6 +444,23 @@ public record CoopSandboxFit(List<Fitted> weapons, List<String> hullMods, List<S
                 }
                 case "M" -> mods.addAll(splitIds(value));
                 case "S" -> sMods.addAll(splitIds(value));
+                case "G" -> {
+                    for (String entry : value.split(";")) {
+                        int eq = entry.indexOf('=');
+                        if (eq <= 0) {
+                            continue;
+                        }
+                        String slot = entry.substring(0, eq).trim();
+                        String rest = entry.substring(eq + 1).trim();
+                        String[] parts = rest.split(":");
+                        int number = parseInt(parts.length > 0 ? parts[0] : "", 1);
+                        String type = parts.length > 1 ? parts[1] : "L";
+                        boolean autofire = parts.length <= 2 || !"0".equals(parts[2].trim());
+                        if (!slot.isEmpty()) {
+                            groups.add(new Group(slot, number, type, autofire));
+                        }
+                    }
+                }
                 case "V" -> vents = parseInt(value, 0);
                 case "C" -> caps = parseInt(value, 0);
                 default -> {
@@ -259,7 +468,7 @@ public record CoopSandboxFit(List<Fitted> weapons, List<String> hullMods, List<S
                 }
             }
         }
-        return new CoopSandboxFit(weapons, mods, sMods, vents, caps);
+        return new CoopSandboxFit(weapons, mods, sMods, vents, caps, groups);
     }
 
     private static List<String> normaliseIds(List<String> ids) {

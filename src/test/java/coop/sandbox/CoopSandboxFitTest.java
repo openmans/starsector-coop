@@ -71,7 +71,9 @@ class CoopSandboxFitTest {
                 .withHullMod("armoredmount", true)
                 .withSMod("heavyauth", true)
                 .withVents(12)
-                .withCaps(20);
+                .withCaps(20)
+                .withGroup("WS1", 2, CoopSandboxFit.Group.ALTERNATING, false)
+                .withGroup("WS2", 5);
         String encoded = fit.encode();
         assertFalse(encoded.contains("|"));
         assertFalse(encoded.contains("\n"));
@@ -115,5 +117,74 @@ class CoopSandboxFitTest {
         CoopSandboxFit fit = new CoopSandboxFit(List.of(), mods, List.of(), 0, 0);
         mods.add("m2");
         assertEquals(List.of("m1"), fit.hullMods());
+    }
+
+    @Test
+    void aSlotWithNoAssignmentIsGroupOneLinkedAutofireOn() {
+        CoopSandboxFit fit = CoopSandboxFit.empty().withWeapon("WS1", "autocannon");
+        CoopSandboxFit.Group group = fit.groupOf("WS1");
+        assertEquals(1, group.group());
+        assertEquals(CoopSandboxFit.Group.LINKED, group.type());
+        assertTrue(group.autofire());
+        assertTrue(group.isDefault());
+        assertTrue(fit.groups().isEmpty());
+    }
+
+    @Test
+    void movingASlotIntoAGroupAdoptsThatGroupsTypeAndAutofire() {
+        CoopSandboxFit fit = CoopSandboxFit.empty()
+                .withWeapon("WS1", "autocannon")
+                .withWeapon("WS2", "heavymortar")
+                .withGroup("WS2", 3, CoopSandboxFit.Group.ALTERNATING, false)
+                .withGroup("WS1", 3);
+        assertEquals(3, fit.groupNumberOf("WS1"));
+        assertEquals(CoopSandboxFit.Group.ALTERNATING, fit.groupOf("WS1").type());
+        assertFalse(fit.groupOf("WS1").autofire());
+        assertEquals(List.of(3), fit.groupNumbers());
+    }
+
+    @Test
+    void changingTheGroupTypeTouchesEverySlotAlreadyInThatGroup() {
+        CoopSandboxFit fit = CoopSandboxFit.empty()
+                .withGroup("WS1", 2)
+                .withGroup("WS2", 2)
+                .withGroup("WS2", 2, CoopSandboxFit.Group.ALTERNATING, true);
+        assertEquals(CoopSandboxFit.Group.ALTERNATING, fit.groupOf("WS1").type());
+        assertEquals(CoopSandboxFit.Group.ALTERNATING, fit.groupOf("WS2").type());
+        assertEquals(2, fit.groups().size());
+    }
+
+    @Test
+    void groupsAreClampedToOneThroughFiveAndSurviveTheWire() {
+        CoopSandboxFit fit = CoopSandboxFit.empty()
+                .withWeapon("WS1", "autocannon")
+                .withWeapon("WS2", "heavymortar")
+                .withGroup("WS1", 99, "alternating", false)
+                .withGroup("WS2", -4);
+        assertEquals(5, fit.groupNumberOf("WS1"));
+        assertEquals(1, fit.groupNumberOf("WS2"));
+        CoopSandboxFit decoded = CoopSandboxFit.decode(fit.encode());
+        assertEquals(fit, decoded);
+        assertEquals(CoopSandboxFit.Group.ALTERNATING, decoded.groupOf("WS1").type());
+        assertFalse(decoded.groupOf("WS1").autofire());
+    }
+
+    @Test
+    void clearingAWeaponKeepsItsGroupForWhenTheSlotIsFilledAgain() {
+        CoopSandboxFit fit = CoopSandboxFit.empty()
+                .withWeapon("WS1", "autocannon")
+                .withGroup("WS1", 4)
+                .withWeapon("WS1", "");
+        assertEquals(4, fit.groupNumberOf("WS1"));
+        assertFalse(fit.hasWeapon("WS1"));
+        assertTrue(fit.clearGroups().groups().isEmpty());
+    }
+
+    @Test
+    void aWireBodyWithoutAGroupSectionStillReadsAndKeepsTheDefaults() {
+        CoopSandboxFit fit = CoopSandboxFit.decode("W:ws1=gun1~V:3");
+        assertEquals("gun1", fit.weaponOf("ws1"));
+        assertEquals(1, fit.groupNumberOf("ws1"));
+        assertTrue(fit.groupOf("ws1").isDefault());
     }
 }

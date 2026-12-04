@@ -49,6 +49,12 @@ public final class CoopSandboxPanel {
         SELECT_SLOT,
         PICK_WEAPON,
         CLEAR_SLOT,
+        /** Cycle the picked slot's weapon group 1-5. */
+        CYCLE_SLOT_GROUP,
+        /** Flip the picked slot's group between linked and alternating. */
+        CYCLE_GROUP_TYPE,
+        /** Toggle the picked slot's group autofire default. */
+        TOGGLE_GROUP_AUTOFIRE,
         TOGGLE_MOD,
         VENTS_MINUS,
         VENTS_PLUS,
@@ -105,20 +111,35 @@ public final class CoopSandboxPanel {
         }
     }
 
-    /** One weapon slot of the ship being fitted, with its current weapon. */
-    public record SlotRow(String slotId, String label, String weaponId, String weaponName) {
+    /** One weapon slot of the ship being fitted, with its current weapon and firing group. */
+    public record SlotRow(String slotId, String label, String weaponId, String weaponName,
+                          int group, String groupType, boolean autofire) {
+
+        /** Kept for callers that only know the weapon; the slot is group 1, linked, autofire on. */
+        public SlotRow(String slotId, String label, String weaponId, String weaponName) {
+            this(slotId, label, weaponId, weaponName, CoopSandboxFit.MIN_GROUP,
+                    CoopSandboxFit.Group.LINKED, true);
+        }
 
         public SlotRow {
             slotId = slotId == null ? "" : slotId.trim();
             label = label == null ? "" : label.trim();
             weaponId = weaponId == null ? "" : weaponId.trim();
             weaponName = weaponName == null ? "" : weaponName.trim();
+            group = CoopSandboxFit.clampGroup(group);
+            groupType = CoopSandboxFit.canonGroupType(groupType);
+        }
+
+        public boolean isAlternating() {
+            return CoopSandboxFit.Group.ALTERNATING.equals(groupType);
         }
 
         public String rowLabel() {
             String fitted = weaponId.isEmpty()
                     ? "(empty)" : (weaponName.isEmpty() ? weaponId : weaponName);
-            return label + "  ->  " + fitted;
+            String layout = "  [G" + group + (isAlternating() ? " ALT" : "")
+                    + (autofire ? "" : " noAF") + "]";
+            return label + "  ->  " + fitted + layout;
         }
     }
 
@@ -566,6 +587,30 @@ public final class CoopSandboxPanel {
                 screen = Screen.LIST;
                 return Action.NONE;
             }
+            case CYCLE_SLOT_GROUP -> {
+                if (!pickSlot.isEmpty()) {
+                    draft = draft.withGroup(pickSlot, CoopSandboxWeaponGroups.nextGroup(
+                            draft.groupNumberOf(pickSlot)));
+                }
+                return Action.NONE;
+            }
+            case CYCLE_GROUP_TYPE -> {
+                if (!pickSlot.isEmpty()) {
+                    int group = draft.groupNumberOf(pickSlot);
+                    draft = draft.withGroup(pickSlot, group,
+                            CoopSandboxWeaponGroups.nextType(draft.groupType(group)),
+                            draft.groupAutofire(group));
+                }
+                return Action.NONE;
+            }
+            case TOGGLE_GROUP_AUTOFIRE -> {
+                if (!pickSlot.isEmpty()) {
+                    int group = draft.groupNumberOf(pickSlot);
+                    draft = draft.withGroup(pickSlot, group, draft.groupType(group),
+                            !draft.groupAutofire(group));
+                }
+                return Action.NONE;
+            }
             case TOGGLE_MOD -> {
                 if (!action.text().isEmpty()) {
                     draft = draft.withHullMod(action.text(), !draft.hasHullMod(action.text()));
@@ -674,6 +719,15 @@ public final class CoopSandboxPanel {
         switch (spec.action().act()) {
             case VENTS_MINUS, VENTS_PLUS -> draft = draft.withVents(draft.vents() + delta);
             case CAPS_MINUS, CAPS_PLUS -> draft = draft.withCaps(draft.caps() + delta);
+            case SELECT_SLOT -> {
+                // Left/Right on a slot row moves it between firing groups; Enter opens its weapons.
+                String slot = spec.action().text();
+                if (!slot.isEmpty() && delta != 0) {
+                    int next = spec.action().index() + delta;
+                    draft = draft.withGroup(slot, CoopSandboxFit.MIN_GROUP
+                            + Math.floorMod(next, CoopSandboxFit.MAX_GROUP));
+                }
+            }
             default -> {
                 if (tab == Tab.SPAWN) {
                     variantIndex = CoopSandboxVariants.cycle(view.variants(), variantIndex, delta);
@@ -800,6 +854,15 @@ public final class CoopSandboxPanel {
         CoopSandboxShip ship = selectedShip(view);
         if (screen == Screen.WEAPONS) {
             out.add(Spec.header("Weapons for slot " + pickSlot));
+            CoopSandboxFit.Group group = draft.groupOf(pickSlot);
+            out.add(Spec.action("[Group: " + group.group() + " of " + CoopSandboxFit.MAX_GROUP
+                            + "]  (Enter cycles 1-5)",
+                    new Action(Act.CYCLE_SLOT_GROUP, 0L, 0, pickSlot)));
+            out.add(Spec.action("[Type: " + (group.isAlternating() ? "alternating" : "linked")
+                            + "]  (Enter flips)",
+                    new Action(Act.CYCLE_GROUP_TYPE, 0L, 0, pickSlot)));
+            out.add(Spec.action("[Autofire: " + (group.autofire() ? "on" : "off") + "]",
+                    new Action(Act.TOGGLE_GROUP_AUTOFIRE, 0L, 0, pickSlot)));
             out.add(Spec.action("Clear this slot", new Action(Act.CLEAR_SLOT, 0L, 0, pickSlot)));
             if (view.weapons().isEmpty()) {
                 out.add(Spec.disabled("(no compatible weapon)"));
@@ -825,8 +888,9 @@ public final class CoopSandboxPanel {
         }
         for (SlotRow slot : view.slots()) {
             out.add(Spec.action(slot.rowLabel(),
-                    new Action(Act.SELECT_SLOT, 0L, 0, slot.slotId())));
+                    new Action(Act.SELECT_SLOT, 0L, slot.group() - 1, slot.slotId())));
         }
+        out.add(Spec.disabled("Left/Right on a slot moves it between firing groups 1-5"));
         out.add(Spec.header("Hullmods (" + view.mods().size() + ")"));
         if (view.mods().isEmpty()) {
             out.add(Spec.disabled("(none offered for this hull)"));

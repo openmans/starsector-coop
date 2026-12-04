@@ -235,6 +235,59 @@ class CoopSandboxPanelTest {
     }
 
     @Test
+    void theWeaponsScreenCyclesTheSlotsGroupTypeAndAutofire() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        panel.open();
+        CoopSandboxShip ship = new CoopSandboxShip(1L, 11, "wolf", "", "Wolf #1", 0, true, "",
+                "host", 1_000L);
+        panel.beginFit(ship, CoopSandboxFit.empty().withWeapon("WS1", "autocannon"));
+        panel.layout(view(), 1280f, 720f);
+        CoopSandboxPanel.Row slot = row(panel, "WS1");
+        assertNotNull(slot);
+        click(panel, slot);
+        assertEquals(CoopSandboxPanel.Screen.WEAPONS, panel.screen());
+
+        panel.layout(view(), 1280f, 720f);
+        CoopSandboxPanel.Row groupRow = row(panel, "[Group:");
+        assertNotNull(groupRow);
+        click(panel, groupRow);
+        assertEquals(2, panel.draftFit().groupNumberOf("WS1"));
+
+        panel.layout(view(), 1280f, 720f);
+        CoopSandboxPanel.Row typeRow = row(panel, "[Type:");
+        assertNotNull(typeRow);
+        click(panel, typeRow);
+        assertEquals(CoopSandboxFit.Group.ALTERNATING, panel.draftFit().groupOf("WS1").type());
+
+        panel.layout(view(), 1280f, 720f);
+        CoopSandboxPanel.Row autofireRow = row(panel, "[Autofire:");
+        assertNotNull(autofireRow);
+        click(panel, autofireRow);
+        assertFalse(panel.draftFit().groupOf("WS1").autofire());
+    }
+
+    @Test
+    void theSlotRowShowsTheGroupItFiresIn() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        panel.open();
+        CoopSandboxShip ship = new CoopSandboxShip(1L, 11, "wolf", "", "Wolf #1", 0, true, "",
+                "host", 1_000L);
+        panel.beginFit(ship, CoopSandboxFit.empty().withWeapon("WS1", "autocannon")
+                .withGroup("WS1", 3, CoopSandboxFit.Group.ALTERNATING, false));
+        CoopSandboxPanel.View base = view();
+        List<CoopSandboxPanel.SlotRow> slots = List.of(
+                new CoopSandboxPanel.SlotRow("WS1", "WS1 (small ballistic)", "autocannon",
+                        "Autocannon", 3, CoopSandboxFit.Group.ALTERNATING, false));
+        CoopSandboxPanel.View grouped = new CoopSandboxPanel.View(base.hulls(), base.hull(),
+                base.variants(), base.variantId(), base.ships(), base.ship(), base.factions(),
+                slots, base.weapons(), base.mods(), base.vents(), base.caps(), base.status());
+        panel.layout(grouped, 1280f, 720f);
+        CoopSandboxPanel.Row slot = row(panel, "WS1 (small ballistic)");
+        assertNotNull(slot);
+        assertTrue(slot.label().contains("[G3 ALT noAF]"), slot.label());
+    }
+
+    @Test
     void aHullmodRowTogglesInTheDraftAndTheVentRowAdjusts() {
         CoopSandboxPanel panel = new CoopSandboxPanel();
         panel.open();
