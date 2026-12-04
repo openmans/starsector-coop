@@ -570,7 +570,7 @@ campaign already in progress; use the options page for that.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `coop.maxGuests` | `1` | Peer capacity, `1`..`3` (host + up to 3 guests). Values outside the range are clamped with a warning in the log. The options page shows a stepper. |
+| `coop.maxGuests` | `1` | Peer capacity, `1`..`3` (host + up to 3 guests). Values outside the range are clamped with a warning in the log. The desktop launcher's **Connection settings** and the in-game Host tab's **Guests** button set it; the in-game change applies from the next connection, without a restart. |
 | `coop.reconnectGraceSeconds` | `60` | How long a dropped link is held open before the session ends, 0 to 3600. `0` ends it on the first drop. Each side sets its own. |
 | `coop.liveWorldInCombat` | `true` | `true` keeps the shared campaign world running at 1x (fast-forward disabled) while a player is in combat, so partners can trade, travel, or join; `false` pauses the campaign during battles. |
 | `coop.allyJoinRange` | `3000` | Distance in space units (`700`..`10000`) within which a partner in the same star system is offered the live battle join prompt. Does not enlarge the NPC enemy join range. |
@@ -630,7 +630,9 @@ flag checkbox. The Developer tab's checkboxes and spinners reach your settings f
 move them off their default; the General tab's four go in whatever you leave them at.
 `coop.expectedCampaignId` is set by the host's **Campaign** drop-down and by the `cid` part of a
 pasted invite, not by a field you can type into. `coop.password` and `coop.playerName` are Session
-launcher fields. `coop.hud.disable`, `coop.maxGuests` and the session rules have no launcher field at all.
+launcher fields. `coop.maxGuests` is a **Guests** button on the in-game Host tab and **Max guests** in
+the desktop launcher's connection settings. `coop.hud.disable` and the session rules have no launcher
+field at all.
 
 **Start over inside the host's campaign** is the Settings → Developer form of `coop.adoptCampaignId`, and
 it is never remembered between launches: ticking it is one-shot consent for that single launch, and

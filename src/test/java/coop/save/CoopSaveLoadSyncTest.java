@@ -207,6 +207,8 @@ class CoopSaveLoadSyncTest {
         assertNull(reminder.dueText(firstAt + 10L * CoopSessionLoadReminder.REPEAT_MILLIS),
                 "then it stops rather than nagging for the rest of a solo session");
         assertFalse(reminder.armed());
+        assertTrue(reminder.timedOut(),
+                "running out of nudges is a timeout: the guest never loaded");
         assertEquals(CoopSessionLoadReminder.MAX_NUDGES, 3);
     }
 
@@ -221,6 +223,7 @@ class CoopSaveLoadSyncTest {
         reminder.clear();
 
         assertFalse(reminder.armed(), "a cleared reminder cannot fire later");
+        assertFalse(reminder.timedOut(), "a cleared reminder did not time out, it was forgotten");
         assertEquals("", reminder.campaignId());
         assertNull(reminder.dueText(NOW + CoopSessionLoadReminder.DELAY_MILLIS * 10L));
     }

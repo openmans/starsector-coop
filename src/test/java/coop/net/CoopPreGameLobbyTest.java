@@ -287,4 +287,87 @@ class CoopPreGameLobbyTest {
             guestB.stop();
         }
     }
+
+    /**
+     * R2: the title-screen lobby is the session's door, so it must stop at {@code coop.maxGuests}.
+     * The guest that does not fit gets a REJECT naming the reason and the capacity instead of a
+     * socket closed with no byte at all (which read as "host closed the lobby" eight seconds later).
+     */
+    @Test
+    void theLobbyRefusesTheGuestBeyondMaxGuestsWithAReason() throws Exception {
+        String previous = System.getProperty(coop.config.CoopOptionsRegistry.MAX_GUESTS);
+        System.setProperty(coop.config.CoopOptionsRegistry.MAX_GUESTS, "1");
+        CoopPreGameLobby host = new CoopPreGameLobby();
+        CoopPreGameLobby first = new CoopPreGameLobby();
+        CoopPreGameLobby second = new CoopPreGameLobby();
+        try {
+            assertTrue(host.startHost(0, "", "Host", "MN-1111111", "normal", "mixed", 1_000L));
+            assertTrue(first.startGuest("127.0.0.1", host.boundPort(), "", "A", 1_000L));
+            pumpBoth(host, first);
+            assertEquals(2, host.totalCount());
+
+            assertTrue(second.startGuest("127.0.0.1", host.boundPort(), "", "B", 1_000L));
+            pumpBoth(host, second);
+
+            assertEquals(CoopPreGameLobby.State.ERROR, second.state());
+            assertEquals("LOBBY_FULL", second.lastError());
+            assertEquals(1, second.lastErrorLimit(), "the refusal names the capacity it ran into");
+            assertEquals(2, host.totalCount(), "a refused guest never reaches the roster");
+        } finally {
+            host.stop();
+            first.stop();
+            second.stop();
+            restoreMaxGuests(previous);
+        }
+    }
+
+    /**
+     * R2 acceptance: raising {@code coop.maxGuests} takes effect for the next guest without
+     * restarting the host's lobby or the game - the accept path re-reads the value every time.
+     */
+    @Test
+    void raisingMaxGuestsSeatsTheNextGuestWithoutRestartingTheLobby() throws Exception {
+        String previous = System.getProperty(coop.config.CoopOptionsRegistry.MAX_GUESTS);
+        System.setProperty(coop.config.CoopOptionsRegistry.MAX_GUESTS, "1");
+        CoopPreGameLobby host = new CoopPreGameLobby();
+        CoopPreGameLobby first = new CoopPreGameLobby();
+        CoopPreGameLobby second = new CoopPreGameLobby();
+        CoopPreGameLobby third = new CoopPreGameLobby();
+        try {
+            assertTrue(host.startHost(0, "", "Host", "MN-2222222", "normal", "mixed", 1_000L));
+            assertTrue(first.startGuest("127.0.0.1", host.boundPort(), "", "A", 1_000L));
+            pumpBoth(host, first);
+            assertEquals(2, host.totalCount());
+
+            System.setProperty(coop.config.CoopOptionsRegistry.MAX_GUESTS, "2");
+            assertTrue(second.startGuest("127.0.0.1", host.boundPort(), "", "B", 1_000L));
+            pumpBoth(host, second);
+            assertEquals(CoopPreGameLobby.State.IN_LOBBY, second.state(),
+                    "the second guest is seated by the same running lobby");
+            assertEquals(3, host.totalCount());
+
+            System.setProperty(coop.config.CoopOptionsRegistry.MAX_GUESTS, "1");
+            assertTrue(third.startGuest("127.0.0.1", host.boundPort(), "", "C", 1_000L));
+            pumpBoth(host, third);
+            assertEquals("LOBBY_FULL", third.lastError(),
+                    "lowering the limit refuses the next guest, connected ones keep their seats");
+
+            assertEquals(1, host.clientCapacity(),
+                    "the running lobby reads the lowered value on the next accept");
+        } finally {
+            host.stop();
+            first.stop();
+            second.stop();
+            third.stop();
+            restoreMaxGuests(previous);
+        }
+    }
+
+    private static void restoreMaxGuests(String previous) {
+        if (previous == null) {
+            System.clearProperty(coop.config.CoopOptionsRegistry.MAX_GUESTS);
+        } else {
+            System.setProperty(coop.config.CoopOptionsRegistry.MAX_GUESTS, previous);
+        }
+    }
 }

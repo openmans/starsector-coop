@@ -64,6 +64,7 @@ public final class CoopTitleScreenOverlay {
     private static final String ID_SIZE = "coop.host.size";
     private static final String ID_AGE = "coop.host.age";
     private static final String ID_UPNP = "coop.host.upnp";
+    private static final String ID_GUESTS = "coop.host.guests";
     private static final String ID_APPLY_HOST = "coop.host.apply";
     private static final String ID_COPY_INVITE = "coop.host.copy";
     private static final String ID_PASTE_INVITE = "coop.join.paste";
@@ -344,7 +345,7 @@ public final class CoopTitleScreenOverlay {
         badge.setAlignment(Alignment.RMID);
         place(badge, CoopUiLayout.dockStatus(), DOCK_H);
 
-        String nick = session.playerName().isEmpty() ? t("User", "Игрок") : session.playerName();
+        String nick = session.lobbyName();
         LabelAPI player = ui.addPara(t("Player: ", "Игрок: ") + nick, CoopUiTheme.TEXT, 0f);
         place(player, CoopUiLayout.dockInfo(0), DOCK_H);
 
@@ -827,6 +828,11 @@ public final class CoopTitleScreenOverlay {
         ageBtn.setEnabled(!inCampaign);
         ghostButton(ui, "UPnP: " + (s.portMappingAuto() ? t("auto", "авто") : t("off", "выкл")),
                 ID_UPNP, CoopUiLayout.legend(2), MODAL_H, false);
+        // R2: the session's guest capacity, beside the other launch-level knobs. It is deliberately
+        // live in a campaign too: the number is read when the next session starts and by the
+        // title-screen lobby on every accept, so a change here needs no restart.
+        ghostButton(ui, t("Guests: ", "Гости: ") + s.guestSlots(), ID_GUESTS,
+                CoopUiLayout.legend(3), MODAL_H, false);
     }
 
     private static void buildJoinBody(TooltipMakerAPI ui, CoopInGameLauncherSession s, int row) {
@@ -955,6 +961,10 @@ public final class CoopTitleScreenOverlay {
             }
             case ID_UPNP -> {
                 s.togglePortMapping();
+                return true;
+            }
+            case ID_GUESTS -> {
+                s.cycleGuestSlots();
                 return true;
             }
             case ID_COPY_INVITE -> {

@@ -44,6 +44,12 @@ public final class CoopLauncherConfig {
     public static final String PASSWORD = CoopOptionsRegistry.PASSWORD;
     public static final String NEW_GAME_SEED = CoopOptionsRegistry.NEW_GAME_SEED;
     public static final String PORT_MAPPING = CoopOptionsRegistry.PORT_MAPPING;
+    /**
+     * Guest slots for the next session ({@code coop.maxGuests}, 1..3). Registry tier POLICY, but the
+     * launcher writes it like any other launch key: the capacity is fixed when the host's socket
+     * opens, and this window is the last chance to set it before that happens.
+     */
+    public static final String MAX_GUESTS = CoopOptionsRegistry.MAX_GUESTS;
     public static final String RECONNECT_GRACE_SECONDS = CoopOptionsRegistry.RECONNECT_GRACE_SECONDS;
     public static final String HUD_CORNER = CoopOptionsRegistry.HUD_CORNER;
     public static final String MARK_KEY = CoopOptionsRegistry.MARK_KEY;
@@ -80,6 +86,7 @@ public final class CoopLauncherConfig {
             PASSWORD,
             NEW_GAME_SEED,
             PORT_MAPPING,
+            MAX_GUESTS,
             RECONNECT_GRACE_SECONDS,
             HUD_CORNER,
             MARK_KEY,

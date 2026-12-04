@@ -31,6 +31,8 @@ public final class CoopInGameLauncherSession {
     }
 
     public static final int DEFAULT_PORT = 7777;
+    /** The lobby name when none is configured; the same word on the host and the guest. */
+    public static final String DEFAULT_PLAYER_NAME = "User";
     private static final String[] SECTOR_SIZES = { "normal", "small" };
     private static final String[] STAR_AGES = { "mixed", "young", "average", "old" };
 
@@ -61,6 +63,8 @@ public final class CoopInGameLauncherSession {
     private String hostPort = String.valueOf(DEFAULT_PORT);
     private String hostPassword = "";
     private String hostSeed = "";
+    /** Guest slots this launch will host, 1..3 ({@code coop.maxGuests}); applied on the next connect. */
+    private int guestSlots = 1;
     private boolean portMappingAuto = true;
     private String sectorSize = "normal";
     private String sectorAge = "mixed";
@@ -173,6 +177,7 @@ public final class CoopInGameLauncherSession {
             if (age != null && !age.trim().isEmpty()) {
                 sectorAge = normalizeAge(age);
             }
+            guestSlots = clampGuestSlots(store.string(CoopOptionsRegistry.MAX_GUESTS));
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopInGameLauncherSession.class, "Could not sync in-game launcher state", ex);
         }
@@ -216,6 +221,67 @@ public final class CoopInGameLauncherSession {
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    /**
+     * The name the title-screen lobby announces: {@code coop.playerName} (or the nickname typed in
+     * the field), else {@value #DEFAULT_PLAYER_NAME}. Host and guest resolve it the same way, so an
+     * empty field shows the same word on both sides instead of "Host" on one and "Guest" on the
+     * other.
+     */
+    public String lobbyName() {
+        return playerName == null || playerName.trim().isEmpty() ? DEFAULT_PLAYER_NAME : playerName.trim();
+    }
+
+    /** Guest slots this host will allow, 1..3. */
+    public int guestSlots() {
+        return guestSlots;
+    }
+
+    /** Steps 1 -> 2 -> 3 -> 1. The change applies from the next connection, with no game restart. */
+    public void cycleGuestSlots() {
+        setGuestSlots(guestSlots >= CoopNetStartupConfig.MAX_GUESTS_CAP ? 1 : guestSlots + 1);
+    }
+
+    /**
+     * Sets the host's peer capacity for the next connection.
+     *
+     * <p>Two readers have to see the new number without a restart: {@code CoopNetService} sizes its
+     * peer table when a session starts ({@code maxGuests} is read there, not in the constructor), and
+     * {@code CoopPreGameLobby} re-reads it on every accept while it is hosting. Both go through
+     * {@link CoopOptionsStore#system()}, whose {@code -D} layer is live, so writing the property is
+     * what makes "3 guests, no restart" true even while a title-screen lobby is already open. The
+     * file write keeps the choice for the next launch; it is best-effort because a headless test (or
+     * a locked saves folder) has nowhere to write.
+     */
+    public void setGuestSlots(int slots) {
+        setGuestSlots(slots, CoopOptionsStore.system());
+    }
+
+    /** As above against an explicit store; the tests pass an in-memory one. */
+    void setGuestSlots(int slots, CoopOptionsStore store) {
+        guestSlots = clampGuestSlots(String.valueOf(slots));
+        System.setProperty(CoopOptionsRegistry.MAX_GUESTS, String.valueOf(guestSlots));
+        try {
+            if (store != null && store.writeSessionLaunchSettings(
+                    Map.of(CoopOptionsRegistry.MAX_GUESTS, String.valueOf(guestSlots)))) {
+                store.reload();
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopInGameLauncherSession.class,
+                    "Could not save coop.maxGuests; it applies to this process only", ex);
+        }
+    }
+
+    /** {@code "1".."3"}, anything else 1, clamped to the Phase 27 cap. */
+    static int clampGuestSlots(String raw) {
+        int parsed;
+        try {
+            parsed = Integer.parseInt(raw == null ? "" : raw.trim());
+        } catch (NumberFormatException ex) {
+            return 1;
+        }
+        return Math.max(1, Math.min(CoopNetStartupConfig.MAX_GUESTS_CAP, parsed));
     }
 
     private static void applyRuntimeSeedSafe(String seed) {
@@ -402,6 +468,7 @@ public final class CoopInGameLauncherSession {
         values.put(CoopOptionsRegistry.SECTOR_SIZE, sectorSize);
         values.put(CoopOptionsRegistry.SECTOR_AGE, sectorAge);
         values.put(CoopOptionsRegistry.EXPECTED_CAMPAIGN_ID, null);
+        values.put(CoopOptionsRegistry.MAX_GUESTS, String.valueOf(guestSlots));
 
         clearConflictingSystemProperties();
         if (store != null) {
@@ -495,7 +562,7 @@ public final class CoopInGameLauncherSession {
             return false;
         }
         int port = parsePort(hostPort);
-        String name = playerName.isEmpty() ? tr("Host", "Хост") : playerName;
+        String name = lobbyName();
         boolean started = preGameLobby.startHost(port, hostPassword, name,
                 hostSeed, sectorSize, sectorAge, System.currentTimeMillis());
         if (!started) {
@@ -532,7 +599,7 @@ public final class CoopInGameLauncherSession {
         }
         String host = trim(guestHost);
         int port = parsePort(guestPort);
-        String name = playerName.isEmpty() ? tr("Guest", "Гость") : playerName;
+        String name = lobbyName();
         lastSyncedGuestLobbySeed = guestSeed;
         // A nickname typed here is not the name the previous session stored in the host's vault; the
         // character name from this install's own save index is, so it must be set before startGuest
@@ -607,6 +674,15 @@ public final class CoopInGameLauncherSession {
             if ("WRONG_PASSWORD".equals(err)) {
                 setStatus(tr("Wrong lobby password! Check password and try again.",
                         "Неверный пароль лобби! Проверьте пароль и попробуйте снова."),
+                        new Color(255, 120, 110));
+            } else if ("LOBBY_FULL".equals(err)) {
+                int slots = preGameLobby.lastErrorLimit();
+                String seats = slots > 0 ? String.valueOf(slots) : "?";
+                setStatus(tr("The host's lobby is full (" + seats + " guest"
+                                + ("1".equals(seats) ? "" : "s") + " allowed). Ask the host to raise"
+                                + " \"Guests\" or wait for a free slot.",
+                        "Лобби хоста заполнено (гостевых мест: " + seats + "). Попросите хоста увеличить"
+                                + " «Гости» или дождитесь свободного места."),
                         new Color(255, 120, 110));
             } else if (lower.contains("refused")) {
                 setStatus(tr("Could not connect: host lobby is not open (" + savedJoinTargetLabel() + ").",

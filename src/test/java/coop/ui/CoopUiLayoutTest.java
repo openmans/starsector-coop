@@ -185,13 +185,15 @@ class CoopUiLayoutTest {
     }
 
     @Test
-    void legendIsThreeSmallGhostButtonsInOneRowUnderTheSeedField() {
+    void legendIsFourSmallGhostButtonsInOneRowUnderTheSeedField() {
         CoopUiLayout.Rect first = CoopUiLayout.legend(0);
         CoopUiLayout.Rect second = CoopUiLayout.legend(1);
         CoopUiLayout.Rect third = CoopUiLayout.legend(2);
+        CoopUiLayout.Rect fourth = CoopUiLayout.legend(3);
         assertTrue(second.x() > first.right());
         assertTrue(third.x() > second.right());
-        assertTrue(third.right() < PX + INNER_W);
+        assertTrue(fourth.x() > third.right());
+        assertTrue(fourth.right() < PX + INNER_W, "the Guests stepper fits the inner width");
         assertEquals(CoopUiTheme.LEGEND_H, first.h(), 0.01f);
         assertTrue(first.top() < CoopUiLayout.row(3, true).field().y());
         assertTrue(first.y() > CoopUiLayout.statusBand().top());
@@ -249,7 +251,7 @@ class CoopUiLayoutTest {
             if (row.hasHelper()) {
                 widgets.add(row.helper());
             }
-            if (i < 3) {
+            if (i < 4) {
                 widgets.add(CoopUiLayout.legend(i));
             }
             widgets.add(CoopUiLayout.statusLine(Math.min(i, 2)));

@@ -41,11 +41,23 @@ public final class CoopPreGameLobby {
     /** Tests drive the lobby with more guests than a real session holds; -1 means "ask the setting". */
     private int clientLimitOverride = -1;
 
+    /**
+     * The reason a guest receives when the lobby is already at {@code coop.maxGuests}. Sent on the
+     * same {@code REJECT} line the password gate uses, so an old guest build still ends in
+     * {@code ERROR} instead of hanging, and a current one can say why in words.
+     */
+    public static final String REJECT_LOBBY_FULL = "lobby_full";
+
     void forceClientLimitForTests(int limit) {
         clientLimitOverride = limit;
     }
 
-    private int clientLimit() {
+    /** The guest slots this lobby currently allows; the UI shows it beside the start button. */
+    public int clientCapacity() {
+        return clientLimit();
+    }
+
+    int clientLimit() {
         if (clientLimitOverride > 0) {
             return clientLimitOverride;
         }
@@ -132,6 +144,8 @@ public final class CoopPreGameLobby {
     private String worldSize = "normal";
     private String worldAge = "mixed";
     private final List<PeerLink> clients = new ArrayList<>();
+    /** Connections refused for lack of a slot, kept briefly so the REJECT is not lost to a RST. */
+    private final List<PeerLink> refused = new ArrayList<>();
 
     // Guest state
     private PeerLink serverLink;
@@ -144,6 +158,8 @@ public final class CoopPreGameLobby {
     private boolean launchTriggered;
     private boolean useSharedSaveOnStart;
     private String lastError = "";
+    /** How many guest slots the host's lobby had when it refused this connection; 0 = not refused. */
+    private int lastErrorLimit;
     private long revision;
 
     // Host save transfer timing
@@ -178,6 +194,8 @@ public final class CoopPreGameLobby {
     public String worldSize() { return worldSize; }
     public String worldAge() { return worldAge; }
     public String lastError() { return lastError; }
+    /** Guest slots the refusing host had, when {@link #lastError()} is {@code LOBBY_FULL}; else 0. */
+    public int lastErrorLimit() { return lastErrorLimit; }
     public long revision() { return revision; }
     public List<Member> members() { return members; }
 
@@ -239,6 +257,7 @@ public final class CoopPreGameLobby {
         this.worldAge = sectorAge == null || sectorAge.isBlank() ? "mixed" : sectorAge.trim();
         this.launchTriggered = false;
         this.lastError = "";
+        this.lastErrorLimit = 0;
 
         try {
             ServerSocketChannel ssc = ServerSocketChannel.open();
@@ -288,6 +307,7 @@ public final class CoopPreGameLobby {
         this.localReady = false;
         this.launchTriggered = false;
         this.lastError = "";
+        this.lastErrorLimit = 0;
         this.boundPort = port;
         this.members = List.of(new Member("local", this.localName, false, false));
 
@@ -545,7 +565,7 @@ public final class CoopPreGameLobby {
                         break;
                     }
                     if (clients.size() >= clientLimit()) {
-                        closeQuietly(accepted);
+                        rejectLobbyFull(accepted, now);
                         continue;
                     }
                     accepted.configureBlocking(false);
@@ -560,6 +580,7 @@ public final class CoopPreGameLobby {
         }
 
         boolean changed = false;
+        tickRefused(now);
         boolean sendPing = now >= nextPingAt;
         if (sendPing) {
             nextPingAt = now + PING_INTERVAL_MS;
@@ -648,6 +669,56 @@ public final class CoopPreGameLobby {
             if ((authedCount == 0 || ackedCount >= authedCount)
                     || (saveTransferStartedAt > 0L && now - saveTransferStartedAt > SAVE_TRANSFER_TIMEOUT_MS)) {
                 triggerHostStartInternal(true);
+            }
+        }
+    }
+
+    /**
+     * Refuses one freshly accepted connection because every slot {@code coop.maxGuests} allows is
+     * taken, and says so on the wire before closing. The old behaviour closed the socket with no
+     * byte: the guest sat in {@code CONNECTING} until its eight-second connect timeout and then
+     * reported "Host closed the lobby", which reads like a crash rather than a full room.
+     *
+     * <p>The refusal is not written-and-closed in one go. The guest has already sent its
+     * {@code HELLO}, and closing a socket with unread data queued makes Windows answer with RST,
+     * which can throw away the REJECT that was just written - the guest then sees exactly the
+     * "Host closed the lobby" this is meant to replace. So the connection is kept in
+     * {@link #refused} for the same 300 ms grace the password gate gives its own REJECT, with every
+     * tick draining the inbound bytes it will never read and re-flushing the line.
+     */
+    private void rejectLobbyFull(SocketChannel accepted, long now) {
+        PeerLink link = new PeerLink("refused", accepted, now);
+        try {
+            accepted.configureBlocking(false);
+            accepted.setOption(StandardSocketOptions.TCP_NODELAY, true);
+            JSONObject rej = new JSONObject();
+            putQuiet(rej, "t", "REJECT");
+            putQuiet(rej, "reason", REJECT_LOBBY_FULL);
+            putQuiet(rej, "limit", clientLimit());
+            enqueue(link, rej);
+            flush(link);
+            link.closingAt = now + 300L;
+            refused.add(link);
+        } catch (Exception ignored) {
+            closeQuietly(accepted);
+        }
+    }
+
+    /** Drains and closes the connections from {@link #rejectLobbyFull}. */
+    private void tickRefused(long now) {
+        if (refused.isEmpty()) {
+            return;
+        }
+        Iterator<PeerLink> it = refused.iterator();
+        while (it.hasNext()) {
+            PeerLink link = it.next();
+            // Read whatever the guest sent (its HELLO) so the eventual close is not a RST, then
+            // make sure the refusal is on the wire.
+            readLines(link, now);
+            flush(link);
+            if (now >= link.closingAt) {
+                closeQuietly(link.channel);
+                it.remove();
             }
         }
     }
@@ -940,7 +1011,12 @@ public final class CoopPreGameLobby {
                 }
                 case "REJECT" -> {
                     String reason = msg.optString("reason", "rejected");
-                    failGuest("wrong_password".equals(reason) ? "WRONG_PASSWORD" : reason);
+                    if (REJECT_LOBBY_FULL.equals(reason)) {
+                        lastErrorLimit = msg.optInt("limit", 0);
+                        failGuest("LOBBY_FULL");
+                    } else {
+                        failGuest("wrong_password".equals(reason) ? "WRONG_PASSWORD" : reason);
+                    }
                 }
                 case "PING" -> {
                     JSONObject pong = new JSONObject();
@@ -1035,6 +1111,10 @@ public final class CoopPreGameLobby {
             closeQuietly(link.channel);
         }
         clients.clear();
+        for (PeerLink link : refused) {
+            closeQuietly(link.channel);
+        }
+        refused.clear();
         if (serverLink != null) {
             closeQuietly(serverLink.channel);
             serverLink = null;
