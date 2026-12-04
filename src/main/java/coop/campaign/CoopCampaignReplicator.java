@@ -64,6 +64,7 @@ import com.fs.starfarer.api.campaign.comm.IntelManagerAPI;
 import com.fs.starfarer.api.campaign.econ.Industry;
 import coop.colony.CoopColonyDiff;
 import coop.colony.CoopColonyGovernance;
+import coop.combat.CoopBattleResult;
 import coop.colony.CoopColonyIncome;
 import coop.colony.CoopColonyLedger;
 import coop.colony.CoopColonyLog;
@@ -291,6 +292,8 @@ public final class CoopCampaignReplicator
             new CoopStorageUnlockSync(CoopStorageUnlockSync.liveEngine());
     private final CoopCommissionSync commissionSync =
             new CoopCommissionSync(CoopCommissionSync.liveEngine());
+    /** Host-only: stipend and battle bounties the guest's own engines never pay (task R3). */
+    private final CoopCommissionRewardSync commissionRewards;
     private final CoopMarketSnapshotChunker.Assembler marketSnapshotAssembler =
             new CoopMarketSnapshotChunker.Assembler();
     private long nextMarketChunkTransferId = 1L;
@@ -466,6 +469,8 @@ public final class CoopCampaignReplicator
         this.service = Objects.requireNonNull(service, "service");
         this.session = Objects.requireNonNull(session, "session");
         this.clock = Objects.requireNonNull(clock, "clock");
+        this.commissionRewards = new CoopCommissionRewardSync(
+                new CoopCommissionRewardSync.LiveWorld(), this::sendCommissionGrant);
         this.encounterOrbitSweep = new CoopEncounterOrbitSweep(service, session);
         // Learning a mapping is the moment everything that was waiting on this base can proceed.
         marketIds.setListener(this::onMarketIdMapped);
@@ -690,6 +695,7 @@ public final class CoopCampaignReplicator
         // No-op unless this engine is the one that mirrored it.
         commissionSync.clearMirrored();
         commissionSync.reset();
+        commissionRewards.reset();
         lastBarPoolPollMillis = 0L;
         barPoolCapture.reset();
         barPoolInjector.reset();
@@ -5192,6 +5198,7 @@ public final class CoopCampaignReplicator
                     "Coop colony month ended at break-even across " + totals.colonyCount() + " colonies");
         }
         if (isHost()) {
+            commissionRewards.onMonthEnd(session.sessionId(), totals.reportTimestamp());
             send(CoopMessages.colonyIncome(session.sessionId(), service.nextSeq(), now(),
                     totals.net(), totals.colonyCount()));
         } else {
@@ -8482,6 +8489,28 @@ public final class CoopCampaignReplicator
         creditTransfer = new CoopCreditTransfer(engine, new GrantLink());
         CoopCreditTransfer.install(creditTransfer);
         return creditTransfer;
+    }
+
+    /**
+     * Host: settle the commission bounty the guest's battle would have earned, before the battle
+     * reconciler despawns the host fleets it has to read (task R3). Safe to call on a re-delivered
+     * {@code BATTLE_RESULT}: {@link CoopCommissionRewardSync} deduplicates by battle id and the
+     * deterministic ledger id makes even a post-exception retry a no-op at the receiver.
+     */
+    public void onGuestBattleResultForCommission(CoopBattleResult result, String guestPlayerId) {
+        if (!isHost() || !isActive()) {
+            return;
+        }
+        commissionRewards.onGuestBattleResult(session.sessionId(), guestPlayerId, result);
+    }
+
+    /** The grant seam for {@link CoopCommissionRewardSync}: reliable, no local debit. */
+    private void sendCommissionGrant(String ledgerId, int amount, String reason) {
+        if (!isHost() || !isActive()) {
+            throw new IllegalStateException("commission grant outside an active host session");
+        }
+        send(CoopMessages.creditsGrant(session.sessionId(), service.nextSeq(), now(),
+                ledgerId, amount, reason));
     }
 
     /**

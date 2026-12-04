@@ -10604,9 +10604,6 @@ class CoopNetPumpTest {
             tagged.add(record.hostId());
         }
 
-        @Override public void despawn(CoopSlipstreamRecord.Despawn record) {
-        }
-
         @Override public void remove(String id) {
             removed.add(id);
             tagged.remove(id);

@@ -281,49 +281,6 @@ public record CoopSlipstreamRecord(int version, String hostId, Kind kind, Params
         }
     }
 
-    /** Only the fields changed by vanilla despawn(), without resending immutable geometry. */
-    public record Despawn(String hostId, float[] noise, float delay, float days, float elapsed) {
-        public Despawn {
-            hostId = checkedString(hostId, "hostId", MAX_ID_LENGTH, false);
-            noise = checkedNoise(noise, "despawnNoise");
-            finite(delay, "despawnDelay");
-            nonnegative(days, "despawnDays");
-            nonnegative(elapsed, "despawnElapsed");
-        }
-
-        @Override public float[] noise() { return noise == null ? null : noise.clone(); }
-
-        @Override public boolean equals(Object other) {
-            if (this == other) return true;
-            if (!(other instanceof Despawn d)) return false;
-            return hostId.equals(d.hostId) && Arrays.equals(noise, d.noise)
-                    && Float.compare(delay, d.delay) == 0 && Float.compare(days, d.days) == 0
-                    && Float.compare(elapsed, d.elapsed) == 0;
-        }
-
-        @Override public int hashCode() {
-            return 31 * Objects.hash(hostId, delay, days, elapsed) + Arrays.hashCode(noise);
-        }
-
-        public String encode() {
-            Writer w = new Writer();
-            w.add(VERSION); w.add(hostId); w.noise(noise);
-            w.add(delay); w.add(days); w.add(elapsed);
-            return w.finish();
-        }
-
-        public static Despawn decode(String encoded) {
-            Reader r = new Reader(encoded);
-            int version = r.integer();
-            if (version != VERSION) {
-                throw new IllegalArgumentException("Unsupported slipstream version: " + version);
-            }
-            Despawn result = new Despawn(r.next(), r.noise(), r.number(), r.number(), r.number());
-            r.end();
-            return result;
-        }
-    }
-
     public String encode() {
         Writer w = new Writer();
         w.add(version); w.add(hostId); w.add(kind.name());

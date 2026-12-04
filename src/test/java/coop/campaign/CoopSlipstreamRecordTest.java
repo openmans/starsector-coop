@@ -1,6 +1,5 @@
 package coop.campaign;
 
-import coop.campaign.CoopSlipstreamRecord.Despawn;
 import coop.campaign.CoopSlipstreamRecord.Fade;
 import coop.campaign.CoopSlipstreamRecord.Fader;
 import coop.campaign.CoopSlipstreamRecord.FaderState;
@@ -179,17 +178,15 @@ class CoopSlipstreamRecordTest {
         String id = " id|\\\n\r\"\n";
         String manifest = CoopSlipstreamRecord.encodeIds(List.of(id, "another"));
         String stream = surge(id, 3, 32).encode();
-        String despawn = new Despawn(id, noise(32), 1.5f, 0.2f, 0f).encode();
         List<CoopMessages.Message> messages = List.of(
                 CoopMessages.streamSet("session", 1L, 23L, manifest),
                 CoopMessages.streamAdd("session", 2L, 23L, stream),
-                CoopMessages.streamDespawn("session", 3L, 23L, despawn),
-                CoopMessages.streamRemove("session", 4L, 23L, id));
+                CoopMessages.streamRemove("session", 3L, 23L, id));
         List<CoopMessages.Type> types = List.of(CoopMessages.Type.STREAM_SET,
-                CoopMessages.Type.STREAM_ADD, CoopMessages.Type.STREAM_DESPAWN,
+                CoopMessages.Type.STREAM_ADD,
                 CoopMessages.Type.STREAM_REMOVE);
-        List<String> keys = List.of("streams", "stream", "stream", "streamId");
-        List<String> values = List.of(manifest, stream, despawn, id);
+        List<String> keys = List.of("streams", "stream", "streamId");
+        List<String> values = List.of(manifest, stream, id);
         for (int i = 0; i < messages.size(); i++) {
             CoopMessages.Message decoded = CoopMessages.decode(CoopMessages.encode(messages.get(i)));
             assertEquals(types.get(i), decoded.type());
@@ -411,40 +408,6 @@ class CoopSlipstreamRecordTest {
                 () -> CoopSlipstreamRecord.decodeSet(a.encode() + "\nmalformed"));
         assertThrows(IllegalArgumentException.class,
                 () -> CoopSlipstreamRecord.decodeSet(a.encode() + "\n"));
-    }
-
-    @Test
-    void despawnRoundTripsOnlyTheChangedFieldsAndDefensivelyCopiesNoise() {
-        float[] source = noise(512);
-        Despawn d = new Despawn("id|\\\n", source, -2.4f, 27f, 1.7f);
-        source[0] = 0.9f;
-        d.noise()[0] = 0.8f;
-        Despawn decoded = Despawn.decode(d.encode());
-        assertEquals(d, decoded);
-        assertEquals(d.hashCode(), decoded.hashCode());
-        assertArrayEquals(noise(512), decoded.noise());
-        assertEquals(new Despawn("expired", null, -1f, 0.2f, 0.3f),
-                Despawn.decode(new Despawn("expired", null, -1f, 0.2f, 0.3f).encode()));
-        assertTrue(d.encode().length() < surge("id", 400, 512).encode().length());
-    }
-
-    @Test
-    void despawnRejectsMalformedTruncatedOversizedAndNonfiniteRecords() {
-        List<String> fields = CoopDelimited.split(new Despawn("id", noise(2), 1.5f, 0.2f, 0f).encode());
-        for (int length = 0; length < fields.size(); length++) {
-            String prefix = join(fields.subList(0, length));
-            assertThrows(IllegalArgumentException.class, () -> Despawn.decode(prefix));
-        }
-        for (int index : List.of(3, 4, 5, 6, 7)) {
-            List<String> changed = new ArrayList<>(fields);
-            changed.set(index, "NaN");
-            assertThrows(IllegalArgumentException.class, () -> Despawn.decode(join(changed)));
-        }
-        fields.set(0, "1");
-        assertThrows(IllegalArgumentException.class, () -> Despawn.decode(join(fields)));
-        fields.set(0, Integer.toString(CoopSlipstreamRecord.VERSION));
-        fields.set(2, "513");
-        assertThrows(IllegalArgumentException.class, () -> Despawn.decode(join(fields)));
     }
 
     private static CoopSlipstreamRecord trail(String id, int segmentCount) {

@@ -54,7 +54,7 @@ class CoopMessageTypePolicyTest {
             CoopMessages.Type.ORBIT_SNAPSHOT, CoopMessages.Type.NPC_FLEET_SET,
             CoopMessages.Type.NPC_FLEET_MOTION, CoopMessages.Type.BASE_SET, CoopMessages.Type.ENC_SET,
             CoopMessages.Type.STREAM_SET, CoopMessages.Type.STREAM_ADD,
-            CoopMessages.Type.STREAM_DESPAWN, CoopMessages.Type.STREAM_REMOVE,
+            CoopMessages.Type.STREAM_REMOVE,
             CoopMessages.Type.WRECK_SET, CoopMessages.Type.WRECK_ADD,
             CoopMessages.Type.WRECK_REMOVE, CoopMessages.Type.WRECK_CONSUME,
             CoopMessages.Type.WRECK_MUTATION, CoopMessages.Type.WRECK_MUTATION_ACK,
@@ -212,7 +212,7 @@ class CoopMessageTypePolicyTest {
             CoopMessages.Type.ORBIT_SNAPSHOT, CoopMessages.Type.NPC_FLEET_SET,
             CoopMessages.Type.NPC_FLEET_MOTION, CoopMessages.Type.BASE_SET, CoopMessages.Type.ENC_SET,
             CoopMessages.Type.STREAM_SET, CoopMessages.Type.STREAM_ADD,
-            CoopMessages.Type.STREAM_DESPAWN, CoopMessages.Type.STREAM_REMOVE,
+            CoopMessages.Type.STREAM_REMOVE,
             CoopMessages.Type.WRECK_SET, CoopMessages.Type.WRECK_ADD,
             CoopMessages.Type.WRECK_REMOVE, CoopMessages.Type.WRECK_CONSUME,
             CoopMessages.Type.WRECK_MUTATION, CoopMessages.Type.WRECK_MUTATION_ACK,
@@ -493,8 +493,8 @@ class CoopMessageTypePolicyTest {
     @Test
     void slipstreamTrafficHasTheBaseSetPolicies() {
         for (CoopMessages.Type type : List.of(CoopMessages.Type.ENC_SET, CoopMessages.Type.STREAM_SET,
-                CoopMessages.Type.STREAM_ADD, CoopMessages.Type.STREAM_DESPAWN,
-                CoopMessages.Type.STREAM_REMOVE, CoopMessages.Type.WRECK_SET,
+                CoopMessages.Type.STREAM_ADD, CoopMessages.Type.STREAM_REMOVE,
+                CoopMessages.Type.WRECK_SET,
                 CoopMessages.Type.WRECK_ADD, CoopMessages.Type.WRECK_REMOVE,
                 CoopMessages.Type.WRECK_CONSUME, CoopMessages.Type.WRECK_MUTATION,
                 CoopMessages.Type.WRECK_MUTATION_ACK)) {

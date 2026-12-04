@@ -186,8 +186,12 @@ class CoopCreditTransferTest {
         transfer.receive("ledger-d", 25, "whatever");
         assertEquals("Received 25 credits.", engine.feed.get(3));
 
+        transfer.receive("ledger-e", 42_000,
+                CoopCreditTransfer.REASON_COMMISSION + ":battle:battle-9");
+        assertEquals("Commission payout: 42,000 credits.", engine.feed.get(4));
+
         assertTrue(engine.feed.stream().noneMatch(line -> line.contains("pirate_9")
-                        || line.contains("internal_id_42")),
+                        || line.contains("internal_id_42") || line.contains("battle-9")),
                 "no wire string may reach the screen: " + engine.feed);
     }
 

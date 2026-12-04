@@ -269,27 +269,6 @@ class CoopSlipstreamWorldTest {
     }
 
     @Test
-    void despawnRestoresOnlyDespawnStateAndMissingIdsAreNoOps() {
-        Fixture f = new Fixture();
-        f.world.upsert(record("host", false, 0));
-        CoopSlipstreamRecord.Despawn despawn = new CoopSlipstreamRecord.Despawn(
-                "host", new float[]{0.3f, 0.9f}, -0.4f, 20f, 5f);
-
-        f.world.despawn(despawn);
-        f.world.despawn(new CoopSlipstreamRecord.Despawn("missing", null, 0f, 0f, 0f));
-
-        CoopSlipstreamRecord.Fade actual = f.world.captureTable().get(0).stream().fade();
-        assertArrayEquals(fade().spawnNoise(), actual.spawnNoise());
-        assertEquals(fade().spawnDays(), actual.spawnDays());
-        assertEquals(fade().spawnElapsed(), actual.spawnElapsed());
-        assertArrayEquals(despawn.noise(), actual.despawnNoise());
-        assertEquals(despawn.delay(), actual.despawnDelay());
-        assertEquals(despawn.days(), actual.despawnDays());
-        assertEquals(despawn.elapsed(), actual.despawnElapsed());
-        assertEquals(1, f.terrains.size());
-    }
-
-    @Test
     void seasonalSweepUsesManagerMembershipAndKeepsTaggedReplicasAndGuestSurges() {
         Fixture f = new Fixture();
         FakeTerrain seasonal = f.nativeStream("local-seasonal");

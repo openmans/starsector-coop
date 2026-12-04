@@ -6204,7 +6204,7 @@ public class CoopNetPump implements EveryFrameScript {
                  // Snapshots. Superseded by the resume's forced rebroadcast when one comes, and the
                  // best available picture of the world when it does not.
                  ORBIT_SNAPSHOT, NPC_FLEET_SET, NPC_FLEET_MOTION, BASE_SET,
-                 STREAM_SET, STREAM_ADD, STREAM_DESPAWN, STREAM_REMOVE, ENC_SET, FLEET_SNAPSHOT,
+                 STREAM_SET, STREAM_ADD, STREAM_REMOVE, ENC_SET, FLEET_SNAPSHOT,
                  WRECK_SET, WRECK_ADD, WRECK_REMOVE, WRECK_CONSUME, WRECK_MUTATION, WRECK_MUTATION_ACK,
                  LIGHT_SET, LIGHT_REQUEST, LIGHT_RESULT,
                  STORM_SET, STORM_GRID,
@@ -7112,7 +7112,7 @@ public class CoopNetPump implements EveryFrameScript {
             case NPC_FLEET_SET -> handleNpcFleetSet(message);
             case BASE_SET -> handleBaseSet(message);
             case BOUNTY_SET -> handleBountySet(message);
-            case STREAM_SET, STREAM_ADD, STREAM_DESPAWN, STREAM_REMOVE -> handleStream(message);
+            case STREAM_SET, STREAM_ADD, STREAM_REMOVE -> handleStream(message);
             case WRECK_SET, WRECK_ADD, WRECK_REMOVE, WRECK_CONSUME, WRECK_MUTATION, WRECK_MUTATION_ACK -> handleWreck(message);
             case ENC_SET -> handleEncounterSet(message);
             case LIGHT_SET, LIGHT_REQUEST, LIGHT_RESULT -> handleLight(message);
@@ -11640,8 +11640,6 @@ public class CoopNetPump implements EveryFrameScript {
                         CoopMessages.requiredPayloadString(message, "streams"));
                 case STREAM_ADD -> slipstreamAuthority.applyAdd(
                         CoopMessages.requiredPayloadString(message, "stream"));
-                case STREAM_DESPAWN -> slipstreamAuthority.applyDespawn(
-                        CoopMessages.requiredPayloadString(message, "stream"));
                 case STREAM_REMOVE -> slipstreamAuthority.applyRemove(
                         CoopMessages.requiredPayloadString(message, "streamId"));
                 default -> throw new IllegalArgumentException("Not a stream message: " + message.type());
@@ -12479,12 +12477,16 @@ public class CoopNetPump implements EveryFrameScript {
                     payload.requiredString("outcome"),
                     (int) payload.requiredLong("engagingFleetSize"),
                     payload.requiredString("body"));
+            String guestId = message.senderId() != null && !message.senderId().isBlank()
+                    ? message.senderId() : result.engagingPlayerId();
+            // Task R3: the commission bounty reads the host's still-live fleets, so it must run
+            // before both the person/system bounty settlement (which can despawn a bounty target)
+            // and the reconciler. Its own battle-id ledger makes a re-delivery free.
+            campaignReplicator.onGuestBattleResultForCommission(result, guestId);
             // Phase 34: evaluate and settle host person/system bounties BEFORE the reconciler
             // despawns the destroyed fleets, or PersonBountyIntel ends as END_OTHER with no payout.
             bountyAuthority().onGuestBattleResultPreReconcile(
-                    result, sessionState.sessionId(),
-                    message.senderId() != null && !message.senderId().isBlank()
-                            ? message.senderId() : result.engagingPlayerId());
+                    result, sessionState.sessionId(), guestId);
             // Dedup guarantee: apply() is the battle-id ledger and returns false for a repeat, so a
             // resent BATTLE_RESULT cannot double-count the guest's battle.
             if (battleResultReconciler.apply(result)) {

@@ -291,13 +291,14 @@ Owns: every wire type, since the enum lives here.
 - `coop.net.CoopTransportCodec` (the encryption seam) / `coop.input.CoopChatInputListener` (the F8
   chat hotkey) / `coop.ui.CoopAllyRecoveryDialogPlugin` (post-battle wreck recovery, arbiter kind
   `ALLY_RECOVERY`).
-- `CoopRepDelta` / `CoopFactionRelations` / `CoopCommissionSync` / `CoopCreditTransfer` /
+- `CoopRepDelta` / `CoopFactionRelations` / `CoopCommissionSync` / `CoopCommissionRewardSync` /
+  `CoopCreditTransfer` /
   `CoopAbilityArbiter` / `CoopAbilityEffectApplier` / `CoopOrbitSync` / `CoopCampaignEventListener` /
   `CoopStoryChainGate` / `CoopDelimited` / `CoopAllyToggleAbility` (Phase 33: the `coop_ally` row in
   `data/campaign/abilities.csv`, a toggle whose effect is nothing and whose state is everything). Owns `MARKET_OPEN`, `MARKET_SNAPSHOT`, `MARKET_TXN`,
   `WORLD_DELTA`, `MISSION_POOL_SNAPSHOT`, `MISSION_CLAIM_*`, `REP_DELTA`, `GUEST_REP_DELTA`,
   `PLAYER_REP_SNAPSHOT`, `FACTION_REL_DELTA`, `ABILITY_ACTIVATE`, `ORBIT_SNAPSHOT`, `BASE_SET`,
-  `STREAM_SET`, `STREAM_ADD`, `STREAM_DESPAWN`, `STREAM_REMOVE`, `ENC_SET`,
+  `STREAM_SET`, `STREAM_ADD`, `STREAM_REMOVE`, `ENC_SET`,
   `CREDITS_GRANT`.
 
   Credit transfers bind their wallet to the originating sector, register outgoing gifts before

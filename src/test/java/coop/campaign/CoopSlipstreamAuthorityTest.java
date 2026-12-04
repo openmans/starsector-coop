@@ -460,10 +460,6 @@ class CoopSlipstreamAuthorityTest {
     @Test
     void staleLifecycleMessagesAreHarmlessAndFreshSessionRearmsOnlyTheSweep() {
         Fixture f = new Fixture();
-        CoopSlipstreamRecord.Fade fade = stream("expired", true).fade();
-        f.authority.applyDespawn(new CoopSlipstreamRecord.Despawn("expired",
-                fade.despawnNoise(), fade.despawnDelay(), fade.despawnDays(),
-                fade.despawnElapsed()).encode());
         f.authority.applyRemove("expired");
         f.authority.applyAdd(stream("saved", false).encode());
         f.authority.reset();
@@ -477,7 +473,6 @@ class CoopSlipstreamAuthorityTest {
         Fixture f = new Fixture();
         assertThrows(IllegalArgumentException.class, () -> f.authority.applySet("bad|extra"));
         assertThrows(IllegalArgumentException.class, () -> f.authority.applyAdd("bad"));
-        assertThrows(IllegalArgumentException.class, () -> f.authority.applyDespawn("bad"));
         assertThrows(IllegalArgumentException.class, () -> f.authority.applyRemove(""));
         assertTrue(f.world.calls.isEmpty());
     }
@@ -546,9 +541,6 @@ class CoopSlipstreamAuthorityTest {
         @Override public void upsert(CoopSlipstreamRecord record) {
             calls.add("upsert:" + record.hostId());
             guest.put(record.hostId(), record);
-        }
-        @Override public void despawn(CoopSlipstreamRecord.Despawn record) {
-            calls.add("despawn:" + record.hostId());
         }
         @Override public void remove(String id) { calls.add("remove:" + id); guest.remove(id); }
         @Override public void sweepSeasonal() {

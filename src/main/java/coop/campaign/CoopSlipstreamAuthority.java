@@ -27,7 +27,6 @@ public final class CoopSlipstreamAuthority {
         List<CoopSlipstreamRecord> captureHost();
         Set<String> taggedIds();
         void upsert(CoopSlipstreamRecord record);
-        void despawn(CoopSlipstreamRecord.Despawn record);
         void remove(String hostId);
         /** Must run before the guest's SlipstreamManager script is suppressed. */
         void sweepSeasonal();
@@ -212,10 +211,6 @@ public final class CoopSlipstreamAuthority {
         CoopSlipstreamRecord record = CoopSlipstreamRecord.decode(encoded);
         prepareGuest();
         world.upsert(record);
-    }
-
-    public void applyDespawn(String encoded) {
-        world.despawn(CoopSlipstreamRecord.Despawn.decode(encoded));
     }
 
     public void applyRemove(String hostId) {
