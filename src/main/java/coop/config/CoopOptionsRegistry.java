@@ -255,6 +255,10 @@ public final class CoopOptionsRegistry {
     public static final String ALLOW_MID_SESSION_JOIN = "coop.allowMidSessionJoin";
     public static final String LOOT_SPLIT = "coop.lootSplit";
     public static final String INCOME_SPLIT = "coop.incomeSplit";
+    /** R10.1: every colony editable by both players, dropping per-colony governance. */
+    public static final String COLONY_SHARED = "coop.colonyShared";
+    /** R10.6: a destructive colony action asks the partner before it ships. */
+    public static final String COLONY_CONFIRM_DESTRUCTIVE = "coop.colonyConfirmDestructive";
 
     // ---- client preferences ------------------------------------------------------------------
 
@@ -376,6 +380,20 @@ public final class CoopOptionsRegistry {
                 "Bannerlord Combat Mode", "immediately", ApplyBoundary.IMMEDIATE,
                 "true keeps the shared campaign world running at 1x speed (disabling fast-forward)"
                         + " while a player is in combat so partners can fly, trade, or join fights."));
+        options.add(boolOption(COLONY_SHARED, Tier.POLICY, "false", "R10.1", "immediately",
+                ApplyBoundary.IMMEDIATE,
+                "true drops per-colony governance: both players may edit every colony directly,"
+                        + " which is the pre-R10 behaviour. false (the default) makes the assigned"
+                        + " governor the only player whose colony edits pass; the other player asks"
+                        + " for rights on the Coop Session -> Colonies page, and the governor can"
+                        + " grant them per colony."));
+        options.add(boolOption(COLONY_CONFIRM_DESTRUCTIVE, Tier.POLICY, "true", "R10.6",
+                "immediately", ApplyBoundary.IMMEDIATE,
+                "true parks a destructive colony action (demolishing an industry, pulling an AI"
+                        + " core) until the other player confirms on the Coop Session -> Colonies"
+                        + " page. A refusal or a 30-second timeout cancels the action and puts the"
+                        + " colony back to the state both engines shared. false ships destructive"
+                        + " edits immediately."));
         options.add(boolOption(ALLOW_MID_SESSION_JOIN, Tier.POLICY, "true", "Phase 27",
                 "next connection attempt", ApplyBoundary.NEXT_CONNECTION,
                 "Whether additional guests may join a multi-guest campaign already in progress"

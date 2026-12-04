@@ -61,9 +61,16 @@ import com.fs.starfarer.api.campaign.OptionPanelAPI;
 import com.fs.starfarer.api.campaign.TextPanelAPI;
 import com.fs.starfarer.api.campaign.comm.IntelInfoPlugin;
 import com.fs.starfarer.api.campaign.comm.IntelManagerAPI;
+import com.fs.starfarer.api.campaign.econ.Industry;
+import coop.colony.CoopColonyDiff;
+import coop.colony.CoopColonyGovernance;
 import coop.colony.CoopColonyIncome;
+import coop.colony.CoopColonyLedger;
+import coop.colony.CoopColonyLog;
 import coop.colony.CoopColonyManagement;
 import coop.colony.CoopColonySync;
+import coop.colony.CoopColonyVote;
+import coop.colony.CoopColonyWire;
 import coop.colony.CoopExpeditionWarning;
 import coop.colony.CoopExpeditionWarningSync;
 import coop.colony.CoopRaidOutcomeSync;
@@ -369,6 +376,45 @@ public final class CoopCampaignReplicator
     static final long COLONY_MGMT_POLL_INTERVAL_MILLIS = 2000L;
     private long lastColonyMgmtPollMillis;
 
+    // ---- R10: colony governance, contributions, events and consent ------------------------------
+    //
+    // R10.1: each colony has one governor, stored on the market ($coopGovernor) and replicated in
+    // the same COLONY_MGMT payload as the industries. The local player's edits are checked before
+    // they are sent, so a non-governor's edit is reverted on their own engine instead of being
+    // pushed at the governor's.
+    //
+    // R10.2: the contributions ledger. Money never moves except through CoopCreditTransfer on an
+    // explicit "return half" press; the ledger is the history both roles render.
+    //
+    // R10.3: the event log. Both engines compute the same transition from (previous state, applied
+    // state), so no event message exists and authorship comes from the report itself.
+    //
+    // R10.6: destructive edits are parked behind a consent request carried on DIALOG_VOTE; a refusal
+    // or a timeout reverts the local engine to the last state both sides held.
+    private final CoopColonyLedger colonyContributions = new CoopColonyLedger();
+    private final CoopColonyVote outgoingColonyVotes = new CoopColonyVote();
+    /** The last state both engines are known to hold, per market; the diff and revert baseline. */
+    private final Map<String, CoopColonyManagement.State> lastColonyStates = new LinkedHashMap<>();
+    /** Destructive states parked until the partner answers, keyed by market id. */
+    private final Map<String, HeldColonyReport> heldColonyReports = new LinkedHashMap<>();
+    /** The partner's destructive proposal waiting for THIS player's answer. */
+    private CoopColonyVote.Proposal incomingColonyVote;
+    /** Markets the partner asked to edit, keyed by market id: the requester's name. */
+    private final Map<String, String> colonyEditRequests = new LinkedHashMap<>();
+    /** Who is flying to defend which colony (R10.5), keyed by market id. */
+    private final Map<String, DefenceClaim> defenceClaims = new LinkedHashMap<>();
+    private long nextColonyVoteId;
+    private int nextContributionId;
+
+    /** One destructive report waiting for consent, with the diff that made it destructive. */
+    private record HeldColonyReport(CoopColonyManagement.State state, CoopColonyVote.Proposal proposal,
+                                    String source, List<CoopColonyDiff.Change> changes) {
+    }
+
+    /** A player's claim that they are on the way to defend a colony. */
+    private record DefenceClaim(String playerId, String playerName, long atMillis) {
+    }
+
     // Phase 24 milestone 3: colony income. No money crosses the wire -- both engines pay their own
     // player the full local colony net at month end, and each deducts its own half. COLONY_INCOME
     // carries the host's figure for drift logging only. See CoopColonyIncome.
@@ -518,6 +564,17 @@ public final class CoopCampaignReplicator
         colonyMgmtDiff.reset();
         colonyMgmtPoll.armBaseline();
         lastColonyMgmtPollMillis = 0L;
+        // R10: a new session has no shared history, no parked consent and no contributions. The
+        // event log is cleared too -- it is a session record, and a line about the previous session's
+        // colony belongs there, not here.
+        lastColonyStates.clear();
+        heldColonyReports.clear();
+        outgoingColonyVotes.clear();
+        incomingColonyVote = null;
+        colonyEditRequests.clear();
+        defenceClaims.clear();
+        colonyContributions.clear();
+        CoopColonyLog.clear();
         resetExpeditionWarningStreams();
         // S4-F: a session start is a new sector as far as the sweep is concerned (a fresh save, or a
         // rejoin into a campaign whose systems this replicator has never covered), so the cursor
@@ -579,6 +636,13 @@ public final class CoopCampaignReplicator
         colonyMgmtPoll.reset();
         lastColonyMgmtPollMillis = 0L;
         colonyMgmtLedger.clear();
+        lastColonyStates.clear();
+        heldColonyReports.clear();
+        outgoingColonyVotes.clear();
+        incomingColonyVote = null;
+        colonyEditRequests.clear();
+        defenceClaims.clear();
+        colonyContributions.clear();
         colonyCanonicalReports = 0L;
         pendingIncomeBanners.clear();
         pendingHostColonyNet = null;
@@ -3869,6 +3933,20 @@ public final class CoopCampaignReplicator
             // whichever client did it.
             tally(sink -> sink.onColonyFounded(session.localPlayerId()));
         }
+        // R10.3: founding and abandonment are two of the lines the roadmap names.
+        logColonyLifecycle(event);
+        if (event.kind() == CoopColonySync.Kind.FOUNDED) {
+            // R10.1: the founder's own engine stamps the governor too. The mirror gets it from the
+            // COLONY_FOUNDED apply; the founder's engine never applies its own event, so without
+            // this the first management report would leave the seat empty until the host filled it.
+            MarketAPI founded = CoopColonyManagement.resolveMarket(event.marketId());
+            CoopColonyGovernance.noteFounder(founded, event.actingPlayerId());
+            CoopColonyGovernance.Governor governor = CoopColonyGovernance.read(founded);
+            if (!governor.isAssigned()) {
+                CoopColonyGovernance.write(founded, new CoopColonyGovernance.Governor(
+                        event.actingPlayerId(), session.localName(), governor.shared()));
+            }
+        }
         send(event.kind() == CoopColonySync.Kind.FOUNDED
                 ? CoopMessages.colonyFounded(session.sessionId(), service.nextSeq(), now(), event.encode())
                 : CoopMessages.colonyAbandoned(session.sessionId(), service.nextSeq(), now(), event.encode()));
@@ -3904,6 +3982,7 @@ public final class CoopCampaignReplicator
             tally(sink -> sink.onColonyFounded(event.actingPlayerId()));
         }
         if (firstApply) {
+            logColonyLifecycle(event);
             replayGuard.begin();
             try {
                 CoopColonySync.applyToEngine(event);
@@ -3932,7 +4011,7 @@ public final class CoopCampaignReplicator
      * case, because a player docks at their own colony to trade far more often than to build.
      */
     private void reportColonyMgmtOnClose(MarketAPI market) {
-        sendColonyMgmt(colonyMgmtDiff.onClosed(session.localPlayerId(), market), "close");
+        prepareColonyReport(colonyMgmtDiff.onClosed(session.localPlayerId(), market), "close");
     }
 
     /**
@@ -3953,12 +4032,19 @@ public final class CoopCampaignReplicator
         }
         lastColonyMgmtPollMillis = nowMillis;
         try {
+            // Before the capture: a consent that ran out of time must cancel its parked edit before
+            // the poll runs, or the poll would report the destructive state as a normal change.
+            expireColonyConsent(nowMillis);
+            // Before the capture too: a governor this engine stamps must be on the market when the
+            // policy reports the state, or the first stamped report would look like a fresh edit on
+            // the very next tick and ship a duplicate.
+            stampDefaultGovernors();
             // Before the capture, not after: a retry that succeeds marks the market synced, so the
             // poll below sees a market that is in step rather than one still suppressed.
             retryPendingColonyMgmtApplies();
             for (CoopColonyManagement.State state
                     : colonyMgmtPoll.poll(session.localPlayerId(), playerColonies(), isHost())) {
-                sendColonyMgmt(state, "poll");
+                prepareColonyReport(state, "poll");
             }
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopCampaignReplicator.class, "Failed to poll colony management state", ex);
@@ -4051,6 +4137,22 @@ public final class CoopCampaignReplicator
     private void handleColonyMgmt(CoopMessages.Message message) {
         CoopColonyManagement.State state = CoopColonyManagement.decode(
                 CoopMessages.requiredPayloadString(message, "mgmt"));
+        // R10.1: the governor record is part of the payload, and only the governor may move the
+        // seat. A report that carries a different governor than this engine holds keeps the local
+        // record (the seat moves through SET_GOVERNOR, which is checked against the same rule) --
+        // otherwise anybody who edited a colony could hand it to themselves in the same report.
+        // The host is also the side that fills an unassigned record in, so the canonical answer it
+        // rebroadcasts names a governor even when the report that triggered it did not.
+        MarketAPI governed = CoopColonyManagement.resolveMarket(state.marketId());
+        CoopColonyGovernance.Governor localGovernor = CoopColonyGovernance.read(governed);
+        if (state.governor().isAssigned()) {
+            if (!CoopColonyGovernance.acceptsGovernorChange(localGovernor, state.governor(),
+                    state.actingPlayerId(), session.localPlayerId())) {
+                state = state.withGovernor(localGovernor);
+            }
+        } else if (isHost() && localGovernor.isAssigned()) {
+            state = state.withGovernor(localGovernor);
+        }
         boolean firstApply = colonyMgmtLedger.apply(state);
         // The base-state check (task R3b): a report edited against a colony version this engine no
         // longer holds must not be applied over the newer local state. The host refuses and answers
@@ -4080,6 +4182,14 @@ public final class CoopCampaignReplicator
                 // polls re-reporting an engine-driven transition that fired on both engines at once,
                 // forever.
                 colonyMgmtPoll.markSynced(state);
+                // R10.3/R10.2: the receiving engine derives the same transition the sender saw, so
+                // its feed and ledger name the peer as the author without an event message.
+                CoopColonyManagement.State previous = lastColonyStates.get(state.marketId());
+                List<CoopColonyDiff.Change> changes = previous == null ? List.of()
+                        : CoopColonyDiff.between(previous, state);
+                recordColonyContributions(state, changes);
+                emitColonyChanges(state, changes, authorName(state.actingPlayerId()));
+                lastColonyStates.put(state.marketId(), state);
             } else {
                 // The engine kept the state the peer has already moved off. Marking that synced would
                 // make the next poll tick report it as a fresh change and roll their edit back, so the
@@ -4136,6 +4246,815 @@ public final class CoopCampaignReplicator
         CoopLog.info(CoopCampaignReplicator.class, "Coop COLONY_MGMT sending canonical state market="
                 + marketId + " id=" + canonical.reportId() + " after refusing a stale edit");
         sendColonyMgmt(canonical, "conflict");
+    }
+
+    // ---- R10: colony governance, contributions, events, consent ---------------------------------
+
+    /**
+     * The gate every local colony report passes before it leaves this client.
+     *
+     * <ol>
+     *   <li><b>Governor.</b> The host stamps a default on a colony that has no governor yet (the
+     *   founder when known, otherwise itself) and writes it to the market, so the payload, the
+     *   content hash and the next capture all agree.</li>
+     *   <li><b>Permission.</b> A player who is not the governor, on an unshared colony, has their
+     *   edit reverted here — on their own engine — and is told why. That is R10.1's "his edits pass,
+     *   the second sees everything, and his edits only through asking".</li>
+     *   <li><b>Diff.</b> The transition from the last state both engines held becomes the R10.3
+     *   event lines and the R10.2 contributions.</li>
+     *   <li><b>Consent.</b> A destructive transition (R10.6) is parked and asked about; everything
+     *   else is committed immediately.</li>
+     * </ol>
+     */
+    private void prepareColonyReport(CoopColonyManagement.State raw, String source) {
+        if (raw == null || !isActive()) {
+            return;
+        }
+        CoopColonyManagement.State state = raw;
+        MarketAPI market = CoopColonyManagement.resolveMarket(raw.marketId());
+        if (market != null) {
+            // The stamp happened before the poll captured this state; read it back rather than
+            // writing here, so the report and the hash always describe the same market.
+            CoopColonyGovernance.Governor stored = CoopColonyGovernance.read(market);
+            if (!stored.equals(state.governor())) {
+                state = state.withGovernor(stored);
+            }
+        }
+        if (!CoopColonyGovernance.canEdit(state.governor(), session.localPlayerId(),
+                colonySharedEverywhere())) {
+            blockLocalColonyEdit(state, market);
+            return;
+        }
+        CoopColonyManagement.State previous = lastColonyStates.get(state.marketId());
+        // The first sight of a market is a baseline, not an edit: reporting every industry on it as
+        // "added" would fill the feed with a colony's whole history the moment a session starts.
+        List<CoopColonyDiff.Change> changes = previous == null ? List.of()
+                : CoopColonyDiff.between(previous, state);
+        recordColonyContributions(state, changes);
+        // A governor handing the seat over is allowed to ship the report that carries the change,
+        // even though the local player is no longer the governor in it.
+        boolean handover = previous != null && previous.governor().isGovernor(session.localPlayerId())
+                && !previous.governor().sameAs(state.governor());
+        // The host's session-start baseline is canonical, not an edit: it has to reach a guest even
+        // when that guest is the governor, or the reconnect heal would be blocked by the very rule it
+        // is supposed to preserve.
+        boolean hostBaseline = isHost() && state.baseContentHash().isEmpty();
+        if (!hostBaseline && !handover && !CoopColonyGovernance.canEdit(state.governor(),
+                session.localPlayerId(), colonySharedEverywhere())) {
+            blockLocalColonyEdit(state, market);
+            return;
+        }
+        if (CoopColonyDiff.destructive(changes) && colonyConfirmDestructive()
+                && partnerConnected()) {
+            openColonyConsent(state, changes, source);
+            return;
+        }
+        commitColonyState(state, source, previous, changes);
+    }
+
+    /**
+     * Stamps the default governor on every player colony this engine is allowed to name one for.
+     *
+     * <p>Runs before the poll capture: the host writes itself on a colony whose seat is empty, the
+     * founder is written from the founder record when one exists, and a guest writes nothing. Being
+     * before the capture is what keeps the first stamped report from looking like a second edit on
+     * the next tick.
+     */
+    private void stampDefaultGovernors() {
+        for (MarketAPI market : playerColonies()) {
+            try {
+                CoopColonyGovernance.Governor stored = CoopColonyGovernance.read(market);
+                CoopColonyGovernance.Governor resolved = CoopColonyGovernance.resolve(stored,
+                        CoopColonyGovernance.founderOf(market), session.localPlayerId(),
+                        session.localName(), isHost());
+                if (!resolved.equals(stored)) {
+                    CoopColonyGovernance.write(market, resolved);
+                }
+            } catch (RuntimeException | LinkageError ex) {
+                CoopLog.warn(CoopCampaignReplicator.class,
+                        "Could not stamp a coop governor on " + market.getId(), ex);
+            }
+        }
+    }
+
+    /** Reverts a non-governor's local edit and explains it once. */
+    private void blockLocalColonyEdit(CoopColonyManagement.State state, MarketAPI market) {
+        String colonyName = marketName(state.marketId());
+        CoopColonyManagement.State previous = lastColonyStates.get(state.marketId());
+        if (market != null && previous != null) {
+            try {
+                CoopColonyManagement.applyToMarket(market, previous);
+                colonyMgmtPoll.markSynced(previous);
+            } catch (RuntimeException | LinkageError ex) {
+                CoopLog.warn(CoopCampaignReplicator.class,
+                        "Could not revert a non-governor colony edit on " + state.marketId(), ex);
+            }
+        }
+        String line = coop.ui.CoopUiLang.tr(
+                "Only the governor of " + colonyName + " may edit it. Ask for edit rights in Coop Session.",
+                "Менять колонию «" + colonyName + "» может только губернатор. Попросите правки в Coop Session.");
+        CoopFeed.post(line, coop.ui.CoopColors.negativeHighlight());
+        CoopColonyLog.post("governor", colonyName, "edit refused: not the governor",
+                session.localName(), now(), CoopFeed.Severity.IMPORTANT);
+        CoopLog.info(CoopCampaignReplicator.class, "Coop R10 blocked a local colony edit market="
+                + state.marketId() + " player=" + session.localPlayerId());
+    }
+
+    /** Parks a destructive report and asks the partner. */
+    private void openColonyConsent(CoopColonyManagement.State state,
+                                   List<CoopColonyDiff.Change> changes, String source) {
+        CoopColonyDiff.Change culprit = CoopColonyDiff.firstDestructive(changes);
+        CoopColonyVote.Kind kind = culprit != null
+                && culprit.kind() == CoopColonyDiff.Kind.AI_CORE_REMOVED
+                ? CoopColonyVote.Kind.REMOVE_AI_CORE : CoopColonyVote.Kind.DEMOLISH_INDUSTRY;
+        String detail = culprit == null ? CoopColonyDiff.summary(changes) : culprit.describe();
+        String id = session.localPlayerId() + ":colonyvote:" + (++nextColonyVoteId);
+        CoopColonyVote.Proposal proposal = outgoingColonyVotes.open(id, kind, state.marketId(),
+                detail, session.localPlayerId(), session.localName(), now());
+        if (proposal == null) {
+            // One local proposal at a time; a second destructive edit waits for the first answer.
+            CoopLog.info(CoopCampaignReplicator.class,
+                    "Coop R10 a colony consent is already pending; holding " + state.marketId());
+            return;
+        }
+        heldColonyReports.put(state.marketId(),
+                new HeldColonyReport(state, proposal, source, changes));
+        send(CoopMessages.dialogVote(session.sessionId(), service.nextSeq(), now(),
+                CoopColonyWire.encode(CoopColonyWire.Kind.VOTE_REQUEST,
+                        proposal.id(), kind.name(), state.marketId(), detail,
+                        session.localName(), String.valueOf(CoopColonyVote.DEFAULT_TIMEOUT_MILLIS),
+                        session.localPlayerId())));
+        String line = coop.ui.CoopUiLang.tr(
+                "Waiting for your partner to confirm: " + detail + " (" + marketName(state.marketId())
+                        + "), " + (CoopColonyVote.DEFAULT_TIMEOUT_MILLIS / 1000) + " s.",
+                "Ждём подтверждения напарника: " + detail + " («" + marketName(state.marketId())
+                        + "»), " + (CoopColonyVote.DEFAULT_TIMEOUT_MILLIS / 1000) + " с.");
+        CoopFeed.post(line, coop.ui.CoopColors.highlight());
+        CoopLog.info(CoopCampaignReplicator.class, "Coop R10 consent requested market="
+                + state.marketId() + " id=" + proposal.id() + " detail=" + detail);
+    }
+
+    /** Cancels every parked destructive edit whose deadline passed. Called from the poll tick. */
+    private void expireColonyConsent(long nowMillis) {
+        if (incomingColonyVote != null && incomingColonyVote.expired(nowMillis)) {
+            incomingColonyVote = null;
+            CoopFeed.post(coop.ui.CoopUiLang.tr(
+                            "A colony action request expired unanswered.",
+                            "Запрос на действие с колонией истёк без ответа."),
+                    coop.ui.CoopColors.negativeHighlight());
+        }
+        for (CoopColonyVote.Proposal expired : outgoingColonyVotes.expire(nowMillis)) {
+            HeldColonyReport held = removeHeld(expired.id());
+            if (held != null) {
+                cancelColonyConsent(held, coop.ui.CoopUiLang.tr("no answer", "нет ответа"));
+            }
+        }
+    }
+
+    private HeldColonyReport removeHeld(String proposalId) {
+        for (Map.Entry<String, HeldColonyReport> entry : heldColonyReports.entrySet()) {
+            if (entry.getValue().proposal().id().equals(proposalId)) {
+                heldColonyReports.remove(entry.getKey());
+                return entry.getValue();
+            }
+        }
+        return null;
+    }
+
+    /** Reverts a parked destructive edit to the last state both engines held. */
+    private void cancelColonyConsent(HeldColonyReport held, String reason) {
+        CoopColonyManagement.State previous = lastColonyStates.get(held.state().marketId());
+        MarketAPI market = CoopColonyManagement.resolveMarket(held.state().marketId());
+        if (market != null && previous != null) {
+            try {
+                CoopColonyManagement.applyToMarket(market, previous);
+                colonyMgmtPoll.markSynced(previous);
+            } catch (RuntimeException | LinkageError ex) {
+                CoopLog.warn(CoopCampaignReplicator.class,
+                        "Could not revert a refused colony edit on " + held.state().marketId(), ex);
+            }
+        }
+        String line = coop.ui.CoopUiLang.tr(
+                "Cancelled: " + held.proposal().subject() + " (" + marketName(held.state().marketId())
+                        + ") — " + reason,
+                "Отменено: " + held.proposal().subject() + " («"
+                        + marketName(held.state().marketId()) + "») — " + reason);
+        CoopFeed.post(line, coop.ui.CoopColors.negativeHighlight());
+        CoopColonyLog.post("governor", marketName(held.state().marketId()),
+                "action cancelled: " + held.proposal().subject() + " (" + reason + ")",
+                session.localName(), now(), CoopFeed.Severity.IMPORTANT);
+        CoopLog.info(CoopCampaignReplicator.class, "Coop R10 consent cancelled market="
+                + held.state().marketId() + " reason=" + reason);
+    }
+
+    /** Ships a report, logs its transition and records it as the state both sides now hold. */
+    private void commitColonyState(CoopColonyManagement.State state, String source,
+                                   CoopColonyManagement.State previous,
+                                   List<CoopColonyDiff.Change> changes) {
+        emitColonyChanges(state, changes, session.localName());
+        lastColonyStates.put(state.marketId(), state);
+        sendColonyMgmt(state, source);
+    }
+
+    /** One line per meaningful change, in the campaign feed and the session intel. */
+    private void emitColonyChanges(CoopColonyManagement.State state,
+                                   List<CoopColonyDiff.Change> changes, String author) {
+        if (changes == null || changes.isEmpty()) {
+            return;
+        }
+        String marketName = marketName(state.marketId());
+        for (CoopColonyDiff.Change change : changes) {
+            if (change.kind() == CoopColonyDiff.Kind.QUEUE_ADDED
+                    || change.kind() == CoopColonyDiff.Kind.QUEUE_REMOVED) {
+                // The queue is a plan, not an event a player needs told about; the build itself is.
+                continue;
+            }
+            CoopFeed.Severity severity = change.destructive()
+                    ? CoopFeed.Severity.CRITICAL : CoopFeed.Severity.IMPORTANT;
+            CoopColonyLog.post(kindFor(change.kind()), marketName, change.describe(), author,
+                    now(), severity);
+        }
+    }
+
+    private static String kindFor(CoopColonyDiff.Kind kind) {
+        return switch (kind) {
+            case AI_CORE_SET, AI_CORE_REMOVED -> "core";
+            case GOVERNOR_CHANGED -> "governor";
+            case UPGRADE_STARTED, UPGRADE_FINISHED, STATION_UPGRADED -> "station";
+            case BUILD_STARTED, BUILD_FINISHED -> "build";
+            default -> "industry";
+        };
+    }
+
+    /**
+     * R10.2: attributes what the report says was paid for to the player who paid it.
+     *
+     * <p>The key is {@code reportId|index}, which is what makes the receiver's copy and the host's
+     * rebroadcast collapse into the same entry: the same report id with the same change order.
+     */
+    private void recordColonyContributions(CoopColonyManagement.State state,
+                                           List<CoopColonyDiff.Change> changes) {
+        if (changes == null || changes.isEmpty()) {
+            return;
+        }
+        String playerId = state.actingPlayerId().isEmpty() ? session.localPlayerId()
+                : state.actingPlayerId();
+        String playerName = playerId.equals(session.localPlayerId()) ? session.localName()
+                : partnerName();
+        MarketAPI market = CoopColonyManagement.resolveMarket(state.marketId());
+        for (int i = 0; i < changes.size(); i++) {
+            CoopColonyDiff.Change change = changes.get(i);
+            long cost = 0L;
+            CoopColonyLedger.Kind kind;
+            switch (change.kind()) {
+                case QUEUE_ADDED -> {
+                    cost = parseCredits(change.detail());
+                    kind = CoopColonyLedger.Kind.BUILD;
+                }
+                case UPGRADE_STARTED -> {
+                    cost = liveBuildCost(market, change.subject());
+                    kind = CoopColonyDiff.isStation(change.detail())
+                            || CoopColonyDiff.isStation(change.subject())
+                            ? CoopColonyLedger.Kind.STATION : CoopColonyLedger.Kind.UPGRADE;
+                }
+                default -> {
+                    continue;
+                }
+            }
+            if (cost <= 0L) {
+                continue;
+            }
+            colonyContributions.record(state.reportId() + "|" + i, state.marketId(), playerId,
+                    playerName, cost, kind, now());
+        }
+    }
+
+    private static long parseCredits(String raw) {
+        try {
+            return Long.parseLong(raw == null ? "" : raw.trim());
+        } catch (NumberFormatException ex) {
+            return 0L;
+        }
+    }
+
+    private static long liveBuildCost(MarketAPI market, String industryId) {
+        try {
+            if (market == null || industryId == null || industryId.isEmpty()) {
+                return 0L;
+            }
+            Industry industry = market.getIndustry(industryId);
+            return industry == null ? 0L : Math.round(industry.getBuildCost());
+        } catch (RuntimeException | LinkageError ex) {
+            return 0L;
+        }
+    }
+
+    /** The colony's display name, or its market id when the market is not here. */
+    private String marketName(String marketId) {
+        try {
+            MarketAPI market = CoopColonyManagement.resolveMarket(marketId);
+            String name = market == null ? null : market.getName();
+            return name == null || name.isBlank() ? marketId : name;
+        } catch (RuntimeException | LinkageError ex) {
+            return marketId;
+        }
+    }
+
+    /** R10.3: one feed line and one session record for a founding or an abandonment. */
+    private void logColonyLifecycle(CoopColonySync.Event event) {
+        if (event == null) {
+            return;
+        }
+        String name = event.kind() == CoopColonySync.Kind.FOUNDED ? event.name()
+                : marketName(event.marketId());
+        if (name == null || name.isBlank()) {
+            name = event.marketId();
+        }
+        boolean founded = event.kind() == CoopColonySync.Kind.FOUNDED;
+        CoopColonyLog.post(founded ? "founded" : "abandoned", name,
+                founded ? "colony founded" : "colony abandoned",
+                authorName(event.actingPlayerId()), now(),
+                founded ? CoopFeed.Severity.IMPORTANT : CoopFeed.Severity.CRITICAL);
+        if (founded) {
+            warnIfFoundedOnAClaim(event);
+        }
+    }
+
+    /**
+     * R10.7: a founding inside a system the other player has claimed is a visible conflict.
+     *
+     * <p>The engine gives no hook between "the player pressed colonize" and "the colony exists", so
+     * the founding cannot be vetoed; what the mod can do is make sure neither player can honestly say
+     * they did not know. The claim itself is not overwritten — the colony stands, and the line names
+     * the claim so the two players settle it.
+     */
+    private void warnIfFoundedOnAClaim(CoopColonySync.Event event) {
+        try {
+            MarketAPI market = CoopColonyManagement.resolveMarket(event.marketId());
+            com.fs.starfarer.api.campaign.StarSystemAPI system =
+                    market == null ? null : market.getStarSystem();
+            String systemId = system == null || system.getId() == null ? "" : system.getId();
+            String claimedBy = CoopColonyGovernance.readSystemClaim(systemId);
+            if (claimedBy.isEmpty() || claimedBy.equals(event.actingPlayerId())) {
+                return;
+            }
+            String line = coop.ui.CoopUiLang.tr(
+                    "A colony was founded in a system claimed by another player. Sort it out.",
+                    "Колония основана в системе, закреплённой за другим игроком. Договоритесь.");
+            CoopFeed.post(line, coop.ui.CoopColors.negativeHighlight());
+            CoopColonyLog.post("claim", nameOrId(event), line, authorName(claimedBy), now(),
+                    CoopFeed.Severity.CRITICAL);
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopCampaignReplicator.class,
+                    "Could not check the system claim for a new colony", ex);
+        }
+    }
+
+    private static String nameOrId(CoopColonySync.Event event) {
+        return event.name() == null || event.name().isBlank() ? event.marketId() : event.name();
+    }
+    // ---- R10: the wire side ----------------------------------------------------------------------
+
+    /**
+     * Handles one governance body that arrived on {@code DIALOG_VOTE}.
+     *
+     * <p>Called from the pump after it has recognised {@link CoopColonyWire#isGovernance(String)};
+     * the body is decoded here so every rule below stays out of the pump's own switch.
+     *
+     * @return true when the body was ours and was handled
+     */
+    public boolean handleColonyGovernance(String senderId, String body) {
+        CoopColonyWire.GovMessage message = CoopColonyWire.decode(body);
+        if (message == null) {
+            return false;
+        }
+        try {
+            switch (message.kind()) {
+                case VOTE_REQUEST -> onColonyVoteRequest(senderId, message);
+                case VOTE_REPLY -> onColonyVoteReply(message);
+                case REQUEST_EDIT -> onColonyEditRequest(senderId, message);
+                case GRANT_EDIT -> onColonyGrantEdit(senderId, message);
+                case SET_GOVERNOR -> onSetGovernor(senderId, message);
+                case DEFENCE_CLAIM -> onDefenceClaim(senderId, message);
+                case SYSTEM_CLAIM -> onSystemClaim(senderId, message);
+            }
+            return true;
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopCampaignReplicator.class,
+                    "Failed to handle a coop colony governance message " + message.kind(), ex);
+            return true;
+        }
+    }
+
+    private void onColonyVoteRequest(String senderId, CoopColonyWire.GovMessage message) {
+        String id = message.field(0);
+        CoopColonyVote.Kind kind;
+        try {
+            kind = CoopColonyVote.Kind.valueOf(message.field(1).trim().toUpperCase(java.util.Locale.ROOT));
+        } catch (IllegalArgumentException ex) {
+            kind = CoopColonyVote.Kind.DEMOLISH_INDUSTRY;
+        }
+        long remaining = Math.min(message.longField(5, CoopColonyVote.DEFAULT_TIMEOUT_MILLIS),
+                CoopColonyVote.DEFAULT_TIMEOUT_MILLIS * 4L);
+        incomingColonyVote = new CoopColonyVote.Proposal(id, kind, message.field(2),
+                message.field(3), message.field(6), message.field(4), now(), now() + remaining);
+        String line = coop.ui.CoopUiLang.tr(
+                message.field(4) + " asks to " + incomingColonyVote.subject() + " ("
+                        + marketName(message.field(2)) + "). Answer in Coop Session.",
+                message.field(4) + " просит: " + incomingColonyVote.subject() + " («"
+                        + marketName(message.field(2)) + "»). Ответьте в Coop Session.");
+        CoopFeed.post(line, coop.ui.CoopColors.highlight());
+        CoopColonyLog.post("governor", marketName(message.field(2)),
+                "asks: " + incomingColonyVote.subject(), message.field(4), now(),
+                CoopFeed.Severity.IMPORTANT);
+    }
+
+    private void onColonyVoteReply(CoopColonyWire.GovMessage message) {
+        String id = message.field(0);
+        boolean approved = message.booleanField(1);
+        CoopColonyVote.Outcome outcome = outgoingColonyVotes.respond(id, approved, now());
+        HeldColonyReport held = removeHeld(id);
+        if (held == null) {
+            return;
+        }
+        if (outcome == CoopColonyVote.Outcome.APPROVED) {
+            CoopFeed.post(coop.ui.CoopUiLang.tr("Partner approved: " + held.proposal().subject(),
+                            "Напарник разрешил: " + held.proposal().subject()),
+                    coop.ui.CoopColors.positiveHighlight());
+            // The report is shipped as it stood when the question was asked; anything the player
+            // changed while waiting is a later poll report of its own.
+            recordColonyContributions(held.state(), held.changes());
+            commitColonyState(held.state(), held.source() + "-approved",
+                    lastColonyStates.get(held.state().marketId()), held.changes());
+        } else {
+            String reason = switch (outcome) {
+                case REJECTED -> coop.ui.CoopUiLang.tr("refused", "отказ");
+                case EXPIRED -> coop.ui.CoopUiLang.tr("timed out", "истекло время");
+                default -> coop.ui.CoopUiLang.tr("withdrawn", "снято");
+            };
+            cancelColonyConsent(held, reason);
+        }
+    }
+
+    private void onColonyEditRequest(String senderId, CoopColonyWire.GovMessage message) {
+        String marketId = message.field(0);
+        String name = message.field(1).isEmpty() ? senderId : message.field(1);
+        colonyEditRequests.put(marketId, name);
+        CoopFeed.post(coop.ui.CoopUiLang.tr(
+                        name + " asks for edit rights in " + marketName(marketId)
+                                + ". Grant them in Coop Session -> Colonies.",
+                        name + " просит права на правки в «" + marketName(marketId)
+                                + "». Выдайте их в Coop Session → Колонии."),
+                coop.ui.CoopColors.highlight());
+        CoopColonyLog.post("governor", marketName(marketId), "asked for edit rights", name, now(),
+                CoopFeed.Severity.IMPORTANT);
+    }
+
+    private void onColonyGrantEdit(String senderId, CoopColonyWire.GovMessage message) {
+        String marketId = message.field(0);
+        boolean shared = message.booleanField(1);
+        MarketAPI market = CoopColonyManagement.resolveMarket(marketId);
+        if (market == null) {
+            return;
+        }
+        CoopColonyGovernance.Governor governor = CoopColonyGovernance.read(market);
+        if (governor.isAssigned() && !governor.isGovernor(senderId)) {
+            CoopLog.warn(CoopCampaignReplicator.class,
+                    "Ignoring a GRANT_EDIT from a player who is not the governor of " + marketId);
+            return;
+        }
+        CoopColonyGovernance.Governor updated = new CoopColonyGovernance.Governor(
+                governor.playerId(), governor.name(), shared);
+        CoopColonyGovernance.write(market, updated);
+        colonyEditRequests.remove(marketId);
+        CoopFeed.post(coop.ui.CoopUiLang.tr(
+                        (shared ? "Edit rights granted" : "Edit rights revoked") + ": "
+                                + marketName(marketId),
+                        (shared ? "Права на правки выданы" : "Права на правки отозваны") + ": «"
+                                + marketName(marketId) + "»"),
+                shared ? coop.ui.CoopColors.positiveHighlight()
+                        : coop.ui.CoopColors.negativeHighlight());
+        CoopColonyLog.post("governor", marketName(marketId),
+                shared ? "edit rights granted" : "edit rights revoked", senderId, now(),
+                CoopFeed.Severity.IMPORTANT);
+        // Push the new flag out through the ordinary absolute state so both sides converge.
+        CoopColonyManagement.State state = CoopColonyManagement.captureLocal(
+                "governor:grant", session.localPlayerId(), marketId);
+        if (state != null) {
+            prepareColonyReport(state.withReportId(session.localPlayerId() + ":grant:"
+                    + (++colonyCanonicalReports)), "grant");
+        }
+    }
+
+    private void onSetGovernor(String senderId, CoopColonyWire.GovMessage message) {
+        String marketId = message.field(0);
+        CoopColonyGovernance.Governor reported = new CoopColonyGovernance.Governor(
+                message.field(1), message.field(2), message.booleanField(3));
+        MarketAPI market = CoopColonyManagement.resolveMarket(marketId);
+        if (market == null) {
+            return;
+        }
+        CoopColonyGovernance.Governor local = CoopColonyGovernance.read(market);
+        if (!CoopColonyGovernance.acceptsGovernorChange(local, reported, senderId,
+                session.localPlayerId())) {
+            return;
+        }
+        CoopColonyGovernance.write(market, reported);
+        String line = coop.ui.CoopUiLang.tr(
+                "Governor of " + marketName(marketId) + ": " + reported.displayName(),
+                "Губернатор «" + marketName(marketId) + "»: " + reported.displayName());
+        CoopFeed.post(line, coop.ui.CoopColors.highlight());
+        CoopColonyLog.post("governor", marketName(marketId),
+                "governor: " + reported.displayName(), senderId, now(),
+                CoopFeed.Severity.IMPORTANT);
+    }
+
+    private void onDefenceClaim(String senderId, CoopColonyWire.GovMessage message) {
+        String marketId = message.field(0);
+        if (marketId.isEmpty()) {
+            return;
+        }
+        String name = message.field(1).isEmpty() ? senderId : message.field(1);
+        defenceClaims.put(marketId, new DefenceClaim(senderId, name, now()));
+        CoopFeed.post(coop.ui.CoopUiLang.tr(
+                        name + " is on the way to defend " + marketName(marketId),
+                        name + " идёт защищать «" + marketName(marketId) + "»"),
+                coop.ui.CoopColors.positiveHighlight());
+        CoopColonyLog.post("defence", marketName(marketId), "on the way to defend", name, now(),
+                CoopFeed.Severity.IMPORTANT);
+    }
+
+    private void onSystemClaim(String senderId, CoopColonyWire.GovMessage message) {
+        String systemId = message.field(0);
+        String claimedBy = message.field(1);
+        String name = message.field(2);
+        CoopColonyGovernance.writeSystemClaim(systemId,
+                claimedBy.isEmpty() ? "" : (claimedBy.equals(senderId) ? senderId : claimedBy));
+        if (claimedBy.isEmpty()) {
+            CoopFeed.post(coop.ui.CoopUiLang.tr("System claim released.", "Закрепление системы снято."),
+                    coop.ui.CoopColors.highlight());
+        } else {
+            CoopFeed.post(coop.ui.CoopUiLang.tr(
+                            "System claimed: " + name,
+                            "Система закреплена за " + (name.isEmpty() ? senderId : name)),
+                    coop.ui.CoopColors.highlight());
+            CoopColonyLog.post("claim", name, "system claimed", name, now(),
+                    CoopFeed.Severity.IMPORTANT);
+        }
+    }
+
+    // ---- R10: actions the Colonies page calls ----------------------------------------------------
+
+    /** {@code "request-edit"}: asks the governor for edit rights (R10.1). */
+    public boolean requestColonyEdit(String marketId) {
+        if (!isActive() || marketId == null || marketId.isEmpty()) {
+            return false;
+        }
+        send(CoopMessages.dialogVote(session.sessionId(), service.nextSeq(), now(),
+                CoopColonyWire.encode(CoopColonyWire.Kind.REQUEST_EDIT, marketId,
+                        session.localName())));
+        CoopFeed.post(coop.ui.CoopUiLang.tr("Edit rights requested.", "Запрос на правки отправлен."),
+                coop.ui.CoopColors.highlight());
+        return true;
+    }
+
+    /** {@code "grant-edit"} / {@code "revoke-edit"}: the governor's answer to that request. */
+    public boolean setColonyShared(String marketId, boolean shared) {
+        MarketAPI market = CoopColonyManagement.resolveMarket(marketId);
+        if (!isActive() || market == null) {
+            return false;
+        }
+        CoopColonyGovernance.Governor governor = CoopColonyGovernance.read(market);
+        if (governor.isAssigned() && !governor.isGovernor(session.localPlayerId())
+                && !colonySharedEverywhere()) {
+            return false;
+        }
+        CoopColonyGovernance.Governor updated = new CoopColonyGovernance.Governor(
+                governor.isAssigned() ? governor.playerId() : session.localPlayerId(),
+                governor.isAssigned() ? governor.name() : session.localName(), shared);
+        CoopColonyGovernance.write(market, updated);
+        send(CoopMessages.dialogVote(session.sessionId(), service.nextSeq(), now(),
+                CoopColonyWire.encode(CoopColonyWire.Kind.GRANT_EDIT, marketId,
+                        String.valueOf(shared))));
+        CoopColonyLog.post("governor", marketName(marketId),
+                shared ? "edit rights granted" : "edit rights revoked", session.localName(), now(),
+                CoopFeed.Severity.IMPORTANT);
+        CoopColonyManagement.State state = CoopColonyManagement.captureLocal("governor:set",
+                session.localPlayerId(), marketId);
+        if (state != null) {
+            prepareColonyReport(state.withReportId(session.localPlayerId() + ":governor:"
+                    + (++colonyCanonicalReports)), "governor");
+        }
+        return true;
+    }
+
+    /** {@code "take-governor"} / {@code "pass-governor"}: moves the seat (R10.1). */
+    public boolean setColonyGovernor(String marketId, boolean keepLocally) {
+        MarketAPI market = CoopColonyManagement.resolveMarket(marketId);
+        if (!isActive() || market == null) {
+            return false;
+        }
+        CoopColonyGovernance.Governor governor = CoopColonyGovernance.read(market);
+        boolean localGovernor = governor.isAssigned()
+                ? governor.isGovernor(session.localPlayerId())
+                : true;
+        if (!localGovernor && !colonySharedEverywhere()) {
+            return false;
+        }
+        CoopColonyGovernance.Governor updated;
+        if (keepLocally) {
+            updated = new CoopColonyGovernance.Governor(session.localPlayerId(),
+                    session.localName(), governor.shared());
+        } else {
+            String partnerId = partnerId();
+            if (partnerId.isEmpty()) {
+                return false;
+            }
+            updated = new CoopColonyGovernance.Governor(partnerId, partnerName(), governor.shared());
+        }
+        CoopColonyGovernance.write(market, updated);
+        send(CoopMessages.dialogVote(session.sessionId(), service.nextSeq(), now(),
+                CoopColonyWire.encode(CoopColonyWire.Kind.SET_GOVERNOR, marketId,
+                        updated.playerId(), updated.name(), String.valueOf(updated.shared()))));
+        CoopColonyLog.post("governor", marketName(marketId),
+                "governor: " + updated.displayName(), session.localName(), now(),
+                CoopFeed.Severity.IMPORTANT);
+        CoopColonyManagement.State state = CoopColonyManagement.captureLocal("governor:transfer",
+                session.localPlayerId(), marketId);
+        if (state != null) {
+            prepareColonyReport(state.withReportId(session.localPlayerId() + ":transfer:"
+                    + (++colonyCanonicalReports)), "governor");
+        }
+        return true;
+    }
+
+    /** {@code "claim-system"} / {@code "release-system"} (R10.7). */
+    public boolean setSystemClaim(String systemId, boolean claim) {
+        if (!isActive() || systemId == null || systemId.isEmpty()) {
+            return false;
+        }
+        String playerId = claim ? session.localPlayerId() : "";
+        CoopColonyGovernance.writeSystemClaim(systemId, playerId);
+        send(CoopMessages.dialogVote(session.sessionId(), service.nextSeq(), now(),
+                CoopColonyWire.encode(CoopColonyWire.Kind.SYSTEM_CLAIM, systemId, playerId,
+                        claim ? session.localName() : "")));
+        CoopColonyLog.post("claim", systemId,
+                claim ? "system claimed" : "system claim released", session.localName(), now(),
+                CoopFeed.Severity.IMPORTANT);
+        return true;
+    }
+
+    /** {@code "defend"}: claims the defence of a colony and tells the partner (R10.5). */
+    public boolean claimColonyDefence(String marketId) {
+        if (!isActive() || marketId == null || marketId.isEmpty()) {
+            return false;
+        }
+        defenceClaims.put(marketId, new DefenceClaim(session.localPlayerId(), session.localName(),
+                now()));
+        send(CoopMessages.dialogVote(session.sessionId(), service.nextSeq(), now(),
+                CoopColonyWire.encode(CoopColonyWire.Kind.DEFENCE_CLAIM, marketId,
+                        session.localName())));
+        String line = coop.ui.CoopUiLang.tr(
+                "You are on the way to defend " + marketName(marketId),
+                "Вы идёте защищать «" + marketName(marketId) + "»");
+        CoopFeed.post(line, coop.ui.CoopColors.positiveHighlight());
+        CoopColonyLog.post("defence", marketName(marketId), "on the way to defend",
+                session.localName(), now(), CoopFeed.Severity.IMPORTANT);
+        return true;
+    }
+
+    /** {@code "refund-half"}: returns half of the partner's investment (R10.2). */
+    public int refundHalfOfPartnerContribution(String marketId) {
+        if (!isActive() || marketId == null || marketId.isEmpty()) {
+            return 0;
+        }
+        String partner = partnerId();
+        if (partner.isEmpty()) {
+            return 0;
+        }
+        int amount = colonyContributions.halfRefundFor(marketId, partner);
+        if (amount <= 0) {
+            return 0;
+        }
+        CoopCreditTransfer.Result result = creditTransfer.send(amount);
+        if (result != CoopCreditTransfer.Result.SENT) {
+            CoopFeed.post(coop.ui.CoopUiLang.tr(
+                            "Could not return half: " + result,
+                            "Не удалось вернуть половину: " + result),
+                    coop.ui.CoopColors.negativeHighlight());
+            return 0;
+        }
+        colonyContributions.record(marketId + "|refund|" + (++nextContributionId), marketId,
+                partner, partnerName(), -amount, CoopColonyLedger.Kind.REFUND, now());
+        String line = coop.ui.CoopUiLang.tr(
+                "Returned half of the partner's investment: " + CoopColonyLedger.format(amount),
+                "Возвращена половина вклада напарника: " + CoopColonyLedger.format(amount));
+        CoopFeed.post(line, coop.ui.CoopColors.positiveHighlight());
+        CoopColonyLog.post("ledger", marketName(marketId), line, session.localName(), now(),
+                CoopFeed.Severity.IMPORTANT);
+        return amount;
+    }
+
+    /** Answers the partner's destructive proposal (R10.6) from the Colonies page. */
+    public boolean answerIncomingColonyVote(boolean approved) {
+        CoopColonyVote.Proposal proposal = incomingColonyVote;
+        if (proposal == null || !isActive()) {
+            return false;
+        }
+        incomingColonyVote = null;
+        send(CoopMessages.dialogVote(session.sessionId(), service.nextSeq(), now(),
+                CoopColonyWire.encode(CoopColonyWire.Kind.VOTE_REPLY, proposal.id(),
+                        String.valueOf(approved))));
+        CoopFeed.post(coop.ui.CoopUiLang.tr(
+                        (approved ? "Approved: " : "Refused: ") + proposal.subject(),
+                        (approved ? "Разрешено: " : "Отказано: ") + proposal.subject()),
+                approved ? coop.ui.CoopColors.positiveHighlight()
+                        : coop.ui.CoopColors.negativeHighlight());
+        CoopColonyLog.post("governor", marketName(proposal.marketId()),
+                (approved ? "approved: " : "refused: ") + proposal.subject(),
+                session.localName(), now(), CoopFeed.Severity.IMPORTANT);
+        return true;
+    }
+
+    // ---- R10: read side for the Colonies page -----------------------------------------------------
+
+    public CoopColonyLedger colonyContributionsForUi() {
+        return colonyContributions;
+    }
+
+    public CoopColonyVote.Proposal incomingColonyVoteForUi() {
+        return incomingColonyVote == null || incomingColonyVote.expired(now())
+                ? null : incomingColonyVote;
+    }
+
+    public CoopColonyVote.Proposal outgoingColonyVoteForUi() {
+        return outgoingColonyVotes.pending();
+    }
+
+    public String colonyEditRequestFor(String marketId) {
+        String name = colonyEditRequests.get(marketId);
+        return name == null ? "" : name;
+    }
+
+    public String defenceClaimFor(String marketId) {
+        DefenceClaim claim = defenceClaims.get(marketId);
+        return claim == null ? "" : claim.playerName();
+    }
+
+    public boolean isColonyReportHeld(String marketId) {
+        return heldColonyReports.containsKey(marketId);
+    }
+
+    /** The {@code coop.colonyShared} policy: every colony editable by both players. */
+    public boolean colonySharedEverywhere() {
+        try {
+            coop.config.CoopOptionsPolicy policy = coop.config.CoopOptionsPolicy.active();
+            return policy != null && Boolean.parseBoolean(
+                    policy.applied(coop.config.CoopOptionsRegistry.COLONY_SHARED));
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    /** The {@code coop.colonyConfirmDestructive} policy: a destructive edit asks first. */
+    public boolean colonyConfirmDestructive() {
+        try {
+            coop.config.CoopOptionsPolicy policy = coop.config.CoopOptionsPolicy.active();
+            String value = policy == null ? "true"
+                    : policy.applied(coop.config.CoopOptionsRegistry.COLONY_CONFIRM_DESTRUCTIVE);
+            return !"false".equalsIgnoreCase(value.trim());
+        } catch (RuntimeException | LinkageError ex) {
+            return true;
+        }
+    }
+
+    private boolean partnerConnected() {
+        try {
+            return session.remotePlayerId() != null && !session.remotePlayerId().isBlank();
+        } catch (RuntimeException ex) {
+            return false;
+        }
+    }
+
+    private String partnerId() {
+        try {
+            String id = session.remotePlayerId();
+            return id == null ? "" : id;
+        } catch (RuntimeException ex) {
+            return "";
+        }
+    }
+
+    /** The display name a report's author should carry on this engine. */
+    private String authorName(String playerId) {
+        if (playerId == null || playerId.isBlank()) {
+            return "";
+        }
+        String local = session.localPlayerId();
+        if (playerId.equals(local)) {
+            return session.localName();
+        }
+        return partnerName().isEmpty() ? playerId : partnerName();
     }
 
     // ---- Phase 24 M3: colony income ------------------------------------------------------------

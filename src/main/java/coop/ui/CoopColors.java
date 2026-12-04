@@ -33,6 +33,10 @@ public final class CoopColors {
 
     /** Vanilla's negative-highlight red, spelled out for the no-settings case. */
     public static final Color NEGATIVE_HIGHLIGHT = new Color(255, 110, 110);
+    /** Vanilla's highlight yellow, spelled out for the no-settings case. */
+    public static final Color HIGHLIGHT = new Color(255, 220, 120);
+    /** Vanilla's positive-highlight green, spelled out for the no-settings case. */
+    public static final Color POSITIVE_HIGHLIGHT = new Color(160, 255, 160);
 
     private CoopColors() {
     }
@@ -61,6 +65,32 @@ public final class CoopColors {
             return Global.getSettings() != null;
         } catch (RuntimeException | LinkageError ex) {
             return false;
+        }
+    }
+
+    /** {@code Misc.getHighlightColor()}, or vanilla's yellow literal with no game. */
+    public static Color highlight() {
+        if (!settingsPresent()) {
+            return HIGHLIGHT;
+        }
+        try {
+            Color color = Misc.getHighlightColor();
+            return color == null ? HIGHLIGHT : color;
+        } catch (RuntimeException | LinkageError ex) {
+            return HIGHLIGHT;
+        }
+    }
+
+    /** {@code Misc.getPositiveHighlightColor()}, or vanilla's green literal with no game. */
+    public static Color positiveHighlight() {
+        if (!settingsPresent()) {
+            return POSITIVE_HIGHLIGHT;
+        }
+        try {
+            Color color = Misc.getPositiveHighlightColor();
+            return color == null ? POSITIVE_HIGHLIGHT : color;
+        } catch (RuntimeException | LinkageError ex) {
+            return POSITIVE_HIGHLIGHT;
         }
     }
 }

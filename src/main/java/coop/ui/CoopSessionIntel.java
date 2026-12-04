@@ -10,6 +10,10 @@ import com.fs.starfarer.api.ui.IntelUIAPI;
 import com.fs.starfarer.api.ui.SectorMapAPI;
 import com.fs.starfarer.api.ui.TooltipMakerAPI;
 import com.fs.starfarer.api.util.Misc;
+import coop.colony.CoopColonyBoard;
+import coop.colony.CoopColonyLedger;
+import coop.colony.CoopColonyLog;
+import coop.colony.CoopColonyVote;
 import coop.net.CoopConnectionRole;
 import coop.util.CoopLog;
 
@@ -155,6 +159,20 @@ public class CoopSessionIntel extends BaseIntelPlugin {
     public record KickButton(String playerId) {
         public KickButton {
             playerId = playerId == null ? "" : playerId.trim();
+        }
+    }
+
+    /**
+     * R10: one button of the Colonies section.
+     *
+     * <p>A record for the same reason {@link KickButton} is one: the intel framework returns the id
+     * object verbatim, so the pair travels without string parsing or prefix collisions. The action
+     * is one of the constants on {@link CoopSessionIntelFeed} consumers (the pump's dispatcher).
+     */
+    public record ColonyButton(String marketId, String action) {
+        public ColonyButton {
+            marketId = marketId == null ? "" : marketId.trim();
+            action = action == null ? "" : action.trim();
         }
     }
 
@@ -503,6 +521,7 @@ public class CoopSessionIntel extends BaseIntelPlugin {
         renderPlayers(info, value, highlight, gray);
         renderPauseRelease(info, highlight, gray);
         renderPartnerFleet(info, gray);
+        renderColonies(info, highlight, gray);
         renderLink(info, value, highlight, gray);
         renderPeer(info, value, gray);
         renderReachability(info, value, highlight);
@@ -629,6 +648,152 @@ public class CoopSessionIntel extends BaseIntelPlugin {
                         "Нативные карточки: корпус, оружие, моды и CR. Ничего не покупается, бой не"
                                 + " начинается."),
                 3f, gray);
+    }
+
+    /**
+     * R10.4: the Colonies section.
+     *
+     * <p>One block per colony, everything on it a live read (see {@code CoopColonyBoard}): the
+     * governor and whether this player may edit, the monthly net, the queue with its days, the
+     * defence assets, who of the two players is in the system, the system claim and the two
+     * contributions. The two consent banners sit above the list because they are the only rows that
+     * need an answer, and the recent colony events come last — they are context, not controls.
+     *
+     * <p>The whole section is skipped when no session has published colony hooks: a solo save has no
+     * partner to agree with, and the entry is hidden in solo anyway.
+     */
+    private void renderColonies(TooltipMakerAPI info, Color highlight, Color gray) {
+        if (!CoopSessionIntelFeed.isColoniesAvailable()) {
+            return;
+        }
+        try {
+            info.addSectionHeading(CoopUiLang.tr("Colonies", "Колонии"), Alignment.MID, 12f);
+            List<CoopColonyBoard.Row> rows = CoopSessionIntelFeed.colonies();
+            CoopColonyVote.Proposal incoming = CoopSessionIntelFeed.incomingColonyVote();
+            CoopColonyVote.Proposal outgoing = CoopSessionIntelFeed.outgoingColonyVote();
+            long now = System.currentTimeMillis();
+
+            if (incoming != null) {
+                info.addPara(CoopUiLang.tr(
+                                "Your partner asks: " + incoming.subject() + " (" + incoming.marketId()
+                                        + "). " + incoming.remainingSeconds(now) + " s left.",
+                                "Напарник просит: " + incoming.subject() + " ("
+                                        + incoming.marketId() + "). Осталось "
+                                        + incoming.remainingSeconds(now) + " с."),
+                        6f, highlight);
+                info.addButton(CoopUiLang.tr("Approve", "Разрешить"),
+                        new ColonyButton(incoming.marketId(), "vote-yes"), 180f, 24f, 4f);
+                info.addButton(CoopUiLang.tr("Refuse", "Отклонить"),
+                        new ColonyButton(incoming.marketId(), "vote-no"), 180f, 24f, 4f);
+            }
+            if (outgoing != null) {
+                info.addPara(CoopUiLang.tr(
+                                "Waiting for your partner: " + outgoing.subject() + " ("
+                                        + outgoing.remainingSeconds(now) + " s left).",
+                                "Ждём ответа напарника: " + outgoing.subject() + " (осталось "
+                                        + outgoing.remainingSeconds(now) + " с)."),
+                        6f, gray);
+            }
+            if (rows.isEmpty()) {
+                info.addPara(CoopUiLang.tr("No colonies yet.", "Колоний пока нет."), 6f, gray);
+                renderColonyEvents(info, gray);
+                return;
+            }
+            for (CoopColonyBoard.Row row : rows) {
+                renderColonyRow(info, row, highlight, gray);
+            }
+            renderColonyEvents(info, gray);
+        } catch (RuntimeException | LinkageError ex) {
+            logRenderFailureOnce(ex);
+        }
+    }
+
+    private void renderColonyRow(TooltipMakerAPI info, CoopColonyBoard.Row row, Color highlight,
+                                 Color gray) {
+        info.addPara(row.name() + (row.systemName().isEmpty() ? "" : "  (" + row.systemName() + ")"),
+                8f, highlight);
+        String governor = row.hasGovernor()
+                ? row.governor() + (row.localGovernor() ? CoopUiLang.tr(" (you)", " (вы)") : "")
+                : CoopUiLang.tr("unassigned", "не назначен");
+        String access = row.shared() ? CoopUiLang.tr("shared edits", "правки совместные")
+                : CoopUiLang.tr("governor only", "только губернатор");
+        info.addPara(CoopUiLang.tr("Governor: ", "Губернатор: ") + governor + "  ·  " + access,
+                2f, gray);
+        info.addPara(CoopUiLang.tr("Income: ", "Доход: ")
+                        + CoopColonyBoard.incomeText(row.incomePerMonth()),
+                2f, row.incomePerMonth() < 0 ? Misc.getNegativeHighlightColor() : gray);
+        info.addPara(CoopUiLang.tr("Build queue: ", "Очередь: ")
+                + (row.hasQueue() ? row.queueText() : CoopUiLang.tr("empty", "пусто")), 2f, gray);
+        info.addPara(CoopUiLang.tr("Defence: ", "Оборона: ") + row.defenceText(), 2f, gray);
+        info.addPara(CoopUiLang.tr("In system: ", "В системе: ")
+                        + (row.playersHere().isEmpty()
+                                ? CoopUiLang.tr("nobody", "никого") : row.playersHere()),
+                2f, gray);
+        if (!row.claimOwner().isEmpty()) {
+            info.addPara(CoopUiLang.tr("System claimed by: ", "Система закреплена за: ")
+                    + row.claimOwner(), 2f, highlight);
+        }
+        info.addPara(CoopUiLang.tr("Invested: ", "Вложено: ")
+                        + CoopColonyLedger.format(row.ledgerLocal()) + " / "
+                        + CoopColonyLedger.format(row.ledgerPartner()),
+                2f, gray);
+        if (row.hasEditRequest()) {
+            info.addPara(CoopUiLang.tr(row.editRequest() + " asks for edit rights.",
+                            row.editRequest() + " просит права на правки."), 2f, highlight);
+        }
+        if (row.hasDefenceClaim()) {
+            info.addPara(CoopUiLang.tr(row.defenceClaim() + " is on the way to defend.",
+                            row.defenceClaim() + " идёт защищать."), 2f,
+                    CoopColors.positiveHighlight());
+        }
+        if (row.hasVote()) {
+            info.addPara(CoopUiLang.tr("Waiting for confirmation: ", "Ждёт подтверждения: ")
+                    + row.votePending(), 2f, highlight);
+        }
+        if (!row.localGovernor() && !row.shared()) {
+            if (!row.hasGovernor()) {
+                info.addButton(CoopUiLang.tr("Become governor", "Стать губернатором"),
+                        new ColonyButton(row.marketId(), "take-governor"), 220f, 22f, 4f);
+            }
+            info.addButton(CoopUiLang.tr("Ask for edit rights", "Попросить правки"),
+                    new ColonyButton(row.marketId(), "request-edit"), 220f, 22f, 4f);
+        }
+        if (row.localGovernor()) {
+            info.addButton(row.shared()
+                            ? CoopUiLang.tr("Revoke edit rights", "Отозвать правки")
+                            : CoopUiLang.tr("Grant edit rights", "Выдать правки"),
+                    new ColonyButton(row.marketId(), row.shared() ? "revoke-edit" : "grant-edit"),
+                    220f, 22f, 4f);
+            info.addButton(CoopUiLang.tr("Pass governorship", "Передать губернаторство"),
+                    new ColonyButton(row.marketId(), "pass-governor"), 220f, 22f, 4f);
+        }
+        info.addButton(CoopUiLang.tr("I am going to defend", "Я иду защищать"),
+                new ColonyButton(row.marketId(), "defend"), 220f, 22f, 4f);
+        if (row.localClaim()) {
+            info.addButton(CoopUiLang.tr("Release system claim", "Снять закрепление"),
+                    new ColonyButton(row.marketId(), "release-system"), 220f, 22f, 4f);
+        } else if (row.claimOwner().isEmpty()) {
+            info.addButton(CoopUiLang.tr("Claim this system", "Закрепить систему за мной"),
+                    new ColonyButton(row.marketId(), "claim-system"), 220f, 22f, 4f);
+        }
+        if (row.ledgerPartner() > 0L) {
+            info.addButton(CoopUiLang.tr("Return half of partner's investment",
+                            "Вернуть половину вклада напарника"),
+                    new ColonyButton(row.marketId(), "refund-half"), 280f, 22f, 4f);
+        }
+    }
+
+    /** The last few colony events, newest first, each with its own clock time and author. */
+    private void renderColonyEvents(TooltipMakerAPI info, Color gray) {
+        List<CoopColonyLog.Entry> events = CoopColonyLog.recentNewestFirst(8);
+        if (events.isEmpty()) {
+            return;
+        }
+        info.addPara(CoopUiLang.tr("Recent colony events", "Последние события колоний"),
+                8f, gray);
+        for (CoopColonyLog.Entry entry : events) {
+            info.addPara(BULLET + entry.clockText() + "  " + entry.line(), 2f);
+        }
     }
 
     private void renderLink(TooltipMakerAPI info, CoopSessionIntelModel model, Color highlight,
@@ -776,6 +941,14 @@ public class CoopSessionIntel extends BaseIntelPlugin {
             // re-rendered: on a success the row is gone, and on a refusal the row is still there,
             // which is the honest way to say "not now" for a guest whose link had already died.
             CoopSessionIntelFeed.requestKick(kick.playerId());
+            if (ui != null) {
+                ui.updateUIForItem(this);
+            }
+        } else if (buttonId instanceof ColonyButton colony) {
+            // R10: one press, one action. The page re-renders either way: a granted permission adds
+            // a button and removes another, an accepted defence claim adds a line, and a refused
+            // action must not leave the page looking as if it had gone through.
+            CoopSessionIntelFeed.requestColonyAction(colony.marketId(), colony.action());
             if (ui != null) {
                 ui.updateUIForItem(this);
             }
