@@ -78,12 +78,13 @@ the full range of native storm and light interactions still need in-game checkin
 not claim complete parity.
 
 **Handing things over.** `Intel → Coop Session → Trade with Partner` opens a two-phase atomic trade
-window for credits, cargo and ships: both sides lock an offer, then both confirm, and the exchange is
-applied once on the host. Storage is one locker at every market that has one: whichever of you pays
-the 5000 credits opens it for both, and a ship parked by one of you comes out for the other with its
-refit, weapon groups, hull damage and modules intact. Each game bills its own monthly fee for the
-contents. Credits can also move from a Send credits row on the Coop Options page, or through Comm
-Link, with the amount put back if it cannot be delivered.
+window for credits, cargo and ships, with no docking required — it works across systems. Both sides
+lock an offer, then both confirm; each game validates and applies its own half, and a refused
+validation or a diverged offer on either side stops the whole exchange. Storage is one locker at every
+market that has one: whichever of you pays the 5000 credits opens it for both, and a ship parked by one
+of you comes out for the other with its refit, weapon groups, hull damage and modules intact. Each game
+bills its own monthly fee for the contents. Credits can also move from a Send credits row on the Coop
+Options page, or through Comm Link, with the amount put back if it cannot be delivered.
 
 **Chat.** **F8** (`coop.chatKey`) collapses or expands a chat window over the campaign map. The world
 keeps running and the mouse keeps driving the fleet while it is open - it is not a dialog and it

@@ -952,7 +952,8 @@ public final class CoopTradeDialogPlugin implements InteractionDialogPlugin, Coo
         }
         outcomeNotified = true;
         String reason = session.cancelReason();
-        boolean failed = reason.startsWith("prepare-failed") || reason.startsWith("commit-failed");
+        boolean failed = reason.startsWith("prepare-failed") || reason.startsWith("commit-failed")
+                || reason.startsWith("offer-mismatch");
         String suffix = failed ? " (" + reason + ")" : "";
         CoopFeed.post(CoopUiLang.tr(
                         "Trade with " + partnerName + " was cancelled." + suffix,

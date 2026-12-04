@@ -3,6 +3,7 @@ package coop.trade;
 import coop.campaign.CoopDelimited;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -39,6 +40,25 @@ import java.util.Objects;
  * anything, one bad ship refuses the whole trade on both machines — no partial credit or cargo
  * transfer either.
  *
+ * <p><b>A lost frame cannot split the trade (0.4.6).</b> The phase frames ride the session's reliable
+ * stream, but the transport drops whole queues on reconnect and its cap can evict a queued message, so
+ * a CONFIRM, READY, COMMITTED or ABORT produced in the wrong instant is never written. Two rules make
+ * that survivable without any durable storage:
+ *
+ * <ul>
+ *   <li><b>Repeat until acknowledged.</b> {@link #unacknowledgedPhaseFrame} names the one phase this
+ *       side still owes the partner; the pump re-sends it on a timer, and the partner's own phase frame
+ *       (or the {@link #ACTION_ACK} that answers a COMMITTED) retires it. A {@code COMMITTED} is
+ *       answered with an {@code ACK} because the applying side otherwise has no way to learn whether
+ *       its half was seen — without that, a dropped COMMITTED leaves the other client applied but
+ *       stuck in READY, and the two machines disagree about a finished trade forever.</li>
+ *   <li><b>Both sides must hold the same offers.</b> Every phase frame carries an
+ *       {@link #offersDigest() digest} of <em>both</em> offers; a client whose copy of the partner's
+ *       offer disagrees — the one frame that can go missing while both fleets keep changing —
+ *       refuses with {@code offer-mismatch} <em>before</em> anything is applied, instead of shipping
+ *       the goods it thinks were promised while the partner ships different ones.</li>
+ * </ul>
+ *
  * <p>The session is engine-free: {@link TradeBridge} is the only seam that touches a fleet, which is
  * what lets the whole handshake be unit-tested with two sessions wired to each other.
  */
@@ -62,6 +82,18 @@ public final class CoopTradeSession {
     public static final String ACTION_ABORT = "ABORT";
     /** Pre-R3a name for {@link #ACTION_ABORT}; still accepted on the wire. */
     public static final String ACTION_CANCEL = "CANCEL";
+    /**
+     * "I applied my half and I have your {@code COMMITTED}." The only frame whose sole job is to stop
+     * the partner repeating itself; old peers ignore it like any unknown action.
+     */
+    public static final String ACTION_ACK = "ACK";
+
+    /**
+     * How many times one unacknowledged phase frame may be repeated before this client stops trying.
+     * At the pump's cadence this is about half a minute of a partner that is not answering, after
+     * which the trade is settled (or cancelled) locally and the wire is quiet again.
+     */
+    public static final int MAX_PHASE_REPEATS = 20;
 
     public enum State {
         OPEN,
@@ -204,6 +236,13 @@ public final class CoopTradeSession {
     private long revision = 1L;
     /** True once this client has run its own {@link TradeBridge#prepare} successfully. */
     private boolean localPrepared;
+    /** True while this client's ABORT has not been echoed by the partner. */
+    private boolean abortFramePending;
+    /** True once the partner answered our COMMITTED with {@link #ACTION_ACK}. */
+    private boolean partnerAckedCommit;
+    /** Repeats already spent on the frame {@link #unacknowledgedPhaseFrame} is currently naming. */
+    private String repeatedPhaseAction = "";
+    private int phaseRepeats;
 
     public CoopTradeSession(String tradeId, String initiatorId, String partnerId) {
         this.tradeId = requireNonBlank(tradeId, "tradeId");
@@ -360,7 +399,7 @@ public final class CoopTradeSession {
             revision++;
         }
         List<String> out = new ArrayList<>();
-        out.add(encodeOffer(tradeId, playerId, ACTION_CONFIRM, offers.get(playerId)));
+        out.add(encodeOffer(tradeId, playerId, ACTION_CONFIRM, offers.get(playerId), offersDigest()));
         out.addAll(advance(playerId, bridge));
         return out;
     }
@@ -373,17 +412,42 @@ public final class CoopTradeSession {
      */
     public synchronized List<String> onRemote(String remoteId, String action, String reason,
                                               Offer offer, TradeBridge bridge) {
+        return onRemote(remoteId, action, reason, offer, "", bridge);
+    }
+
+    /**
+     * {@link #onRemote(String, String, String, Offer, TradeBridge)} with the partner's offer digest.
+     *
+     * <p>A non-empty digest that disagrees with {@link #offersDigest()} means the two clients are
+     * looking at different deals — a lost OFFER frame, a dropped cap eviction — and the only safe
+     * answer is to refuse: the partner is told {@code offer-mismatch} and neither side applies
+     * anything. An empty digest (a pre-0.4.6 peer) skips the check, exactly as an absent {@code R|}
+     * line is skipped.
+     */
+    public synchronized List<String> onRemote(String remoteId, String action, String reason,
+                                              Offer offer, String pairDigest, TradeBridge bridge) {
         Objects.requireNonNull(bridge, "bridge");
         if (!isParticipant(remoteId)) {
             return List.of();
         }
         String local = otherOf(remoteId);
         if (ACTION_ABORT.equals(action) || ACTION_CANCEL.equals(action)) {
-            abortFromRemote(remoteId, bridge, reason);
+            return abortFromRemote(remoteId, bridge, reason);
+        }
+        if (ACTION_ACK.equals(action)) {
+            // Acked COMMITTED: the partner has our half and its own. Handled before the state gate
+            // below, because the ACK is only ever meaningful on a side that is already COMMITTED.
+            partnerAckedCommit = true;
+            repeatedPhaseAction = "";
+            phaseRepeats = 0;
             return List.of();
         }
         if (state == State.COMMITTED || state == State.CANCELLED) {
             return List.of();
+        }
+        if (!pairDigest.isEmpty() && requiresMatchingOffers(action)
+                && !pairDigest.equals(offersDigest())) {
+            return abortLocal(local, "offer-mismatch", "partner-offers-differ");
         }
         Offer inbound = offer == null ? Offer.EMPTY : offer;
         switch (action) {
@@ -407,7 +471,13 @@ public final class CoopTradeSession {
                 // Defensive: if the partner's COMMITTED is the first thing that tells us it applied
                 // (a reordered or replayed frame), a side that is ready but not yet applied must still
                 // commit rather than sit in READY forever.
-                return advance(local, bridge);
+                List<String> out = new ArrayList<>(advance(local, bridge));
+                if (state == State.COMMITTED) {
+                    // Tells the partner its COMMITTED landed, so it can stop repeating it. One ACK
+                    // per received COMMITTED is harmless: the repeat loop stops at the first one.
+                    out.add(encodeOffer(tradeId, local, ACTION_ACK, offers.get(local)));
+                }
+                return out;
             }
             case ACTION_OPEN -> {
                 // The session already exists; there is nothing else an OPEN carries.
@@ -417,6 +487,12 @@ public final class CoopTradeSession {
             }
         }
         return List.of();
+    }
+
+    /** True for the actions whose payload must match this client's copy of both offers. */
+    private static boolean requiresMatchingOffers(String action) {
+        return ACTION_CONFIRM.equals(action) || ACTION_READY.equals(action)
+                || ACTION_COMMITTED.equals(action);
     }
 
     /**
@@ -437,6 +513,8 @@ public final class CoopTradeSession {
                 // Best effort, exactly like the remote abort path.
             }
         }
+        abortFramePending = true;
+        partnerAckedCommit = false;
         cancel(reason);
         return List.of(encodeAbort(tradeId, playerId, cancelReason()));
     }
@@ -445,12 +523,19 @@ public final class CoopTradeSession {
      * The partner aborted. If this client had already applied its half (the partner's commit or its
      * acknowledgement failed), the bridge rolls that half back before the session cancels, so neither
      * side is left holding half a trade.
+     *
+     * <p>Returns the ABORT this client echoes back: the partner repeats an unacknowledged abort, and
+     * its echo is how this side says "seen, stop repeating". An abort that arrives for a trade this
+     * client already closed is not echoed again, so the two machines cannot chirp at each other.
      */
-    public synchronized void abortFromRemote(String remoteId, TradeBridge bridge, String reason) {
+    public synchronized List<String> abortFromRemote(String remoteId, TradeBridge bridge, String reason) {
+        abortFramePending = false;
+        partnerAckedCommit = false;
         if (!isParticipant(remoteId) || state == State.CANCELLED || state == State.COMMITTED) {
-            return;
+            return List.of();
         }
-        if (Boolean.TRUE.equals(applied.get(otherOf(remoteId)))) {
+        String local = otherOf(remoteId);
+        if (Boolean.TRUE.equals(applied.get(local))) {
             try {
                 bridge.rollback();
             } catch (RuntimeException | LinkageError ignored) {
@@ -458,6 +543,7 @@ public final class CoopTradeSession {
             }
         }
         cancel(reason == null || reason.isBlank() ? "partner-aborted" : reason);
+        return List.of(encodeAbort(tradeId, local, cancelReason()));
     }
 
     /** Marks {@code playerId} ready; flips the session to {@link State#READY} when both are. */
@@ -484,6 +570,126 @@ public final class CoopTradeSession {
         }
         revision++;
         return true;
+    }
+
+    /**
+     * The one phase frame this client still owes the partner, or {@code null} when everything this
+     * side has said has been acknowledged.
+     *
+     * <p>This is the lost-frame half of the two-phase protocol. The phase frames ride the reliable
+     * stream, but the stream only carries what is still queued when it writes: a reconnect drops the
+     * whole queue, the outbound cap can evict a message, and a frame produced as the link dies is
+     * never written at all. Any of those leaves one side waiting for a phase the other never saw. The
+     * pump calls this on a timer and re-sends whatever comes back; the partner's own phase frame, its
+     * abort echo, or its {@code ACK} retires it.
+     *
+     * <p>Repeat budget ({@link #MAX_PHASE_REPEATS}) is per frame kind: a trade that moved to the next
+     * phase gets a fresh budget, and a partner that has been gone for half a minute does not keep the
+     * wire busy.
+     */
+    public synchronized String unacknowledgedPhaseFrame(String localPlayerId) {
+        if (!isParticipant(localPlayerId)) {
+            return null;
+        }
+        String other = otherOf(localPlayerId);
+        Offer mine = offers.get(localPlayerId);
+        Offer theirs = offers.get(other);
+        String frame;
+        if (state == State.CANCELLED) {
+            frame = abortFramePending ? encodeAbort(tradeId, localPlayerId, cancelReason) : null;
+        } else if (state == State.COMMITTED) {
+            frame = partnerAckedCommit ? null
+                    : encodeOffer(tradeId, localPlayerId, ACTION_COMMITTED, mine, offersDigest());
+        } else if (mine.locked() && !theirs.locked()) {
+            // A lost LOCK leaves the partner in OPEN: it can neither confirm nor tell this side why.
+            frame = encodeOffer(tradeId, localPlayerId, ACTION_LOCK, mine, offersDigest());
+        } else if (state == State.LOCKED && mine.confirmed() && !theirs.confirmed()) {
+            frame = encodeOffer(tradeId, localPlayerId, ACTION_CONFIRM, mine, offersDigest());
+        } else if (mine.locked() && !mine.confirmed()) {
+            // Our own LOCK is the last thing the partner needed before it could confirm. Repeating it
+            // is the only way a dropped LOCK recovers: the side that is still in OPEN cannot ask for
+            // the missing frame, because it does not know one exists.
+            frame = encodeOffer(tradeId, localPlayerId, ACTION_LOCK, mine, offersDigest());
+        } else if (localPrepared && !Boolean.TRUE.equals(applied.get(other))) {
+            // The partner cannot apply until it has seen this side's READY (that is the gate in
+            // {@link #advance}), so it is repeated until the partner's own COMMITTED proves it did.
+            // Repeating it only until "the partner is ready" would stop one frame too early: the
+            // partner can know we are ready and still have missed the frame that says so.
+            frame = encodeOffer(tradeId, localPlayerId, ACTION_READY, mine, offersDigest());
+        } else if (Boolean.TRUE.equals(applied.get(localPlayerId))
+                && !Boolean.TRUE.equals(applied.get(other))) {
+            frame = encodeOffer(tradeId, localPlayerId, ACTION_COMMITTED, mine, offersDigest());
+        } else {
+            frame = null;
+        }
+        if (frame == null) {
+            return null;
+        }
+        String kind = state == State.CANCELLED ? ACTION_ABORT : actionOf(frame);
+        if (!kind.equals(repeatedPhaseAction)) {
+            repeatedPhaseAction = kind;
+            phaseRepeats = 0;
+        }
+        if (phaseRepeats >= MAX_PHASE_REPEATS) {
+            return null;
+        }
+        phaseRepeats++;
+        return frame;
+    }
+
+    /** The action field of a frame this class encoded. */
+    private static String actionOf(String wire) {
+        String[] lines = wire.split("\n", 2);
+        List<String> fields = CoopDelimited.split(lines[0]);
+        return fields.size() >= 4 ? fields.get(3) : "";
+    }
+
+    /**
+     * A stable fingerprint of <em>both</em> offers as this client currently holds them.
+     *
+     * <p>Each side computes it from its own copies; two clients that agree produce the same string,
+     * and any lost OFFER (or a cap-evicted one) makes them disagree before either side applies
+     * anything. Cargo is sorted and fractions are quantised, so the digest depends on the deal and
+     * not on list order or float formatting.
+     */
+    public synchronized String offersDigest() {
+        StringBuilder sb = new StringBuilder();
+        appendOfferDigest(sb, initiatorId, offers.get(initiatorId));
+        sb.append('\u0002');
+        appendOfferDigest(sb, partnerId, offers.get(partnerId));
+        long hash = 0xcbf29ce484222325L;
+        for (int i = 0; i < sb.length(); i++) {
+            hash ^= sb.charAt(i);
+            hash *= 0x100000001b3L;
+        }
+        return Long.toHexString(hash);
+    }
+
+    private static void appendOfferDigest(StringBuilder sb, String ownerId, Offer offer) {
+        Offer o = offer == null ? Offer.EMPTY : offer;
+        sb.append(ownerId).append('\u0001').append(o.credits());
+        List<CargoItem> cargo = new ArrayList<>();
+        for (CargoItem item : o.cargo()) {
+            if (item.quantity() > 0 && !item.commodityId().isEmpty()) {
+                cargo.add(item);
+            }
+        }
+        cargo.sort(Comparator.comparing(CargoItem::commodityId)
+                .thenComparingInt(CargoItem::quantity));
+        for (CargoItem item : cargo) {
+            sb.append('\u0003').append(item.commodityId()).append('=').append(item.quantity());
+        }
+        for (ShipTransfer ship : o.ships()) {
+            if (ship.memberId().isEmpty()) {
+                continue;
+            }
+            sb.append('\u0004').append(ship.memberId())
+                    .append('|').append(ship.variantId())
+                    .append('|').append(ship.hullId())
+                    .append('|').append(ship.shipName())
+                    .append('|').append(Math.round(ship.hullFraction() * 10_000f))
+                    .append('|').append(Math.round(ship.cr() * 10_000f));
+        }
     }
 
     /**
@@ -514,7 +720,7 @@ public final class CoopTradeSession {
                 state = State.READY;
             }
             revision++;
-            out.add(encodeOffer(tradeId, localPlayerId, ACTION_READY, mine));
+            out.add(encodeOffer(tradeId, localPlayerId, ACTION_READY, mine, offersDigest()));
         }
         if (bothReady() && !Boolean.TRUE.equals(applied.get(localPlayerId))) {
             boolean ok;
@@ -536,13 +742,15 @@ public final class CoopTradeSession {
                 state = State.COMMITTED;
             }
             revision++;
-            out.add(encodeOffer(tradeId, localPlayerId, ACTION_COMMITTED, mine));
+            out.add(encodeOffer(tradeId, localPlayerId, ACTION_COMMITTED, mine, offersDigest()));
         }
         return out;
     }
 
     private List<String> abortLocal(String localPlayerId, String stage, String detail) {
         String reason = detail == null || detail.isBlank() ? stage : stage + ":" + detail;
+        abortFramePending = true;
+        partnerAckedCommit = false;
         cancel(reason);
         return List.of(encodeAbort(tradeId, localPlayerId, reason));
     }
@@ -595,6 +803,10 @@ public final class CoopTradeSession {
 
     private void resetPhases() {
         localPrepared = false;
+        abortFramePending = false;
+        partnerAckedCommit = false;
+        repeatedPhaseAction = "";
+        phaseRepeats = 0;
         ready.replaceAll((id, ignored) -> false);
         applied.replaceAll((id, ignored) -> false);
     }
@@ -639,6 +851,18 @@ public final class CoopTradeSession {
 
     /** Encodes a single player's offer update for {@code TRADE_SYNC}. */
     public static String encodeOffer(String tradeId, String playerId, String action, Offer offer) {
+        return encodeOffer(tradeId, playerId, action, offer, "");
+    }
+
+    /**
+     * Encodes an offer update with the pair-offer digest in an {@code H|} line.
+     *
+     * <p>The digest is what lets the receiver prove both clients hold the same two offers before it
+     * validates anything (see {@link #offersDigest()}). An empty digest omits the line, which is
+     * exactly what a peer without the check reads.
+     */
+    public static String encodeOffer(String tradeId, String playerId, String action, Offer offer,
+                                     String pairDigest) {
         Offer o = offer == null ? Offer.EMPTY : offer;
         StringBuilder sb = new StringBuilder();
         sb.append("T|")
@@ -648,6 +872,9 @@ public final class CoopTradeSession {
                 .append(o.credits()).append('|')
                 .append(o.locked()).append('|')
                 .append(o.confirmed());
+        if (pairDigest != null && !pairDigest.isBlank()) {
+            sb.append("\nH|").append(CoopDelimited.field(pairDigest));
+        }
         for (CargoItem c : o.cargo()) {
             sb.append("\nC|").append(CoopDelimited.field(c.commodityId())).append('|').append(c.quantity());
         }
@@ -673,7 +900,7 @@ public final class CoopTradeSession {
     }
 
     public record WireFrame(String tradeId, String playerId, String action, Offer offer,
-                            String reason) {
+                            String reason, String pairDigest) {
     }
 
     public static WireFrame decodeOffer(String body) {
@@ -684,6 +911,7 @@ public final class CoopTradeSession {
         String playerId = "";
         String action = "";
         String reason = "";
+        String pairDigest = "";
         long credits = 0L;
         boolean locked = false;
         boolean confirmed = false;
@@ -710,6 +938,8 @@ public final class CoopTradeSession {
                         parseFloat(f.get(5)), parseFloat(f.get(6))));
             } else if ("S".equals(f.get(0)) && f.size() >= 2) {
                 ships.add(ShipTransfer.referenceOnly(f.get(1)));
+            } else if ("H".equals(f.get(0)) && f.size() >= 2) {
+                pairDigest = f.get(1);
             } else if ("R".equals(f.get(0)) && f.size() >= 2) {
                 reason = f.get(1);
             }
@@ -719,7 +949,7 @@ public final class CoopTradeSession {
         }
         return new WireFrame(tradeId, playerId, action,
                 new Offer(credits, List.copyOf(cargo), List.of(), List.copyOf(ships), locked, confirmed),
-                reason);
+                reason, pairDigest);
     }
 
     private static long parseLong(String s) {

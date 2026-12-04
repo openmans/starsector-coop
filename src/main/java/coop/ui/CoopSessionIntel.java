@@ -488,7 +488,8 @@ public class CoopSessionIntel extends BaseIntelPlugin {
                     BUTTON_OPEN_CHAT, 240f, 26f, 6f);
         }
         if (CoopSessionIntelFeed.isTradeAvailable()) {
-            info.addButton("Trade with Partner", BUTTON_OPEN_TRADE, 220f, 26f, 6f);
+            info.addButton(CoopUiLang.tr("Trade with Partner", "Обмен с напарником"),
+                    BUTTON_OPEN_TRADE, 220f, 26f, 6f);
         }
         if (CoopSessionIntelFeed.isReportAvailable()) {
             // R8.4: the support button, next to the other page-level actions rather than buried in

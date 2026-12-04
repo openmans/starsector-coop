@@ -255,9 +255,12 @@ co-op synchronization. Their behavior across players remains unverified.
 ## Trading with each other
 
 There **is** a trade screen between the two of you: `Intel → Coop Session → Trade with Partner`
-opens a window where both sides put up credits, cargo and ships, and the exchange is applied
-atomically on the host (`coop.trade.CoopTradeSession`). Vanilla transfers still work alongside it —
-jettison a pod and it appears on your partner's map for them to pick up.
+opens a window where both sides put up credits, cargo and ships. It needs no docking and no shared
+system: the offer travels over the session, so one of you can be at Jangala and the other in hyperspace.
+Both sides lock an offer, then both confirm; each game then validates its own half against its own
+fleet and applies it, and neither applies anything if the other side's validation or copy of the offer
+disagrees (`coop.trade.CoopTradeSession`). Vanilla transfers still work alongside it — jettison a pod
+and it appears on your partner's map for them to pick up.
 
 **Storage is one locker, at every market that has one.** Whichever of you pays the 5000 credits opens
 that market's storage for both, and from then on what one of you parks the other can take out. A ship
