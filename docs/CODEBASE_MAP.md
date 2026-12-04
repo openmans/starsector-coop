@@ -600,7 +600,7 @@ suppressors remove the vanilla spawner and `BarEventManager` scripts, so it will
 run `<install>\jre\bin\javaw.exe` - no JRE to install, no console window.
 
 ```text
-src/launcher/java/coop/launcher/   25 classes
+src/launcher/java/coop/launcher/   27 classes
   CoopLauncherApp      main; CardLayout Install-Update/Host/Join + fixed footer, owned dialogs, modeless Logs
   CoopLauncherConfig   settings round trip through saves/common/coop_options.json.data
   CoopInvite           the invite string; `cid` carries the campaign pick, last and optional
@@ -608,6 +608,7 @@ src/launcher/java/coop/launcher/   25 classes
   CoopCampaignPicker   the Campaign drop-down (New first, then one entry per campaign)
   CoopLauncherUi       shared Swing primitives: panels, form rows, the wrapping row layouts
   CoopModInstaller     one-click GitHub downloader/extractor (+ .pending jar swap)
+  CoopUpdateInstaller / CoopUpdatePlan   staged auto-update: sha256, coop.new, coop.bak-<ver>, swap on exit
   CoopInstallCheck / CoopInstallFixer / CoopInstallLayout / CoopVmparamsText   install check, classpath repair, Fix
   CoopUpdateCheck, CoopBugReport, CoopGameProcess, CoopLogTail, CoopPublicAddress, CoopPasswords,
   CoopSeeds, CoopTheme, CoopIcons, CoopAtomicFiles, CoopLauncherProbe, CoopLauncherLogging
@@ -620,7 +621,10 @@ src/launcher/java/coop/launcher/   25 classes
   Launcher-only state lives in the same schema: `coop.launcher.bridgeEnabled` and
   `coop.launcher.bridgePort` are the Settings window's Agent bridge checkbox and the port beside it,
   which Launch composes into the `coop.debug.bridge` the game actually reads (0 means the role
-  default, 7801 hosting and 7802 joining).
+  default, 7801 hosting and 7802 joining). `coop.autoUpdate` is the auto-update switch: when on, a
+  newer release is downloaded (SHA-256 checked against GitHub's asset `digest`) into
+  `mods/coop.new`, and after the game exits it is swapped in with the old folder kept as
+  `coop.bak-<version>`; a failed swap restores the backup.
 - **Install check.** `CoopInstallFixer` applies the two edits the mod cannot reach: inserting
   `..\mods\coop\jars\coop-forks.jar;` after the ` -classpath ` marker in `<install>\vmparams`
   (ISO-8859-1, no trailing newline, backup first), and appending `"coop"` to

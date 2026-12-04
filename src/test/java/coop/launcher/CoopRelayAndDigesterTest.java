@@ -37,6 +37,26 @@ class CoopRelayAndDigesterTest {
     }
 
     @Test
+    void modJarDigesterIgnoresStagedAndBackupUpdateFolders(@TempDir Path tempDir) throws Exception {
+        Path jarsDir = tempDir.resolve("demo_mod").resolve("jars");
+        Files.createDirectories(jarsDir);
+        Files.writeString(jarsDir.resolve("demo.jar"), "fake-jar-bytes-v1", StandardCharsets.UTF_8);
+        // The auto-updater's own folders: a staged release and the previous version it keeps.
+        // Neither is loaded by the game, so neither may enter the handshake digest.
+        Path stagedJars = tempDir.resolve("coop.new").resolve("jars");
+        Files.createDirectories(stagedJars);
+        Files.writeString(stagedJars.resolve("coop.jar"), "staged-bytes", StandardCharsets.UTF_8);
+        Path backupJars = tempDir.resolve("coop.bak-0.4.5").resolve("jars");
+        Files.createDirectories(backupJars);
+        Files.writeString(backupJars.resolve("coop.jar"), "old-bytes", StandardCharsets.UTF_8);
+
+        Map<String, String> digests = CoopModJarDigester.digestModsDirectory(tempDir);
+
+        assertEquals(1, digests.size(), "only the live mod's jars are part of the handshake");
+        assertTrue(digests.containsKey("demo_mod/jars/demo.jar"));
+    }
+
+    @Test
     void relayServerPairsHostAndGuestSocketsAndBridgesTraffic() throws Exception {
         try (CoopRelayServer relay = new CoopRelayServer(0)) {
             relay.startAsync();

@@ -76,6 +76,12 @@ public final class CoopLauncherConfig {
             CoopOptionsRegistry.LAUNCHER_MOD_JAR_DIGESTS;
 
     /**
+     * Launcher only: download a newer release while the game is running and swap it in when the
+     * game exits. Off by default; see {@link CoopUpdateInstaller} for what the swap does.
+     */
+    public static final String AUTO_UPDATE = CoopOptionsRegistry.AUTO_UPDATE;
+
+    /**
      * The order launcher-owned keys are written in, so two runs over the same settings produce the
      * same file and a diff is readable.
      */
@@ -106,7 +112,8 @@ public final class CoopLauncherConfig {
             ALLOW_GAME_VERSION_MISMATCH,
             ADOPT_CAMPAIGN_ID,
             EXPECTED_CAMPAIGN_ID,
-            LAUNCHER_MOD_JAR_DIGESTS);
+            LAUNCHER_MOD_JAR_DIGESTS,
+            AUTO_UPDATE);
 
     /** The bridge port a hosting launcher uses when no port was typed. */
     public static final int HOST_BRIDGE_PORT = 7801;
@@ -279,6 +286,38 @@ public final class CoopLauncherConfig {
         remaining.remove(ADOPT_CAMPAIGN_ID);
         CoopAtomicFiles.writeAtomically(file.toPath(),
                 renderFile(remaining).getBytes(StandardCharsets.UTF_8));
+        return true;
+    }
+
+    /**
+     * Writes one launcher-owned value without a launch, keeping every other key as it is. Used by
+     * preferences that have to take effect before the next Launch (the auto-update switch).
+     *
+     * @return true when the file was rewritten; false when the value was already what it should be
+     * @throws IllegalStateException when the file exists but could not be read, because rewriting it
+     *         would throw away settings this launcher cannot see
+     */
+    public static boolean setValue(File file, String key, String value) throws IOException {
+        Objects.requireNonNull(file, "file");
+        Objects.requireNonNull(key, "key");
+        CoopLauncherConfig current = read(file);
+        if (current.readError != null) {
+            throw new IllegalStateException("refusing to rewrite " + file
+                    + ": it exists but could not be read (" + current.readError + ")");
+        }
+        String trimmed = value == null ? "" : value.trim();
+        Map<String, Object> result = new LinkedHashMap<>(current.existing);
+        Object previous = result.get(key);
+        if (trimmed.isEmpty()) {
+            result.remove(key);
+        } else {
+            result.put(key, trimmed);
+        }
+        if (Objects.equals(previous, trimmed.isEmpty() ? null : trimmed)) {
+            return false;
+        }
+        CoopAtomicFiles.writeAtomically(file.toPath(),
+                renderFile(result).getBytes(StandardCharsets.UTF_8));
         return true;
     }
 

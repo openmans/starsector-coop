@@ -87,13 +87,26 @@ public final class CoopUpdateCheck {
         }
     }
 
-    /** A downloadable release archive discovered from GitHub Releases. */
-    public record ReleaseAsset(String version, String pageUrl, String zipUrl, String assetName) {
+    /**
+     * A downloadable release archive discovered from GitHub Releases.
+     *
+     * @param digest GitHub's SHA-256 for the asset ({@code sha256:<hex>}), empty when the API did
+     *               not publish one - an empty digest is a refusal for the auto-installer, never
+     *               "skip the check"
+     */
+    public record ReleaseAsset(String version, String pageUrl, String zipUrl, String assetName,
+                               String digest) {
         public ReleaseAsset {
             version = version == null ? "" : version;
             pageUrl = pageUrl == null ? "" : pageUrl;
             zipUrl = zipUrl == null ? "" : zipUrl;
             assetName = assetName == null ? "" : assetName;
+            digest = digest == null ? "" : digest.trim();
+        }
+
+        /** An asset from a source that carries no digest (the raw {@code coop.version} fallback). */
+        public ReleaseAsset(String version, String pageUrl, String zipUrl, String assetName) {
+            this(version, pageUrl, zipUrl, assetName, "");
         }
     }
 
@@ -317,10 +330,11 @@ public final class CoopUpdateCheck {
             }
             String name = item.optString("name", "").trim();
             String downloadUrl = item.optString("browser_download_url", "").trim();
+            String digest = item.optString("digest", "").trim();
             if (downloadUrl.isEmpty() || !name.toLowerCase(Locale.ROOT).endsWith(".zip")) {
                 continue;
             }
-            ReleaseAsset candidate = new ReleaseAsset(version, pageUrl, downloadUrl, name);
+            ReleaseAsset candidate = new ReleaseAsset(version, pageUrl, downloadUrl, name, digest);
             if (name.toLowerCase(Locale.ROOT).startsWith("coop-")) {
                 return candidate;
             }

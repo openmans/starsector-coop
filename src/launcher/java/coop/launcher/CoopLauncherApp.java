@@ -156,7 +156,15 @@ public final class CoopLauncherApp {
     private CoopLauncherI18n.Lang lang = CoopLauncherI18n.Lang.EN;
     private JPanel updateBanner;
     private JLabel updateBannerLabel;
+    private JButton updateNowButton;
+    private JButton updateOnExitButton;
     private boolean updateNoticeShown;
+    /** Auto-update switch; off unless the player turns it on. */
+    private JCheckBox autoUpdateBox;
+    /** Set when a staged download is in flight, so two checks cannot start two downloads. */
+    private final AtomicBoolean updateStageRunning = new AtomicBoolean(false);
+    /** A swap finished before the window existed, reported once the log pane is up. */
+    private CoopUpdateInstaller.UpdateResult startupUpdateResult;
 
     // session card
     private JPanel sessionCard;
@@ -378,11 +386,15 @@ public final class CoopLauncherApp {
 
     private void start(CoopInstallLayout discovered, boolean applyFix) {
         this.alreadyElevated = applyFix;
+        finishStagedUpdateBeforeUi(discovered);
         CoopTheme.install();
         this.layout = discovered;
         this.launcherVersion = CoopInstallCheck.launcherVersion();
         this.launcherCommit = CoopInstallCheck.launcherGitCommit();
         buildFrame();
+        if (startupUpdateResult != null) {
+            reportStartupUpdate();
+        }
         if (System.getenv("COOP_LAUNCHER_PREVIEW") == null) {
             setLanguage(CoopLauncherI18n.loadPreferred(), false);
         }
@@ -411,6 +423,31 @@ public final class CoopLauncherApp {
                 launchButton.requestFocusInWindow();
             }
         });
+    }
+
+    /**
+     * Finishes a swap that was staged during an earlier run before the window (and therefore the
+     * launcher's classpath jars) is opened. Anything that fails here leaves the staging folder in
+     * place for the next attempt; the live mod is never half-written.
+     */
+    private void finishStagedUpdateBeforeUi(CoopInstallLayout discovered) {
+        if (discovered == null || System.getenv("COOP_LAUNCHER_PREVIEW") != null) {
+            return;
+        }
+        if (!CoopUpdateInstaller.isStaged(discovered)) {
+            return;
+        }
+        LOG.info("Finishing a staged update before the window opens: " + discovered);
+        startupUpdateResult = CoopUpdateInstaller.applyPending(discovered, null);
+        LOG.info("Staged update on startup: " + startupUpdateResult.summary());
+    }
+
+    private void reportStartupUpdate() {
+        for (String line : startupUpdateResult.details()) {
+            LOG.info("Startup update: " + line);
+            append("  " + line);
+        }
+        append(localizedUpdateSummary(startupUpdateResult));
     }
 
     /**
@@ -659,10 +696,21 @@ public final class CoopLauncherApp {
         JPanel actions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
         actions.setOpaque(false);
         JButton updateNow = CoopTheme.secondary("Update now");
-        updateNow.addActionListener(event -> runOneClickInstall());
+        updateNow.setName("updateNowButton");
+        updateNowButton = updateNow;
+        updateNow.setToolTipText("Download and install the latest release right now (Starsector must"
+                + " be closed).");
+        updateNow.addActionListener(event -> requestUpdateNow());
+        JButton updateOnExit = CoopTheme.secondary("Update on exit");
+        updateOnExit.setName("updateOnExitButton");
+        updateOnExitButton = updateOnExit;
+        updateOnExit.setToolTipText("Download the update now and install it when Starsector exits,"
+                + " even if auto-update is off.");
+        updateOnExit.addActionListener(event -> stageUpdateForExit());
         JButton dismiss = CoopTheme.ghost("Later");
         dismiss.addActionListener(event -> banner.setVisible(false));
         actions.add(updateNow);
+        actions.add(updateOnExit);
         actions.add(dismiss);
 
         banner.add(updateBannerLabel, BorderLayout.CENTER);
@@ -743,6 +791,18 @@ public final class CoopLauncherApp {
                 + " Russian translation (vanilla-only, with automatic backup) from GitHub.");
         installRussianBox.addItemListener(event -> updateLaunchGate());
         translationCard.body.add(installRussianBox, wideRow(0));
+
+        // R2: the switch that makes an update one button. It is persisted immediately (not on
+        // Launch) because it changes what the current game's exit and the next launcher start do.
+        autoUpdateBox = flag("Install updates automatically after the game exits",
+                "Downloads a newer release in the background and swaps it into mods/coop when"
+                        + " Starsector exits. The previous version is kept as coop.bak-<version>"
+                        + " and can be restored by renaming it back. Off by default: an automatic"
+                        + " swap can leave one player on a build their partner cannot join, so it"
+                        + " has to be chosen.");
+        autoUpdateBox.setName("autoUpdateBox");
+        autoUpdateBox.addActionListener(event -> saveAutoUpdatePreference());
+        translationCard.body.add(autoUpdateBox, wideRow(1));
 
         // ---- Log ---------------------------------------------------------------------------
         Card logCard = buildDrawer();
@@ -1211,7 +1271,7 @@ public final class CoopLauncherApp {
             if (layout == null) {
                 chooseInstallFolder();
             } else {
-                runOneClickInstall();
+                requestUpdateNow();
             }
         });
         launchButton = CoopTheme.primary("Launch");
@@ -1479,6 +1539,9 @@ public final class CoopLauncherApp {
         setFlag(ffDisableBox, CoopLauncherConfig.FF_DISABLE);
         setFlag(clockDisableBox, CoopLauncherConfig.CLOCK_DISABLE);
         setFlag(allowGameVersionMismatchBox, CoopLauncherConfig.ALLOW_GAME_VERSION_MISMATCH);
+        if (autoUpdateBox != null) {
+            setFlag(autoUpdateBox, CoopLauncherConfig.AUTO_UPDATE);
+        }
         // One-shot consent: never prefilled, so a previous launch's choice cannot repeat itself.
         adoptCampaignBox.setSelected(false);
         refreshCampaignEntries();
@@ -1561,6 +1624,32 @@ public final class CoopLauncherApp {
         if (updateChip != null && latestUpdateOutcome == null) {
             updateChip.setToolTipText(tr("Check GitHub for a newer Starsector Coop release.",
                     "Проверить на GitHub новую версию Starsector Coop."));
+        }
+        if (autoUpdateBox != null) {
+            autoUpdateBox.setToolTipText(tr(
+                    "Downloads a newer release in the background and swaps it into mods/coop when"
+                            + " Starsector exits. The previous version is kept as"
+                            + " coop.bak-<version> and can be restored by renaming it back. Off by"
+                            + " default: an automatic swap can leave one player on a build their"
+                            + " partner cannot join, so it has to be chosen.",
+                    "Скачивает новую версию в фоне и заменяет mods/coop после выхода из игры."
+                            + " Предыдущая версия сохраняется как coop.bak-<версия> — её можно"
+                            + " вернуть, переименовав обратно. По умолчанию выключено: авто-замена"
+                            + " может оставить одного игрока на сборке, к которой не подключится"
+                            + " напарник, поэтому её нужно выбрать осознанно."));
+        }
+        if (updateNowButton != null) {
+            updateNowButton.setToolTipText(tr(
+                    "Download and install the latest release right now (Starsector must be closed).",
+                    "Скачать и установить последнюю версию прямо сейчас (Starsector должен быть"
+                            + " закрыт)."));
+        }
+        if (updateOnExitButton != null) {
+            updateOnExitButton.setToolTipText(tr(
+                    "Download the update now and install it when Starsector exits, even if"
+                            + " auto-update is off.",
+                    "Скачать обновление сейчас и установить его после выхода из игры, даже если"
+                            + " автообновление выключено."));
         }
         if (pauseScrollButton != null) {
             pauseScrollButton.setToolTipText(
@@ -2293,8 +2382,9 @@ public final class CoopLauncherApp {
             JButton trailing = null;
             if (row == updateRow && updateAvailable) {
                 trailing = CoopTheme.inline("Install update");
-                trailing.setToolTipText("Download and install the latest GitHub release automatically.");
-                trailing.addActionListener(event -> runOneClickInstall());
+                trailing.setToolTipText("Download and install the latest GitHub release now, or"
+                        + " download it and swap it in when the game exits.");
+                trailing.addActionListener(event -> requestUpdateNow());
             } else if (row == updateRow && !updateUrl.isEmpty()) {
                 trailing = CoopTheme.inline("Open release page");
                 trailing.addActionListener(event -> {
@@ -3157,11 +3247,15 @@ public final class CoopLauncherApp {
             append("GitHub version check: version " + outcome.version()
                     + " is available (installed " + version + "). Both players must use"
                     + " the same release: " + outcome.url());
-            if ((manual || !updateNoticeShown) && frame != null && frame.isShowing()
+            boolean autoUpdateOn = autoUpdateBox != null && autoUpdateBox.isSelected();
+            if (!autoUpdateOn && (manual || !updateNoticeShown) && frame != null && frame.isShowing()
                     && System.getenv("COOP_LAUNCHER_PREVIEW") == null) {
                 updateNoticeShown = true;
                 promptInstallOrOpenUpdate();
             }
+            // Auto-update: no extra gesture needed when the switch is on. Off by default, and the
+            // guard inside also requires the mod to be installed.
+            maybeAutoStageUpdate();
         } else if (manual) {
             if (outcome.kind() == CoopUpdateCheck.Kind.UP_TO_DATE) {
                 append("GitHub version check: up to date (installed " + version
@@ -3361,6 +3455,9 @@ public final class CoopLauncherApp {
         owned.put(CoopLauncherConfig.CLOCK_DISABLE, nonDefault(clockDisableBox, CoopLauncherConfig.CLOCK_DISABLE));
         owned.put(CoopLauncherConfig.ALLOW_GAME_VERSION_MISMATCH,
                 nonDefault(allowGameVersionMismatchBox, CoopLauncherConfig.ALLOW_GAME_VERSION_MISMATCH));
+        owned.put(CoopLauncherConfig.AUTO_UPDATE,
+                autoUpdateBox == null ? ""
+                        : nonDefault(autoUpdateBox, CoopLauncherConfig.AUTO_UPDATE));
         owned.put(CoopLauncherConfig.ADOPT_CAMPAIGN_ID, nonDefault(adoptCampaignBox, CoopLauncherConfig.ADOPT_CAMPAIGN_ID));
         List<String> flagsOn = new ArrayList<>();
         for (Map.Entry<String, String> entry : owned.entrySet()) {
@@ -3463,6 +3560,16 @@ public final class CoopLauncherApp {
             // Off the event dispatch thread, and before the UI catches up: the tick meant "this
             // launch", so the consent goes as soon as the launch that consumed it is over.
             clearAdoptConsent(launched, "the launch that used it has ended");
+            // Auto-update: the jars the game had open are unlocked now, which is exactly why the
+            // swap waits for this moment. A failure leaves the live folder untouched (or restored
+            // from the backup) and the staging folder in place for the next attempt.
+            CoopUpdateInstaller.UpdateResult exitUpdate = null;
+            if (CoopUpdateInstaller.isStaged(launched)) {
+                LOG.info("Installing the staged update after the game exited");
+                exitUpdate = CoopUpdateInstaller.applyStaged(launched, null);
+                LOG.info("Update on exit: " + exitUpdate.summary());
+            }
+            final CoopUpdateInstaller.UpdateResult applied = exitUpdate;
             SwingUtilities.invokeLater(() -> {
                 LOG.info("starsector.exe exited with code " + process.exitValue());
                 append("Starsector exited (code " + process.exitValue() + ").");
@@ -3473,6 +3580,9 @@ public final class CoopLauncherApp {
                 // somebody deciding what to load next time, so they must not still show what was
                 // on disk before this run.
                 refreshSaveIndex("the game exited");
+                if (applied != null) {
+                    reportExitUpdate(applied);
+                }
             });
         });
         startLogTail(launched);
@@ -3520,7 +3630,7 @@ public final class CoopLauncherApp {
                 options,
                 options[0]);
         if (choice == 0) {
-            runOneClickInstall();
+            requestUpdateNow();
         } else if (choice == 1 && !updateUrl.isEmpty()) {
             LOG.info("Opening the release page " + updateUrl);
             openUrl(updateUrl);
@@ -3549,6 +3659,391 @@ public final class CoopLauncherApp {
         }
     }
 
+    // ---- staged updates (R2 auto-update) -----------------------------------------------------
+
+    /**
+     * Persists the auto-update switch immediately. It changes what a game exit and the next
+     * launcher start do, so waiting for the next Launch would be a lie about when it applies.
+     */
+    private void saveAutoUpdatePreference() {
+        if (autoUpdateBox == null) {
+            return;
+        }
+        boolean on = autoUpdateBox.isSelected();
+        if (layout == null) {
+            append(tr("Choose the Starsector folder first: the auto-update setting is stored in"
+                            + " its saves/common folder.",
+                    "Сначала выберите папку Starsector: настройка автообновления хранится в её"
+                            + " папке saves/common."));
+            return;
+        }
+        try {
+            boolean written = CoopLauncherConfig.setValue(layout.coopOptions(),
+                    CoopLauncherConfig.AUTO_UPDATE, on ? "true" : "");
+            LOG.info("Auto-update " + (on ? "on" : "off") + (written ? " (saved)" : " (unchanged)"));
+            append(on
+                    ? tr("Auto-update on: a newer release will be downloaded and installed when"
+                            + " Starsector exits.",
+                    "Автообновление включено: новая версия скачается и установится после выхода"
+                            + " из игры.")
+                    : tr("Auto-update off.", "Автообновление выключено."));
+            if (on) {
+                maybeAutoStageUpdate();
+            }
+        } catch (Exception ex) {
+            LOG.warn("Could not save " + CoopLauncherConfig.AUTO_UPDATE, ex);
+            autoUpdateBox.setSelected(!on);
+            append(tr("Could not save the auto-update setting: " + ex.getMessage(),
+                    "Не удалось сохранить настройку автообновления: " + ex.getMessage()));
+        }
+    }
+
+    /**
+     * The "Update now" button. Installs at once when the game is closed; when it is running, asks
+     * once and then downloads in the background so the swap can happen at exit.
+     */
+    private void requestUpdateNow() {
+        if (layout == null) {
+            chooseInstallFolder();
+            return;
+        }
+        if (modInstallRunning.get() || updateStageRunning.get()) {
+            return;
+        }
+        if (gameRunning) {
+            if (!layout.isModInstalled()) {
+                fail("Close Starsector before installing the mod.");
+                return;
+            }
+            String staged = CoopUpdateInstaller.stagedVersion(layout);
+            if (!staged.isEmpty()) {
+                append(tr("Update v" + staged + " is already downloaded; it will be installed when"
+                                + " Starsector exits.",
+                        "Обновление v" + staged + " уже скачано; оно установится после выхода"
+                                + " из игры."));
+                return;
+            }
+            String target = latestUpdateOutcome != null && !latestUpdateOutcome.version().isEmpty()
+                    ? "v" + latestUpdateOutcome.version() : tr("the update", "обновление");
+            int answer = JOptionPane.showConfirmDialog(frame,
+                    tr("Starsector is still running.\n\nDownload " + target + " now and install it"
+                                    + " when the game exits?",
+                            "Starsector ещё запущен.\n\nСкачать " + target + " сейчас и установить"
+                                    + " после выхода из игры?"),
+                    tr("Update on exit", "Установить при выходе"),
+                    JOptionPane.YES_NO_OPTION, JOptionPane.QUESTION_MESSAGE);
+            if (answer == JOptionPane.YES_OPTION) {
+                startStageUpdate(true);
+            }
+            return;
+        }
+        if (layout.isModInstalled()) {
+            runStagedInstallNow();
+        } else {
+            runOneClickInstall();
+        }
+    }
+
+    /** The banner's "Update on exit": download now, swap at the end of the session. */
+    private void stageUpdateForExit() {
+        if (layout == null) {
+            chooseInstallFolder();
+            return;
+        }
+        if (!layout.isModInstalled()) {
+            runOneClickInstall();
+            return;
+        }
+        String staged = CoopUpdateInstaller.stagedVersion(layout);
+        if (!staged.isEmpty()) {
+            append(tr("Update v" + staged + " is already downloaded; it will be installed when"
+                            + " Starsector exits.",
+                    "Обновление v" + staged + " уже скачано; оно установится после выхода из игры."));
+            return;
+        }
+        startStageUpdate(true);
+    }
+
+    /** Auto-update: when a newer release is known, get it downloaded without another gesture. */
+    private void maybeAutoStageUpdate() {
+        if (autoUpdateBox == null || !autoUpdateBox.isSelected()) {
+            return;
+        }
+        if (layout == null || !layout.isModInstalled() || !updateAvailable) {
+            return;
+        }
+        if (!CoopUpdateInstaller.stagedVersion(layout).isEmpty()) {
+            return;
+        }
+        // After a swap this launcher jar is still the old one; the folder on disk is what counts.
+        // Without this the check would keep "finding" the release it just installed.
+        String live = installedOnDiskVersion();
+        if (latestUpdateOutcome != null && !live.isEmpty()
+                && CoopUpdateCheck.compare(CoopUpdateCheck.normalise(live),
+                latestUpdateOutcome.version()) >= 0) {
+            return;
+        }
+        startStageUpdate(false);
+    }
+
+    /** The version actually in {@code mods/coop}, or {@code ""} when it cannot be read. */
+    private String installedOnDiskVersion() {
+        if (layout == null) {
+            return "";
+        }
+        String raw = CoopInstallCheck.readModInfoVersion(layout.modInfo());
+        return raw == null ? "" : raw.trim();
+    }
+
+    /**
+     * Downloads and verifies the latest release into {@code mods/coop.new} without touching the live
+     * mod. The swap happens on game exit (see {@link #startGame}) or at the next launcher start.
+     */
+    private void startStageUpdate(boolean playerAsked) {
+        if (layout == null || !layout.isModInstalled()) {
+            return;
+        }
+        if (!updateStageRunning.compareAndSet(false, true)) {
+            return;
+        }
+        CoopInstallLayout target = layout;
+        String current = installedOnDiskVersion();
+        if (current.isEmpty()) {
+            current = effectiveVersion();
+        }
+        final String versionForUpdate = current;
+        LOG.info("Staging the latest release for install on exit (" + target.modRoot() + ")");
+        append(tr("Downloading the update in the background; it will be installed when Starsector"
+                        + " exits.",
+                "Скачивание обновления в фоне; оно установится после выхода из игры."));
+        setDrawerVisible(true);
+        CoopModInstaller.ProgressListener progress = progressToUi();
+        Thread worker = new Thread(() -> {
+            CoopUpdateInstaller.UpdateResult result;
+            try {
+                CoopUpdateCheck.ReleaseAsset asset =
+                        CoopUpdateCheck.resolveLatestAsset(versionForUpdate);
+                result = CoopUpdateInstaller.stage(target, versionForUpdate, asset, progress);
+            } catch (Throwable ex) {
+                LOG.error("Update staging threw an unexpected error", ex);
+                String msg = "Download failed: "
+                        + (ex.getMessage() == null ? ex.toString() : ex.getMessage());
+                result = new CoopUpdateInstaller.UpdateResult(false, false, false, false,
+                        "", "", null, msg, List.of(msg));
+            } finally {
+                updateStageRunning.set(false);
+            }
+            CoopUpdateInstaller.UpdateResult done = result;
+            SwingUtilities.invokeLater(() -> reportStageResult(done, playerAsked));
+        }, "coop-launcher-update-stage");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private void reportStageResult(CoopUpdateInstaller.UpdateResult result, boolean playerAsked) {
+        hideInstallProgress();
+        for (String line : result.details()) {
+            LOG.info("Update stage: " + line);
+            append("  " + line);
+        }
+        append(localizedUpdateSummary(result));
+        if (!result.ok()) {
+            if (result.accessDenied()) {
+                offerElevatedRelaunch();
+            } else if (playerAsked) {
+                append(tr("The update was not downloaded; the mod is unchanged.",
+                        "Обновление не скачано; мод не изменён."));
+            }
+        } else if (playerAsked) {
+            append(tr("You can keep playing: the swap happens when the game exits.",
+                    "Можно продолжать играть: замена произойдёт после выхода из игры."));
+        }
+        refreshInstallRows();
+        updateLaunchGate();
+        if (latestUpdateOutcome != null) {
+            refreshUpdateUiText(latestUpdateOutcome, effectiveVersion());
+        }
+    }
+
+    /** "Update now" with the game closed: download, verify, swap at once, keep the old folder. */
+    private void runStagedInstallNow() {
+        if (layout == null) {
+            chooseInstallFolder();
+            return;
+        }
+        if (gameRunning) {
+            requestUpdateNow();
+            return;
+        }
+        if (!modInstallRunning.compareAndSet(false, true)) {
+            return;
+        }
+        CoopInstallLayout target = layout;
+        String current = installedOnDiskVersion();
+        if (current.isEmpty()) {
+            current = effectiveVersion();
+        }
+        final String versionForUpdate = current;
+        LOG.info("Staged install requested for " + target.modRoot());
+        append(tr("Downloading and installing the latest Starsector Coop from GitHub into "
+                        + target.modRoot() + "...",
+                "Скачивание и установка последней версии Starsector Coop с GitHub в "
+                        + target.modRoot() + "..."));
+        setDrawerVisible(true);
+        SwingUtilities.invokeLater(() -> {
+            if (installUpdateButton != null) {
+                installUpdateButton.setEnabled(false);
+            }
+        });
+        CoopModInstaller.ProgressListener progress = progressToUi();
+        Thread worker = new Thread(() -> {
+            CoopUpdateInstaller.UpdateResult result;
+            try {
+                CoopUpdateCheck.ReleaseAsset asset =
+                        CoopUpdateCheck.resolveLatestAsset(versionForUpdate);
+                result = CoopUpdateInstaller.installNow(target, versionForUpdate, asset, progress);
+            } catch (Throwable ex) {
+                LOG.error("Staged install threw an unexpected error", ex);
+                String msg = "Install failed: "
+                        + (ex.getMessage() == null ? ex.toString() : ex.getMessage());
+                result = new CoopUpdateInstaller.UpdateResult(false, false, false, false,
+                        "", "", null, msg, List.of(msg));
+            } finally {
+                modInstallRunning.set(false);
+            }
+            CoopUpdateInstaller.UpdateResult done = result;
+            SwingUtilities.invokeLater(() -> finishStagedInstall(done));
+        }, "coop-launcher-update-install");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private void finishStagedInstall(CoopUpdateInstaller.UpdateResult result) {
+        if (installUpdateButton != null) {
+            installUpdateButton.setEnabled(true);
+        }
+        hideInstallProgress();
+        for (String line : result.details()) {
+            LOG.info("Update install: " + line);
+            append("  " + line);
+        }
+        append(localizedUpdateSummary(result));
+        if (result.ok()) {
+            // The live folder now holds a new coop-launcher.jar; this JVM still runs the old one.
+            if (result.accessDenied()) {
+                append(tr("The new version is in place, but Windows denied an install-file edit."
+                                + " Run Coop Launcher as administrator to finish configuring vmparams"
+                                + " / enabled_mods.json.",
+                        "Новая версия установлена, но Windows не разрешил правку файлов установки."
+                                + " Запустите Coop Launcher от имени администратора, чтобы дописать"
+                                + " vmparams / enabled_mods.json."));
+            }
+            pendingRestartNeeded = true;
+            refreshInstallRows();
+            refreshInstallModeView();
+            updateLaunchGate();
+            startUpdateCheck(false);
+            if (canRestartLauncher()) {
+                Object[] options = {
+                        tr("Restart launcher", "Перезапустить лаунчер"),
+                        tr("Keep open", "Оставить открытым")
+                };
+                int choice = JOptionPane.showOptionDialog(frame,
+                        localizedUpdateSummary(result)
+                                + tr("\n\nRestart Coop Launcher now to load the new launcher files?",
+                                "\n\nПерезапустить Coop Launcher сейчас, чтобы загрузить новые"
+                                        + " файлы лаунчера?"),
+                        tr("Installation Complete", "Установка завершена"),
+                        JOptionPane.YES_NO_OPTION, JOptionPane.INFORMATION_MESSAGE,
+                        null, options, options[0]);
+                if (choice == 0) {
+                    restartLauncherNow();
+                }
+            }
+        } else if (result.accessDenied()) {
+            offerElevatedRelaunch();
+            startUpdateCheck(false);
+        } else {
+            startUpdateCheck(false);
+            fail(result.summary());
+        }
+    }
+
+    /** Shown after a swap that happened because the game exited. */
+    private void reportExitUpdate(CoopUpdateInstaller.UpdateResult result) {
+        for (String line : result.details()) {
+            LOG.info("Update on exit: " + line);
+            append("  " + line);
+        }
+        append(localizedUpdateSummary(result));
+        if (result.ok()) {
+            pendingRestartNeeded = true;
+            append(tr("Restart Coop Launcher to run the new launcher files.",
+                    "Перезапустите Coop Launcher, чтобы загрузить новые файлы лаунчера."));
+        } else if (result.accessDenied()) {
+            offerElevatedRelaunch();
+        } else {
+            append(tr("The update was not installed; the previous version is still in place.",
+                    "Обновление не установлено; предыдущая версия осталась на месте."));
+        }
+        refreshInstallRows();
+        refreshInstallModeView();
+        updateLaunchGate();
+        startUpdateCheck(false);
+    }
+
+    private String localizedUpdateSummary(CoopUpdateInstaller.UpdateResult result) {
+        if (result == null) {
+            return "";
+        }
+        if (result.ok() && result.staged()) {
+            return tr("Update v" + result.toVersion() + " downloaded and verified; it will be"
+                            + " installed when Starsector exits.",
+                    "Обновление v" + result.toVersion() + " скачано и проверено; оно установится"
+                            + " после выхода из игры.");
+        }
+        if (result.ok()) {
+            String kept = result.backupDir() == null ? ""
+                    : tr(" (previous version kept in " + result.backupDir().getFileName() + ")",
+                    " (предыдущая версия сохранена в " + result.backupDir().getFileName() + ")");
+            return tr("Installed Starsector Coop v" + result.toVersion() + kept + ".",
+                    "Установлен Starsector Coop v" + result.toVersion() + kept + ".");
+        }
+        return result.summary();
+    }
+
+    private CoopModInstaller.ProgressListener progressToUi() {
+        return (stage, percent) -> SwingUtilities.invokeLater(() -> {
+            if (updateChip != null) {
+                updateChip.setEnabled(false);
+                updateChip.setIcon(CoopIcons.of(CoopIcons.Symbol.BUSY, 14));
+                updateChip.setForeground(CoopTheme.ACCENT);
+                updateChip.setText(percent >= 0
+                        ? tr("Downloading ", "Скачивание ") + percent + "%" : stage);
+                updateChip.setVisible(true);
+            }
+            if (installProgressBar != null) {
+                if (percent >= 0) {
+                    installProgressBar.setIndeterminate(false);
+                    installProgressBar.setValue(percent);
+                } else {
+                    installProgressBar.setIndeterminate(true);
+                }
+                installProgressBar.setString(stage);
+                installProgressBar.setVisible(true);
+            }
+        });
+    }
+
+    private void hideInstallProgress() {
+        if (installProgressBar != null) {
+            installProgressBar.setIndeterminate(false);
+            installProgressBar.setValue(0);
+            installProgressBar.setString("");
+            installProgressBar.setVisible(false);
+        }
+    }
+
     /**
      * Downloads the latest release archive from GitHub, unpacks it into {@code mods/coop}, patches
      * {@code vmparams}, and enables {@code "coop"} in {@code enabled_mods.json}.
@@ -3560,6 +4055,10 @@ public final class CoopLauncherApp {
         }
         if (gameRunning) {
             fail("Close Starsector before installing or updating the mod.");
+            return;
+        }
+        if (updateStageRunning.get()) {
+            fail("An update is already downloading. Wait for it to finish, then try again.");
             return;
         }
         if (!modInstallRunning.compareAndSet(false, true)) {

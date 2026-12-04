@@ -105,6 +105,34 @@ class CoopLauncherConfigTest {
     }
 
     @Test
+    void theAutoUpdateSwitchRoundTripsAndCanBeSavedWithoutALaunch(@TempDir Path temp)
+            throws IOException {
+        CoopLauncherConfig config = CoopLauncherConfig.parse("{\"coop.partnerColor\":\"teal\"}");
+
+        JSONObject written = reparse(config.compose(true, owned(
+                CoopLauncherConfig.HOST_PORT, "7777",
+                CoopLauncherConfig.AUTO_UPDATE, "true")));
+        assertEquals("true", written.optString(CoopLauncherConfig.AUTO_UPDATE),
+                "the launcher writes the switch like any other launch key");
+
+        JSONObject off = reparse(config.compose(true, owned(
+                CoopLauncherConfig.HOST_PORT, "7777",
+                CoopLauncherConfig.AUTO_UPDATE, "")));
+        assertFalse(off.has(CoopLauncherConfig.AUTO_UPDATE),
+                "off is the registry default, so the key is dropped rather than stored as false");
+
+        Path file = temp.resolve("coop_options.json.data");
+        Files.writeString(file, written.toString(), StandardCharsets.UTF_8);
+        assertTrue(CoopLauncherConfig.setValue(file.toFile(), CoopLauncherConfig.AUTO_UPDATE, ""));
+        JSONObject afterOff = reparse(Files.readString(file, StandardCharsets.UTF_8));
+        assertFalse(afterOff.has(CoopLauncherConfig.AUTO_UPDATE));
+        assertEquals("teal", afterOff.optString("coop.partnerColor"),
+                "a preference write keeps every key the launcher does not own");
+        assertFalse(CoopLauncherConfig.setValue(file.toFile(), CoopLauncherConfig.AUTO_UPDATE, ""),
+                "writing the same value again is a no-op");
+    }
+
+    @Test
     void aPasswordALegacyLauncherLeftInTheFileIsDroppedOnTheNextWrite() {
         // R2c: the launcher stopped writing coop.password; the secret goes to the game in its
         // environment. An install upgraded from an older build still carries the key, so the write

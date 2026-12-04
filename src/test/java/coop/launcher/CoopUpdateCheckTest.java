@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -294,6 +295,51 @@ class CoopUpdateCheckTest {
         CoopInstallCheck.Row aheadRow = CoopUpdateCheck.row(ahead, "0.2.5");
         assertEquals(CoopInstallCheck.Status.OK, aheadRow.status());
         assertTrue(aheadRow.detail().contains("ahead of GitHub release 0.2.4"), aheadRow.detail());
+    }
+
+    @Test
+    void aReleaseAssetCarriesTheSha256DigestGitHubPublishes() {
+        String body = """
+                {
+                  "tag_name": "v0.5.0",
+                  "html_url": "https://github.com/openmans/starsector-coop/releases/tag/v0.5.0",
+                  "assets": [
+                    {
+                      "name": "coop-0.5.0.zip",
+                      "browser_download_url": "https://github.com/openmans/starsector-coop/releases/download/v0.5.0/coop-0.5.0.zip",
+                      "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    }
+                  ]
+                }
+                """;
+
+        CoopUpdateCheck.ReleaseAsset asset = CoopUpdateCheck.parseReleaseAsset(body);
+
+        assertNotNull(asset);
+        assertEquals("0.5.0", asset.version());
+        assertEquals("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                asset.digest());
+    }
+
+    @Test
+    void aReleaseAssetWithoutADigestReportsAnEmptyOneRatherThanInventingIt() {
+        String body = """
+                {
+                  "tag_name": "v0.5.0",
+                  "html_url": "https://github.com/openmans/starsector-coop/releases/tag/v0.5.0",
+                  "assets": [
+                    {
+                      "name": "coop-0.5.0.zip",
+                      "browser_download_url": "https://github.com/openmans/starsector-coop/releases/download/v0.5.0/coop-0.5.0.zip"
+                    }
+                  ]
+                }
+                """;
+
+        CoopUpdateCheck.ReleaseAsset asset = CoopUpdateCheck.parseReleaseAsset(body);
+
+        assertNotNull(asset);
+        assertEquals("", asset.digest());
     }
 
     private static CoopUpdateCheck.Outcome evaluate(String current, int status, String body) {
