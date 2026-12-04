@@ -160,6 +160,13 @@ public final class CoopLiveCombatAuthority {
      * one set because there was one partner; "whose ship is this" is now answered per player.
      */
     private final Map<String, Set<Integer>> ownedShipNetIdsByPlayer = new LinkedHashMap<>();
+    /**
+     * R11: sandbox hulls the host spawned for the guest. The sandbox has no mirror fleet to match
+     * member ids against, so the arena registers "this member id belongs to that player" here and
+     * discovery stamps the hull with the same ownership an ordinary mirror hull gets. The map is
+     * per battle and cleared with the rest of the authority state.
+     */
+    private final Map<String, String> sandboxOwnerByMemberId = new LinkedHashMap<>();
     /** One live pilot seat per client. A 1:1 battle has exactly one, the partner's. */
     private final Map<String, PilotSeat> seatsByPlayer = new LinkedHashMap<>();
     /**
@@ -441,6 +448,7 @@ public final class CoopLiveCombatAuthority {
         shipAliveLatch.clear();
         armorCache.clear();
         ownedShipNetIdsByPlayer.clear();
+        sandboxOwnerByMemberId.clear();
         seatsByPlayer.clear();
         lastSeatNetIdByPlayer.clear();
         clientsWithInit.clear();
@@ -542,6 +550,17 @@ public final class CoopLiveCombatAuthority {
                         && !pvp.guestPlayerId().isEmpty()) {
                     remoteOwned = true;
                     ownerPlayerId = pvp.guestPlayerId();
+                }
+            }
+            // R11: a sandbox hull the host spawned FOR the guest. The sandbox has no mirror fleet,
+            // so the arena registers the member id before the spawn and this is what makes the hull
+            // the guest's - owned for seating and input, exactly like a mirror hull.
+            if (!remoteOwned && !fighter && owner == 0 && !memberId.isEmpty()
+                    && session.sandboxSetup() != null) {
+                String sandboxPlayer = sandboxOwnerByMemberId.get(memberId);
+                if (sandboxPlayer != null && !sandboxPlayer.isEmpty()) {
+                    remoteOwned = true;
+                    ownerPlayerId = sandboxPlayer;
                 }
             }
             if (remoteOwned) {
@@ -775,7 +794,7 @@ public final class CoopLiveCombatAuthority {
                     partner,
                     seatNetId,
                     initObjectives,
-                    observer, session.pvpSetup());
+                    observer, session.pvpSetup(), session.sandboxSetup());
             transport.sendTcp(CoopMessages.Type.COMBAT_INIT, CoopCombatNetCodec.encodeInit(init));
             CoopLog.info(CoopLiveCombatAuthority.class,
                     "Coop live combat: COMBAT_INIT battle=" + battleId
@@ -800,7 +819,7 @@ public final class CoopLiveCombatAuthority {
                     client,
                     seatNetId,
                     initObjectives,
-                    observer, session.pvpSetup());
+                    observer, session.pvpSetup(), session.sandboxSetup());
             transport.sendTcp(client, CoopMessages.Type.COMBAT_INIT, CoopCombatNetCodec.encodeInit(init));
             CoopLog.info(CoopLiveCombatAuthority.class,
                     "Coop live combat: COMBAT_INIT battle=" + battleId
@@ -861,7 +880,7 @@ public final class CoopLiveCombatAuthority {
                     client,
                     seatNetId,
                     initObjectives,
-                    observer, session.pvpSetup());
+                    observer, session.pvpSetup(), session.sandboxSetup());
             if (isSoleClient(client)) {
                 transport.sendTcp(CoopMessages.Type.COMBAT_INIT, CoopCombatNetCodec.encodeInit(init));
             } else {
@@ -958,7 +977,7 @@ public final class CoopLiveCombatAuthority {
     /** One addressed-or-sole {@code COMBAT_INIT} for a client, from the battle's cached geometry. */
     private void sendInitFrame(String client, int seatNetId, boolean observer) {
         CombatInit init = new CombatInit(session.battleId(), initMapWidth, initMapHeight,
-                authorityName, client, seatNetId, initObjectives, observer, session.pvpSetup());
+                authorityName, client, seatNetId, initObjectives, observer, session.pvpSetup(), session.sandboxSetup());
         String body = CoopCombatNetCodec.encodeInit(init);
         if (isSoleClient(client)) {
             transport.sendTcp(CoopMessages.Type.COMBAT_INIT, body);
@@ -1147,6 +1166,103 @@ public final class CoopLiveCombatAuthority {
         CoopLog.info(CoopLiveCombatAuthority.class, "Coop live combat: released pilot seat of "
                 + (playerId.isEmpty() ? "an unnamed client" : playerId) + " (ship netId="
                 + seat.netId + ")");
+    }
+
+    /**
+     * R11: registers a member id the sandbox spawned for {@code playerId}. Discovery calls this map
+     * the same way it calls the mirror roster: the hull becomes the player's, which is what lets the
+     * seat and the input gate treat it as theirs.
+     */
+    public void registerSandboxOwner(String memberId, String playerId) {
+        String member = memberId == null ? "" : memberId.trim();
+        String player = playerId == null ? "" : playerId.trim();
+        if (member.isEmpty() || player.isEmpty()) {
+            return;
+        }
+        sandboxOwnerByMemberId.put(member, player);
+    }
+
+    /** Forgets every sandbox owner: the arena ended, or the battle was reset. */
+    public void clearSandboxOwners() {
+        sandboxOwnerByMemberId.clear();
+    }
+
+    /** The live-stream net id of one engine hull, or 0 when the stream has not discovered it. */
+    public int netIdOf(ShipAPI ship) {
+        if (ship == null) {
+            return 0;
+        }
+        Integer netId = shipToNetId.get(ship);
+        return netId == null ? 0 : netId;
+    }
+
+    /** The engine hull a net id names, or null. */
+    public ShipAPI shipOfNetId(int netId) {
+        return netId <= 0 ? null : netIdToShip.get(netId);
+    }
+
+    /** The player seated in a hull, or empty. Used by the sandbox to keep its roster honest. */
+    public String seatedPlayerOfNetId(int netId) {
+        for (PilotSeat seat : seatsByPlayer.values()) {
+            if (seat.netId == netId) {
+                return seat.playerId == null ? "" : seat.playerId;
+            }
+        }
+        return "";
+    }
+
+    /**
+     * R11: puts one client on an arbitrary friendly sandbox hull, bypassing the "own hulls first"
+     * ring the X key walks. The sandbox's whole point is that any hull on the player side is flyable;
+     * the ring exists for campaign fleets, where a pilot's own ships are the only ones it owns.
+     *
+     * @return true when the seat is now that client's
+     */
+    public boolean seatSandboxPilot(String playerId, int netId) {
+        String player = playerId == null ? "" : playerId.trim();
+        if (player.isEmpty() || session.isObserverPlayer(player)) {
+            return false;
+        }
+        ShipAPI ship = netIdToShip.get(netId);
+        if (ship == null || !isFlying(ship) || safeOwner(ship) != 0 || ship == localPlayerShip()) {
+            return false;
+        }
+        PilotSeat existing = seatsByPlayer.get(player);
+        if (existing != null && existing.netId == netId) {
+            return true;
+        }
+        for (PilotSeat seat : seatsByPlayer.values()) {
+            if (seat.ship == ship && !player.equals(seat.playerId)) {
+                return false; // somebody else is already flying this hull
+            }
+        }
+        attachRemotePilot(player, ship, netId);
+        sendPilotSwitch(session.battleId(), player, netId, safeShipName(ship));
+        CoopLog.info(CoopLiveCombatAuthority.class, "Coop sandbox: seated " + player
+                + " on netId=" + netId + " (" + safeShipName(ship) + ")");
+        return true;
+    }
+
+    /** R11: releases a client's sandbox seat and hands the hull back to its own AI. */
+    public void releaseSandboxSeat(String playerId) {
+        String player = playerId == null ? "" : playerId.trim();
+        if (player.isEmpty()) {
+            return;
+        }
+        PilotSeat seat = seatsByPlayer.remove(player);
+        lastSeatNetIdByPlayer.remove(player);
+        session.clearPilotShip(player);
+        if (player.equals(session.partnerPlayerId())) {
+            session.setPilotedShipNetId(0);
+        }
+        if (seat != null && seat.ship != null && seat.ship.isAlive()) {
+            try {
+                seat.ship.resetDefaultAI();
+            } catch (RuntimeException | LinkageError ignored) {
+            }
+        }
+        sendPilotSwitch(session.battleId(), player, 0, "");
+        CoopLog.info(CoopLiveCombatAuthority.class, "Coop sandbox: released the seat of " + player);
     }
 
     /** A client removed from the roster loses its seat; the rest of the battle keeps flying. */

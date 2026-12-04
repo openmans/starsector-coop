@@ -36,6 +36,7 @@ import coop.combat.live.CoopCombatNetCodec.BeamStateBatch;
 import coop.combat.live.CoopCombatNetCodec.CombatEvent;
 import coop.combat.live.CoopCombatNetCodec.MissileSample;
 import coop.combat.live.CoopCombatNetCodec.MissileStateBatch;
+import coop.combat.live.CoopCombatNetCodec.PilotInput;
 import coop.combat.live.CoopCombatNetCodec.ProjectileHit;
 import coop.combat.live.CoopCombatNetCodec.ProjectileHitBatch;
 import coop.combat.live.CoopCombatNetCodec.ProjectileSpawn;
@@ -121,6 +122,12 @@ public final class CoopLiveCombatClient {
     private boolean arenaInitialized;
     /** R5: the duel's battle-end hold has been applied to this arena's engine. */
     private boolean pvpDoNotEndApplied;
+    /**
+     * R11: while the sandbox panel is open the pilot is typing into it, not flying. A neutral packet
+     * is still sent every interval so the authority's remote-pilot AI does not time the seat out and
+     * fall back to vanilla AI - the hull coasts, the seat stays.
+     */
+    private boolean inputSuppressed;
     /** First streamed ship and the first-frame stamp: the two numbers a stuck-arena log needs. */
     private boolean firstSpawnLogged;
     private boolean noSpawnWarned;
@@ -406,8 +413,14 @@ public final class CoopLiveCombatClient {
                 // back to the vanilla AI - so nobody controlled the ship at all.
                 if (piloted != null && nowMillis >= nextInputAtMillis) {
                     nextInputAtMillis = nowMillis + INPUT_INTERVAL_MILLIS;
+                    PilotInput packet = cap.input();
+                    if (inputSuppressed) {
+                        // No commands, no fire: the panel owns the keys this frame.
+                        packet = new PilotInput(packet.battleId(), packet.seq() + 1,
+                                packet.shipNetId(), 0, packet.mouseX(), packet.mouseY(), 0, 0);
+                    }
                     transport.sendUdp(CoopMessages.Type.COMBAT_INPUT,
-                            CoopCombatNetCodec.encodeInput(cap.input()), nowMillis);
+                            CoopCombatNetCodec.encodeInput(packet), nowMillis);
                 }
             }
 
@@ -454,6 +467,18 @@ public final class CoopLiveCombatClient {
         }
     }
 
+    /**
+     * R11: true while the sandbox panel owns the keys. The pilot's input stream still ticks with a
+     * neutral packet, so the seat is kept and the hull coasts instead of being handed to the AI.
+     */
+    public void setInputSuppressed(boolean value) {
+        inputSuppressed = value;
+    }
+
+    public boolean isInputSuppressed() {
+        return inputSuppressed;
+    }
+
     public void forceExit(CombatEngineAPI engine) {
         if (engine != null) {
             try {
@@ -468,6 +493,7 @@ public final class CoopLiveCombatClient {
     public void resetState() {
         arenaInitialized = false;
         pvpDoNotEndApplied = false;
+        inputSuppressed = false;
         noSeatLogged = false;
         firstSpawnLogged = false;
         noSpawnWarned = false;

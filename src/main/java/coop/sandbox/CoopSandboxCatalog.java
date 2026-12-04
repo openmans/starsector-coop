@@ -1,0 +1,563 @@
+package coop.sandbox;
+
+import com.fs.starfarer.api.Global;
+import com.fs.starfarer.api.SettingsAPI;
+import com.fs.starfarer.api.campaign.SectorAPI;
+import com.fs.starfarer.api.combat.ShipAPI;
+import com.fs.starfarer.api.combat.ShipHullSpecAPI;
+import com.fs.starfarer.api.combat.ShipVariantAPI;
+import com.fs.starfarer.api.loading.HullModSpecAPI;
+import com.fs.starfarer.api.loading.VariantSource;
+import com.fs.starfarer.api.loading.WeaponSlotAPI;
+import com.fs.starfarer.api.loading.WeaponSpecAPI;
+import coop.util.CoopLog;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * R11: the one place that reads the game's hull, variant, weapon and hullmod catalogs for the
+ * sandbox.
+ *
+ * <p>Everything the pure panel needs is handed to it as records; this adapter is where those records
+ * come from. It is also the only place that builds a fit into a real {@link ShipVariantAPI}, and it
+ * builds it the one way the requirement asks for: a fresh variant with a <em>unique</em> id, an empty
+ * hull as the base, and the fit applied on top. The unique id matters on the wire - the guest's
+ * {@code buildSyncedMember} only applies the streamed weapons/mods when the variant id is unknown to
+ * its own settings, which is exactly what makes a refit that removes a hullmod actually lose it on
+ * the other machine instead of inheriting the stock variant's mods.
+ *
+ * <p>All engine reads are guarded: a missing settings object (a test JVM, a load in progress) yields
+ * an empty catalog, never an exception into a combat frame.
+ */
+public final class CoopSandboxCatalog {
+
+    /** Prefix of the picker's "empty hull" choice. */
+    public static final String EMPTY_PREFIX = "sbx_empty_";
+    /** Prefix of every variant this adapter builds; deliberately not a real variant id. */
+    public static final String VARIANT_PREFIX = "sbx_fit_";
+
+    private final Map<String, List<CoopSandboxVariants.Choice>> variantCache = new HashMap<>();
+    private final Map<String, List<CoopSandboxFitRules.Slot>> slotCache = new HashMap<>();
+    private final Map<String, List<CoopSandboxFitRules.Mod>> modCache = new HashMap<>();
+    private final Map<String, List<CoopSandboxFitRules.Weapon>> weaponCache = new HashMap<>();
+    private final Map<String, CoopSandboxFit> stockFitCache = new HashMap<>();
+    private final Map<String, String> weaponNameCache = new HashMap<>();
+    private List<CoopSandboxHull> hullCache;
+    private List<CoopSandboxFitRules.Weapon> allWeapons;
+    private Set<String> emptyVariantIds;
+    private long variantSeq;
+    private boolean hullFailureLogged;
+
+    // ---- hull picker ----------------------------------------------------------------------------
+
+    /**
+     * Every hull the game knows, once per process. A failure is logged once and yields the hulls
+     * read so far (usually none), so a broken settings read cannot take the panel down.
+     */
+    public List<CoopSandboxHull> hulls() {
+        List<CoopSandboxHull> cached = hullCache;
+        if (cached != null) {
+            return cached;
+        }
+        List<CoopSandboxHull> out = new ArrayList<>();
+        try {
+            SettingsAPI settings = Global.getSettings();
+            SectorAPI sector = Global.getSector();
+            if (settings == null) {
+                hullCache = List.of();
+                return hullCache;
+            }
+            for (ShipHullSpecAPI spec : settings.getAllShipHullSpecs()) {
+                if (spec == null || spec.getHullId() == null || spec.getHullId().isBlank()) {
+                    continue;
+                }
+                out.add(hullOf(spec, settings, sector));
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            if (!hullFailureLogged) {
+                hullFailureLogged = true;
+                CoopLog.warn(CoopSandboxCatalog.class,
+                        "Coop sandbox: could not read the hull catalog", ex);
+            }
+        }
+        out.sort(CoopSandboxHull::compare);
+        hullCache = List.copyOf(out);
+        return hullCache;
+    }
+
+    /** The hull choices for one filter, in size/name order. */
+    public List<CoopSandboxHull> hulls(CoopSandboxFilters filter) {
+        return (filter == null ? CoopSandboxFilters.any() : filter).apply(hulls());
+    }
+
+    private static CoopSandboxHull hullOf(ShipHullSpecAPI spec, SettingsAPI settings,
+                                          SectorAPI sector) {
+        Set<ShipHullSpecAPI.ShipTypeHints> hints = spec.getHints() == null
+                ? Set.of() : new LinkedHashSet<>(spec.getHints());
+        boolean station = hints.contains(ShipHullSpecAPI.ShipTypeHints.STATION);
+        boolean module = hints.contains(ShipHullSpecAPI.ShipTypeHints.MODULE);
+        boolean civilian = hints.contains(ShipHullSpecAPI.ShipTypeHints.CIVILIAN)
+                || safeCivilian(spec);
+        boolean fighter = spec.getHullSize() == ShipAPI.HullSize.FIGHTER;
+        boolean hidden = hints.contains(ShipHullSpecAPI.ShipTypeHints.HIDE_IN_CODEX);
+        int variants = 0;
+        try {
+            List<String> ids = settings.getHullIdToVariantListMap() == null ? null
+                    : settings.getHullIdToVariantListMap().getList(spec.getHullId());
+            variants = ids == null ? 0 : ids.size();
+        } catch (RuntimeException | LinkageError ignored) {
+        }
+        return new CoopSandboxHull(spec.getHullId(), spec.getHullName(), spec.getDesignation(),
+                CoopSandboxHull.Size.of(spec.getHullSize() == null ? "" : spec.getHullSize().name()),
+                spec.getManufacturer(), spec.getFleetPoints(),
+                spec.getTags() == null ? Set.of() : new LinkedHashSet<>(spec.getTags()),
+                station, module, civilian, fighter, hidden, variants);
+    }
+
+    private static boolean safeCivilian(ShipHullSpecAPI spec) {
+        try {
+            return spec.isCivilianNonCarrier();
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    // ---- variants -------------------------------------------------------------------------------
+
+    /** The stock + saved + empty choices for one hull, cached. */
+    public List<CoopSandboxVariants.Choice> variants(String hullId) {
+        String id = hullId == null ? "" : hullId.trim();
+        if (id.isEmpty()) {
+            return List.of();
+        }
+        List<CoopSandboxVariants.Choice> cached = variantCache.get(id);
+        if (cached != null) {
+            return cached;
+        }
+        List<String> defaults = new ArrayList<>();
+        List<String> saved = new ArrayList<>();
+        try {
+            SettingsAPI settings = Global.getSettings();
+            if (settings != null && settings.getHullIdToVariantListMap() != null) {
+                List<String> ids = settings.getHullIdToVariantListMap().getList(id);
+                if (ids != null) {
+                    Set<String> empties = emptyVariantIds();
+                    for (String variantId : ids) {
+                        if (variantId != null && !variantId.isBlank()
+                                && !empties.contains(variantId.trim())) {
+                            defaults.add(variantId.trim());
+                        }
+                    }
+                }
+            }
+            SectorAPI sector = Global.getSector();
+            if (sector != null && sector.getAutofitVariants() != null) {
+                List<ShipVariantAPI> variants = sector.getAutofitVariants().getTargetVariants(id);
+                if (variants != null) {
+                    for (ShipVariantAPI variant : variants) {
+                        if (variant != null && variant.getHullVariantId() != null
+                                && !variant.getHullVariantId().isBlank()) {
+                            saved.add(variant.getHullVariantId().trim());
+                        }
+                    }
+                }
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopSandboxCatalog.class, "Coop sandbox: could not read variants for "
+                    + id, ex);
+        }
+        List<CoopSandboxVariants.Choice> out = CoopSandboxVariants.build(id, defaults, saved,
+                EMPTY_PREFIX + id);
+        variantCache.put(id, out);
+        return out;
+    }
+
+    private Set<String> emptyVariantIds() {
+        Set<String> cached = emptyVariantIds;
+        if (cached != null) {
+            return cached;
+        }
+        Set<String> out = new LinkedHashSet<>();
+        try {
+            SettingsAPI settings = Global.getSettings();
+            SectorAPI sector = Global.getSector();
+            if (settings != null && sector != null) {
+                for (String id : sector.getAllEmptyVariantIds()) {
+                    if (id != null && !id.isBlank()) {
+                        out.add(id.trim());
+                    }
+                }
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopSandboxCatalog.class,
+                    "Coop sandbox: could not read the empty-variant list", ex);
+        }
+        emptyVariantIds = out;
+        return out;
+    }
+
+    /** True when this picker id means "the bare hull". */
+    public static boolean isEmptyChoice(String variantId) {
+        return variantId == null || variantId.isBlank() || variantId.startsWith(EMPTY_PREFIX);
+    }
+
+    // ---- fits -----------------------------------------------------------------------------------
+
+    /**
+     * Builds a fresh variant for one sandbox hull: the chosen stock variant (or an empty hull) as
+     * the base, the fit applied on top, and a unique variant id so the client's projection also
+     * starts from empty and applies exactly this fit. Never null when the hull exists; null when it
+     * does not.
+     */
+    public ShipVariantAPI buildVariant(String hullId, String variantId, CoopSandboxFit fit) {
+        String hull = hullId == null ? "" : hullId.trim();
+        if (hull.isEmpty()) {
+            return null;
+        }
+        CoopSandboxFit value = fit == null ? CoopSandboxFit.empty() : fit;
+        try {
+            SettingsAPI settings = Global.getSettings();
+            if (settings == null) {
+                return null;
+            }
+            ShipHullSpecAPI spec = settings.getHullSpec(hull);
+            if (spec == null) {
+                return null;
+            }
+            ShipVariantAPI variant = null;
+            if (!isEmptyChoice(variantId)) {
+                try {
+                    ShipVariantAPI stock = settings.getVariant(variantId.trim());
+                    if (stock != null && stock.getHullSpec() != null
+                            && hull.equals(stock.getHullSpec().getHullId())) {
+                        variant = stock.clone();
+                    }
+                } catch (RuntimeException | LinkageError ex) {
+                    CoopLog.info(CoopSandboxCatalog.class, "Coop sandbox: variant "
+                            + variantId + " could not be loaded; using its empty hull");
+                }
+            }
+            if (variant == null) {
+                variant = settings.createEmptyVariant(EMPTY_PREFIX + hull, spec);
+            }
+            variant.setHullSpecAPI(spec);
+            variant.setHullVariantId(VARIANT_PREFIX + hull + "_" + (++variantSeq));
+            variant.setSource(VariantSource.REFIT);
+            if (variant.getNonBuiltInWeaponSlots() != null) {
+                for (String slot : new ArrayList<>(variant.getNonBuiltInWeaponSlots())) {
+                    variant.clearSlot(slot);
+                }
+            }
+            if (variant.getNonBuiltInHullmods() != null) {
+                for (String mod : new ArrayList<>(variant.getNonBuiltInHullmods())) {
+                    variant.removeMod(mod);
+                }
+            }
+            variant.clearPermaMods();
+            for (CoopSandboxFit.Fitted fitted : value.weapons()) {
+                if (!fitted.isFitted()) {
+                    continue;
+                }
+                try {
+                    variant.addWeapon(fitted.slotId(), fitted.weaponId());
+                } catch (RuntimeException | LinkageError ex) {
+                    CoopLog.info(CoopSandboxCatalog.class, "Coop sandbox: weapon "
+                            + fitted.weaponId() + " refused by slot " + fitted.slotId()
+                            + "; the fit continues without it");
+                }
+            }
+            for (String mod : value.hullMods()) {
+                try {
+                    if (!variant.hasHullMod(mod)) {
+                        variant.addMod(mod);
+                    }
+                } catch (RuntimeException | LinkageError ex) {
+                    CoopLog.info(CoopSandboxCatalog.class,
+                            "Coop sandbox: hullmod " + mod + " refused; the fit continues without it");
+                }
+            }
+            for (String mod : value.sMods()) {
+                try {
+                    variant.addPermaMod(mod, true);
+                } catch (RuntimeException | LinkageError ex) {
+                    CoopLog.info(CoopSandboxCatalog.class,
+                            "Coop sandbox: S-mod " + mod + " refused; the fit continues without it");
+                }
+            }
+            variant.setNumFluxVents(value.vents());
+            variant.setNumFluxCapacitors(value.caps());
+            variant.autoGenerateWeaponGroups();
+            return variant;
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopSandboxCatalog.class,
+                    "Coop sandbox: could not build a variant for " + hull, ex);
+            return null;
+        }
+    }
+
+    /** The fit a live variant currently has, as the panel edits it. Never null. */
+    public CoopSandboxFit fitOf(ShipVariantAPI variant) {
+        if (variant == null) {
+            return CoopSandboxFit.empty();
+        }
+        try {
+            List<CoopSandboxFit.Fitted> weapons = new ArrayList<>();
+            if (variant.getFittedWeaponSlots() != null) {
+                for (String slot : variant.getFittedWeaponSlots()) {
+                    String weapon = variant.getWeaponId(slot);
+                    if (slot != null && !slot.isBlank() && weapon != null && !weapon.isBlank()) {
+                        weapons.add(new CoopSandboxFit.Fitted(slot, weapon));
+                    }
+                }
+            }
+            List<String> mods = variant.getNonBuiltInHullmods() == null ? List.of()
+                    : new ArrayList<>(variant.getNonBuiltInHullmods());
+            List<String> sMods = variant.getSMods() == null ? List.of()
+                    : new ArrayList<>(variant.getSMods());
+            return new CoopSandboxFit(weapons, mods, sMods, variant.getNumFluxVents(),
+                    variant.getNumFluxCapacitors());
+        } catch (RuntimeException | LinkageError ex) {
+            return CoopSandboxFit.empty();
+        }
+    }
+
+    /** The fit of a named stock variant, or empty when it cannot be read. Cached. */
+    public CoopSandboxFit stockFit(String hullId, String variantId) {
+        String key = (hullId == null ? "" : hullId.trim()) + "|"
+                + (variantId == null ? "" : variantId.trim());
+        CoopSandboxFit cached = stockFitCache.get(key);
+        if (cached != null) {
+            return cached;
+        }
+        CoopSandboxFit fit = CoopSandboxFit.empty();
+        try {
+            if (!isEmptyChoice(variantId) && Global.getSettings() != null) {
+                ShipVariantAPI variant = Global.getSettings().getVariant(variantId.trim());
+                if (variant != null) {
+                    fit = fitOf(variant);
+                }
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+        }
+        stockFitCache.put(key, fit);
+        return fit;
+    }
+
+    // ---- fit dialog metadata --------------------------------------------------------------------
+
+    /** Every mount of a hull, fittable or not; the dialog filters. Never null. */
+    public List<CoopSandboxFitRules.Slot> slots(String hullId) {
+        String id = hullId == null ? "" : hullId.trim();
+        if (id.isEmpty()) {
+            return List.of();
+        }
+        List<CoopSandboxFitRules.Slot> cached = slotCache.get(id);
+        if (cached != null) {
+            return cached;
+        }
+        List<CoopSandboxFitRules.Slot> out = new ArrayList<>();
+        try {
+            SettingsAPI settings = Global.getSettings();
+            ShipHullSpecAPI spec = settings == null ? null : settings.getHullSpec(id);
+            if (spec != null && spec.getAllWeaponSlotsCopy() != null) {
+                for (WeaponSlotAPI slot : spec.getAllWeaponSlotsCopy()) {
+                    if (slot == null || slot.getId() == null) {
+                        continue;
+                    }
+                    out.add(new CoopSandboxFitRules.Slot(slot.getId(),
+                            slot.getSlotSize() == null ? "" : slot.getSlotSize().name(),
+                            slot.getWeaponType() == null ? "" : slot.getWeaponType().name(),
+                            slot.isBuiltIn(), slot.isDecorative(), slot.isSystemSlot(),
+                            slot.isHidden()));
+                }
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopSandboxCatalog.class,
+                    "Coop sandbox: could not read the mounts of " + id, ex);
+        }
+        slotCache.put(id, out);
+        return out;
+    }
+
+    /** The weapons that fit one mount, larger first. Never null. */
+    public List<CoopSandboxFitRules.Weapon> weapons(String hullId, String slotId) {
+        String hull = hullId == null ? "" : hullId.trim();
+        String slot = slotId == null ? "" : slotId.trim();
+        String key = hull + "|" + slot;
+        List<CoopSandboxFitRules.Weapon> cached = weaponCache.get(key);
+        if (cached != null) {
+            return cached;
+        }
+        List<CoopSandboxFitRules.Weapon> out = new ArrayList<>();
+        try {
+            SettingsAPI settings = Global.getSettings();
+            ShipHullSpecAPI spec = settings == null ? null : settings.getHullSpec(hull);
+            WeaponSlotAPI slotApi = spec == null ? null : spec.getWeaponSlotAPI(slot);
+            if (slotApi != null) {
+                List<CoopSandboxFitRules.Weapon> all = allWeapons();
+                for (CoopSandboxFitRules.Weapon weapon : all) {
+                    if (!CoopSandboxFitRules.isCompatible(pureSlot(slotApi), weapon)) {
+                        continue;
+                    }
+                    WeaponSpecAPI weaponSpec = settings.getWeaponSpec(weapon.weaponId());
+                    boolean engineAccepts;
+                    try {
+                        engineAccepts = weaponSpec != null && slotApi.weaponFits(weaponSpec);
+                    } catch (RuntimeException | LinkageError ex) {
+                        engineAccepts = true; // the pure rule already said yes
+                    }
+                    if (engineAccepts) {
+                        out.add(weapon);
+                    }
+                }
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopSandboxCatalog.class,
+                    "Coop sandbox: could not read weapons for " + hull + "/" + slot, ex);
+        }
+        weaponCache.put(key, out);
+        return out;
+    }
+
+    private List<CoopSandboxFitRules.Weapon> allWeapons() {
+        List<CoopSandboxFitRules.Weapon> cached = allWeapons;
+        if (cached != null) {
+            return cached;
+        }
+        List<CoopSandboxFitRules.Weapon> out = new ArrayList<>();
+        try {
+            SettingsAPI settings = Global.getSettings();
+            if (settings != null) {
+                for (WeaponSpecAPI spec : settings.getActuallyAllWeaponSpecs()) {
+                    if (spec == null || spec.getWeaponId() == null
+                            || spec.getWeaponId().isBlank()) {
+                        continue;
+                    }
+                    CoopSandboxFitRules.Weapon weapon = new CoopSandboxFitRules.Weapon(
+                            spec.getWeaponId(), spec.getWeaponName(),
+                            spec.getSize() == null ? "" : spec.getSize().name(),
+                            spec.getType() == null ? "" : spec.getType().name(), 0, false,
+                            spec.getTags() == null ? Set.of()
+                                    : new LinkedHashSet<>(spec.getTags()));
+                    if (weapon.isFittable()) {
+                        out.add(weapon);
+                    }
+                }
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopSandboxCatalog.class,
+                    "Coop sandbox: could not read the weapon catalog", ex);
+        }
+        out.sort((left, right) -> left.name().compareToIgnoreCase(right.name()));
+        allWeapons = List.copyOf(out);
+        return allWeapons;
+    }
+
+    private static CoopSandboxFitRules.Slot pureSlot(WeaponSlotAPI slot) {
+        return new CoopSandboxFitRules.Slot(slot.getId(),
+                slot.getSlotSize() == null ? "" : slot.getSlotSize().name(),
+                slot.getWeaponType() == null ? "" : slot.getWeaponType().name(),
+                slot.isBuiltIn(), slot.isDecorative(), slot.isSystemSlot(), slot.isHidden());
+    }
+
+    /** The hullmods the fit dialog may toggle for a hull, by name. Never null. */
+    public List<CoopSandboxFitRules.Mod> mods(String hullId) {
+        String id = hullId == null ? "" : hullId.trim();
+        if (id.isEmpty()) {
+            return List.of();
+        }
+        List<CoopSandboxFitRules.Mod> cached = modCache.get(id);
+        if (cached != null) {
+            return cached;
+        }
+        List<CoopSandboxFitRules.Mod> out = new ArrayList<>();
+        try {
+            SettingsAPI settings = Global.getSettings();
+            ShipHullSpecAPI spec = settings == null ? null : settings.getHullSpec(id);
+            if (spec != null && settings.getAllHullModSpecs() != null) {
+                boolean dHull = spec.isDHull();
+                Set<String> builtIn = new LinkedHashSet<>();
+                if (spec.getBuiltInMods() != null) {
+                    for (String mod : spec.getBuiltInMods()) {
+                        if (mod != null) {
+                            builtIn.add(mod.trim());
+                        }
+                    }
+                }
+                for (HullModSpecAPI mod : settings.getAllHullModSpecs()) {
+                    if (mod == null || mod.getId() == null || mod.getId().isBlank()
+                            || builtIn.contains(mod.getId())) {
+                        continue;
+                    }
+                    CoopSandboxFitRules.Mod value = new CoopSandboxFitRules.Mod(mod.getId(),
+                            mod.getDisplayName(), mod.isHidden(), mod.isHiddenEverywhere(),
+                            mod.hasTag("dmod"), 0);
+                    if (value.selectable(dHull)) {
+                        out.add(value);
+                    }
+                }
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopSandboxCatalog.class,
+                    "Coop sandbox: could not read hullmods for " + id, ex);
+        }
+        out.sort((left, right) -> left.name().compareToIgnoreCase(right.name()));
+        modCache.put(id, out);
+        return out;
+    }
+
+    /** A weapon's display name, or its id when the catalog cannot name it. Cached. */
+    public String weaponName(String weaponId) {
+        String id = weaponId == null ? "" : weaponId.trim();
+        if (id.isEmpty()) {
+            return "";
+        }
+        String cached = weaponNameCache.get(id);
+        if (cached != null) {
+            return cached;
+        }
+        String name = id;
+        try {
+            SettingsAPI settings = Global.getSettings();
+            WeaponSpecAPI spec = settings == null ? null : settings.getWeaponSpec(id);
+            if (spec != null && spec.getWeaponName() != null && !spec.getWeaponName().isBlank()) {
+                name = spec.getWeaponName();
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+        }
+        weaponNameCache.put(id, name);
+        return name;
+    }
+
+    /** Clears the per-session caches; a game load changes the variant catalog under a pump. */
+    public void resetCaches() {
+        variantCache.clear();
+        slotCache.clear();
+        modCache.clear();
+        weaponCache.clear();
+        stockFitCache.clear();
+        weaponNameCache.clear();
+        hullCache = null;
+        allWeapons = null;
+        emptyVariantIds = null;
+    }
+
+    /** The slot's size/type names, for a label; kept here so the pure row does not parse them. */
+    public static String slotLabel(CoopSandboxFitRules.Slot slot) {
+        if (slot == null) {
+            return "";
+        }
+        return slot.slotId() + " [" + slot.describe() + "]";
+    }
+
+    /** The engine's hull-size order as a lower-case word, for diagnostics. */
+    public static String sizeName(CoopSandboxHull.Size size) {
+        return size == null ? "other" : size.name().toLowerCase(Locale.ROOT);
+    }
+}

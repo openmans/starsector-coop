@@ -164,6 +164,7 @@ public class CoopBattleStatusCombatPlugin extends BaseEveryFrameCombatPlugin {
             CoopBattleBridge bridge = CoopBattleBridge.active();
             if (bridge != null) {
                 bridge.renderPvpOverlay(viewport);
+                bridge.renderSandboxOverlay(viewport);
             }
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopBattleStatusCombatPlugin.class, "Coop PvP result render failed", ex);

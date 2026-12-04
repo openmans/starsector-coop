@@ -689,6 +689,60 @@ public class CoopNetPump implements EveryFrameScript {
     private long pvpArmedAtMillis;
     /** How long an armed duel may wait for its combat frame before the arm is released. */
     private static final long PVP_ARM_TIMEOUT_MILLIS = 15_000L;
+
+    /**
+     * R11: the sandbox. The invitation is a conversation like the duel's; everything after it is
+     * one live arena whose roster, fits and seats are owned by {@link #sandboxAuthority} on the host
+     * and mirrored by the state snapshots on the guest.
+     */
+    private final coop.ui.CoopDialogController sandboxInviteDialogs =
+            new coop.ui.CoopDialogController("sandboxInvite", this::nowMillis);
+    private final coop.sandbox.CoopSandboxInviteLedger sandboxInvites =
+            new coop.sandbox.CoopSandboxInviteLedger();
+    private long sandboxInviteSeq;
+    private boolean sandboxExpiryNotified;
+    /** The hull the host chose as its starter, and the two members the synthetic battle was built with. */
+    private String sandboxHostVariantId = "";
+    private String sandboxHostMemberId = "";
+    private String sandboxTargetMemberId = "";
+    /** The host's arena, engine side; null when this side has none. */
+    private coop.sandbox.CoopSandboxAuthority sandboxAuthority;
+    /** The host's catalog (hulls/variants/fits) and the panel both sides draw. */
+    private final coop.sandbox.CoopSandboxCatalog sandboxCatalog =
+            new coop.sandbox.CoopSandboxCatalog();
+    private final coop.sandbox.CoopSandboxPanel sandboxPanel =
+            new coop.sandbox.CoopSandboxPanel();
+    private final coop.ui.CoopSandboxOverlay sandboxOverlay = new coop.ui.CoopSandboxOverlay();
+    /** The guest's copy of the host's roster, and the sequence of the last event line it printed. */
+    private coop.sandbox.CoopSandboxState sandboxClientState;
+    private long sandboxClientRevision;
+    private long sandboxClientEventSeq;
+    private boolean sandboxStateRequested;
+    /** True once a training sandbox has shown a combat frame; the campaign frame is then the return. */
+    private boolean sandboxAuthoritySawCombatFrame;
+    /** True while the host's picker holds its own hull's controls; released on close and reset. */
+    private boolean sandboxControlsLocked;
+    /** When the session was armed for a sandbox that has not produced a battle yet; 0 when none. */
+    private long sandboxArmedAtMillis;
+    /** How long an armed sandbox may wait for its combat frame before the arm is released. */
+    private static final long SANDBOX_ARM_TIMEOUT_MILLIS = 15_000L;
+    /** The filter the hull list was last built for, and the list itself; rebuilding 1,500 hulls per
+     * frame is wasted work when the filter did not move. */
+    private String sandboxHullsKey = "";
+    private java.util.List<coop.sandbox.CoopSandboxHull> sandboxHulls = java.util.List.of();
+    /** The variant list cache key, and the list. */
+    private String sandboxVariantsKey = "";
+    private java.util.List<coop.sandbox.CoopSandboxVariants.Choice> sandboxVariants =
+            java.util.List.of();
+    /** The fit-dialog cache: hull + slot + the last built weapon list. */
+    private String sandboxWeaponsKey = "";
+    private java.util.List<coop.sandbox.CoopSandboxFitRules.Weapon> sandboxWeapons =
+            java.util.List.of();
+    private String sandboxModsKey = "";
+    private java.util.List<coop.sandbox.CoopSandboxPanel.ModRow> sandboxMods = java.util.List.of();
+    private String sandboxSlotsKey = "";
+    private java.util.List<coop.sandbox.CoopSandboxPanel.SlotRow> sandboxSlots =
+            java.util.List.of();
     /** Baldur's Gate 3-style live dialog spectator window (auto-pulls partner into Host/Guest dialogs). */
     private final coop.ui.CoopDialogController dialogSpectatorDialogs =
             new coop.ui.CoopDialogController("dialogSpectator", this::nowMillis);
@@ -1290,6 +1344,11 @@ public class CoopNetPump implements EveryFrameScript {
                                             long nowMillis) {
                 liveCombatClientSawCombatFrame = true;
                 ensureLiveCombatClient().onFrame(engine, dt, events, nowMillis);
+                // R11: the guest's sandbox panel - the roster it was sent, its own seat, the fit
+                // draft. It draws over the puppet arena and sends commands to the host.
+                if (liveCombatSession.isSandboxBattle()) {
+                    tickSandboxClient(engine, events, nowMillis);
+                }
                 // R5: the guest's result screen. The verdict arrived as an EVT_PVP_RESULT on the
                 // stream and the client recorded it in the session; showing it here (and not inside
                 // the client) keeps one owner for the overlay on both sides.
@@ -1317,12 +1376,21 @@ public class CoopNetPump implements EveryFrameScript {
             @Override
             public String trainingBattleId() {
                 coop.pvp.CoopPvpSetup setup = liveCombatSession.pvpSetup();
-                return setup == null ? "" : setup.arenaId();
+                if (setup != null) {
+                    return setup.arenaId();
+                }
+                coop.sandbox.CoopSandboxSetup sandbox = liveCombatSession.sandboxSetup();
+                return sandbox == null ? "" : sandbox.arenaId();
             }
 
             @Override
             public void onClientPreCoreInput(
                     java.util.List<com.fs.starfarer.api.input.InputEventAPI> events) {
+                // R11: the sandbox panel owns its keys and clicks while it is open. Checked before
+                // the live client so a click on a panel row never also fires a weapon under it.
+                if (handleSandboxPanelInput(events)) {
+                    return;
+                }
                 // Only an arena that already exists can claim a key: building the client here would
                 // arm a live combat role from a plain right click in a solo battle.
                 coop.combat.live.CoopLiveCombatClient client = liveCombatClient;
@@ -1347,6 +1415,9 @@ public class CoopNetPump implements EveryFrameScript {
                     ensurePartnerMirrorsSpawned(engine, nowMillis);
                 } else {
                     pvpAuthoritySawCombatFrame = true;
+                    if (liveCombatSession.isSandboxBattle()) {
+                        sandboxAuthoritySawCombatFrame = true;
+                    }
                 }
                 if (liveCombatSession.role() != coop.combat.live.CoopLiveCombatSession.Role.AUTHORITY) {
                     if (!liveCombatSession.isAuthorityArmed()) {
@@ -1375,6 +1446,11 @@ public class CoopNetPump implements EveryFrameScript {
                     ensureLiveCombatAuthority().onFrame(engine, scoped, nowMillis);
                 } else {
                     ensureLiveCombatAuthority().onFrame(engine, memberIdsByPlayer, nowMillis);
+                }
+                // R11: the authority's sandbox tick runs after discovery, so a hull spawned this
+                // frame is bound to its net id on this same pass and the state snapshot names it.
+                if (liveCombatSession.isSandboxBattle()) {
+                    tickSandboxAuthority(engine, nowMillis);
                 }
                 // R5: the host's own result screen. The authority records the verdict in the session;
                 // this is the one place that can put it on the host's screen and end the arena.
@@ -1498,8 +1574,13 @@ public class CoopNetPump implements EveryFrameScript {
         // R5: the host's PvP button. Availability is read live (a session that entered a battle must
         // grey it out on the same frame), and the press opens the hull picker.
         this.intelFeed.setPvpHook(this::isPvpAvailable, this::requestPvpSetupDialog);
+        // R11: the host's Sandbox button. Same live-availability rule as the duel: a session that
+        // enters a battle greys it out on the same frame.
+        this.intelFeed.setSandboxHook(this::isSandboxAvailable, this::requestSandboxInvite);
         // R5: the duel's result screen is drawn by the combat plugin; the pump owns what it says.
         this.battleBridge.setPvpOverlaySource(() -> pvpOverlay);
+        // R11: the sandbox panel is drawn by the same combat plugin; the pump owns its state.
+        this.battleBridge.setSandboxOverlaySource(() -> sandboxOverlay);
         this.intelFeed.setDialogSpectatorHook(this::isDialogSpectatorRejoinAvailable,
                 this::dialogSpectatorRejoinLabel,
                 this::requestReopenDialogSpectator);
@@ -4803,6 +4884,7 @@ public class CoopNetPump implements EveryFrameScript {
         // R5: the PvP invitation controllers and the offer's expiry. Behind the same arbiter order as
         // everything else, so a duel prompt never fights a reconnect screen for the slot.
         tickPvp();
+        tickSandbox();
         tickCommsDialogs();
         tickDialogSpectator();
         t = profiler.split(SECTION_LOBBY, t);
@@ -6388,6 +6470,10 @@ public class CoopNetPump implements EveryFrameScript {
                  // Ally economy: the resume's first frames produce a fresh sample within two
                  // seconds, and an old one is already declared stale by the panel.
                  ALLY_ECONOMY,
+                 // R11: an offer belongs to an arena nobody has started, and an op belongs to a
+                 // battle that is over when the socket died. The host re-offers; the state snapshot
+                 // is re-sent on the next arena.
+                 SANDBOX_INVITE, SANDBOX_OP,
                  PING, PONG, UDP_PROBE, PATH_PROBE -> false;
         };
     }
@@ -6803,6 +6889,15 @@ public class CoopNetPump implements EveryFrameScript {
                 }
             } else if (isLiveCombatMessageType(type)) {
                 handleLiveCombatMessage(msg);
+            } else if (type == CoopMessages.Type.SANDBOX_OP
+                    || type == CoopMessages.Type.SANDBOX_INVITE) {
+                // R11: the sandbox is live only inside the battle. Its commands and snapshots must
+                // not wait for the campaign pump - that pump is stopped for as long as the arena is.
+                if (type == CoopMessages.Type.SANDBOX_OP) {
+                    handleSandboxOp(msg);
+                } else {
+                    handleSandboxInvite(msg);
+                }
             } else if (type == CoopMessages.Type.SESSION_RESUME_REQUEST) {
                 // R8.9: a guest that reconnects while this side is fighting can only be let back in
                 // from here. The campaign pump - the usual dispatch path - does not advance during a
@@ -7263,6 +7358,8 @@ public class CoopNetPump implements EveryFrameScript {
             case ALLY_JOIN_REPLY -> handleAllyJoinReply(message);
             case ALLY_JOIN_RESULT -> handleAllyJoinResult(message);
             case PVP_INVITE -> handlePvpInvite(message);
+            case SANDBOX_INVITE -> handleSandboxInvite(message);
+            case SANDBOX_OP -> handleSandboxOp(message);
             case DIALOG_SYNC -> handleDialogSync(message);
             case DIALOG_VOTE -> handleDialogVote(message);
             case COMBAT_INIT, COMBAT_SPAWN, COMBAT_STATE, COMBAT_INPUT, COMBAT_ARMOR_DELTA,
@@ -10314,9 +10411,23 @@ public class CoopNetPump implements EveryFrameScript {
 
         coop.ui.CoopReport.Session session = new coop.ui.CoopReport.Session(
                 roleText, stateText, remoteDisplayName(), peers, paused, pauseText);
-        return coop.ui.CoopReport.build(new coop.ui.CoopReport.Data(
+        String base = coop.ui.CoopReport.build(new coop.ui.CoopReport.Data(
                 modVersion, gitCommit, gameVersion, mods, session,
                 coop.util.CoopLog.recentLines(coop.util.CoopLog.RECENT_CAPACITY)));
+        // R11: the sandbox adds what only it knows - the arena, its counters and its event tail.
+        // The guest has a snapshot instead of an arena, so its section says so.
+        try {
+            String section = "";
+            if (sandboxAuthority != null && sandboxAuthority.isArmed()) {
+                section = coop.sandbox.CoopSandboxReport.section(sandboxAuthority.arena());
+            } else if (sandboxClientState != null) {
+                section = coop.sandbox.CoopSandboxReport.sectionFromState(sandboxClientState);
+            }
+            return coop.sandbox.CoopSandboxReport.append(base, section);
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop report could not add the sandbox section", ex);
+            return base;
+        }
     }
 
     /**
@@ -13682,6 +13793,1168 @@ public class CoopNetPump implements EveryFrameScript {
                         ? coop.ui.CoopDialogArbiter.DIALOG_SPECTATOR : null);
     }
 
+    // ---- R11: sandbox -------------------------------------------------------------------------
+
+    /**
+     * Host side: whether the Coop Session page should offer a sandbox right now. One guest (the
+     * arena is a two-pilot range), a live gameplay session, no battle and no outstanding offer -
+     * derived every frame, like the duel's button, so it cannot outlive the state it needs.
+     */
+    boolean isSandboxAvailable() {
+        try {
+            if (service.role() != CoopConnectionRole.HOST || sessionState.guestCount() != 1) {
+                return false;
+            }
+            return coop.sandbox.CoopSandboxPolicy.mayOfferSandbox(
+                    isGameplaySessionActive(),
+                    service.isConnected(),
+                    battleBridge.isAnyCoopBattleActive()
+                            || liveCombatSession.role() != coop.combat.live.CoopLiveCombatSession.Role.NONE,
+                    sandboxInvites.isPending(clockMillis.getAsLong()),
+                    1);
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    /** Host side: sends the sandbox invitation. Nothing starts until the guest accepts. */
+    void requestSandboxInvite() {
+        if (!isSandboxAvailable()) {
+            return;
+        }
+        String guestId = sessionState.guestIds().isEmpty() ? "" : sessionState.guestIds().get(0);
+        if (guestId.isEmpty()) {
+            return;
+        }
+        if (!sandboxMayRequest()) {
+            return;
+        }
+        try {
+            String variant = sandboxHostStarterVariant();
+            long now = clockMillis.getAsLong();
+            sandboxInviteSeq++;
+            coop.sandbox.CoopSandboxInvite invite = new coop.sandbox.CoopSandboxInvite(
+                    coop.sandbox.CoopSandboxInvite.newInviteId(sessionState.sessionId(),
+                            sandboxInviteSeq),
+                    sessionState.localPlayerId(), guestId, variant,
+                    sessionState.localName(), sessionState.guestDisplayName(guestId), now);
+            if (!sandboxInvites.open(invite, now)) {
+                coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                                "Co-op: the sandbox invitation could not be built.",
+                                "Кооп: приглашение в песочницу не удалось собрать."),
+                        null, coop.ui.CoopFeed.Severity.IMPORTANT);
+                return;
+            }
+            sandboxHostVariantId = variant;
+            sandboxExpiryNotified = false;
+            service.sendTo(guestId, CoopMessages.sandboxInvite(
+                    sessionState.sessionId(), service.nextSeq(), now,
+                    coop.sandbox.CoopSandboxInvite.encodeOffer(invite)));
+            service.flushOutbound();
+            CoopLog.info(CoopNetPump.class, "Coop sandbox: offer " + invite.inviteId()
+                    + " sent to " + describeAlly(guestId) + " hostVariant=" + variant);
+            coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                            "Co-op: sandbox invitation sent to "
+                                    + sessionState.guestDisplayName(guestId) + " - waiting for an answer.",
+                            "Кооп: приглашение в песочницу отправлено "
+                                    + sessionState.guestDisplayName(guestId) + " - ждём ответ."),
+                    com.fs.starfarer.api.util.Misc.getHighlightColor(),
+                    coop.ui.CoopFeed.Severity.IMPORTANT);
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop sandbox: could not send the invitation", ex);
+        }
+    }
+
+    /** The host's flagship variant, or a stock Wolf when the fleet offers no warship. */
+    private String sandboxHostStarterVariant() {
+        try {
+            com.fs.starfarer.api.campaign.SectorAPI sector =
+                    com.fs.starfarer.api.Global.getSector();
+            com.fs.starfarer.api.campaign.CampaignFleetAPI player =
+                    sector == null ? null : sector.getPlayerFleet();
+            if (player != null && player.getFleetData() != null) {
+                com.fs.starfarer.api.fleet.FleetMemberAPI fallback = null;
+                for (com.fs.starfarer.api.fleet.FleetMemberAPI member
+                        : player.getFleetData().getMembersListCopy()) {
+                    if (member == null || member.isFighterWing() || member.isMothballed()
+                            || member.getVariant() == null
+                            || member.getVariant().getHullVariantId() == null) {
+                        continue;
+                    }
+                    if (member.isFlagship()) {
+                        return member.getVariant().getHullVariantId();
+                    }
+                    if (fallback == null) {
+                        fallback = member;
+                    }
+                }
+                if (fallback != null) {
+                    return fallback.getVariant().getHullVariantId();
+                }
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.info(CoopNetPump.class, "Coop sandbox: no campaign flagship for the starter hull");
+        }
+        return "wolf";
+    }
+
+    /** Guest side: one {@code SANDBOX_INVITE} frame, an offer or the answer to one. */
+    void handleSandboxInvite(CoopMessages.Message message) {
+        if (droppedBeforeTheSession(message.type())) {
+            return;
+        }
+        String body = CoopMessages.parseBody(message);
+        if (body == null || body.isBlank()) {
+            return;
+        }
+        try {
+            if (service.role() == CoopConnectionRole.GUEST) {
+                coop.sandbox.CoopSandboxInvite offer =
+                        coop.sandbox.CoopSandboxInvite.decodeOffer(body);
+                if (offer != null) {
+                    handleSandboxOffer(offer, message.senderId());
+                }
+                return;
+            }
+            coop.sandbox.CoopSandboxInvite.Reply reply =
+                    coop.sandbox.CoopSandboxInvite.decodeReply(body);
+            if (reply != null) {
+                handleSandboxReply(reply, message.senderId());
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Failed to handle SANDBOX_INVITE", ex);
+        }
+    }
+
+    private void handleSandboxOffer(coop.sandbox.CoopSandboxInvite offer, String senderId) {
+        String localId = sessionState.localPlayerId();
+        if (!offer.guestPlayerId().isEmpty() && !offer.guestPlayerId().equals(localId)) {
+            return; // somebody else's sandbox
+        }
+        if (!isGameplaySessionActive()) {
+            answerSandboxOffer(offer, false, "not in a gameplay session");
+            return;
+        }
+        if (battleBridge.isAnyCoopBattleActive()
+                || liveCombatSession.role() != coop.combat.live.CoopLiveCombatSession.Role.NONE) {
+            answerSandboxOffer(offer, false, "already in a battle");
+            return;
+        }
+        if (!sandboxMayRequest()) {
+            answerSandboxOffer(offer, false, "another screen is open");
+            return;
+        }
+        String hostName = displayNameFor(offer.hostPlayerId());
+        if (hostName == null || hostName.isBlank()) {
+            hostName = displayNameFor(senderId);
+        }
+        coop.ui.CoopSandboxInviteDialogPlugin plugin =
+                new coop.ui.CoopSandboxInviteDialogPlugin(offer, hostName,
+                        accepted -> answerSandboxOffer(offer, accepted,
+                                accepted ? "" : "declined by the guest"));
+        sandboxInviteDialogs.request(plugin);
+        CoopLog.info(CoopNetPump.class, "Coop sandbox: offer " + offer.inviteId() + " from "
+                + describeAlly(offer.hostPlayerId()) + " shown to the local player");
+    }
+
+    private void answerSandboxOffer(coop.sandbox.CoopSandboxInvite offer, boolean accepted,
+                                    String reason) {
+        sandboxInviteDialogs.close();
+        try {
+            CoopMessages.Message reply = CoopMessages.sandboxInvite(
+                    sessionState.sessionId(), service.nextSeq(), clockMillis.getAsLong(),
+                    coop.sandbox.CoopSandboxInvite.encodeReply(
+                            new coop.sandbox.CoopSandboxInvite.Reply(offer.inviteId(),
+                                    accepted ? coop.sandbox.CoopSandboxInvite.Kind.ACCEPT
+                                            : coop.sandbox.CoopSandboxInvite.Kind.DECLINE,
+                                    accepted ? "" : reason)));
+            if (!offer.hostPlayerId().isEmpty()) {
+                service.sendTo(offer.hostPlayerId(), reply);
+            } else {
+                service.send(reply);
+            }
+            service.flushOutbound();
+            CoopLog.info(CoopNetPump.class, "Coop sandbox: answered offer " + offer.inviteId()
+                    + " with " + (accepted ? "ACCEPT" : "DECLINE (" + reason + ")"));
+            if (accepted) {
+                coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                                "Co-op: you accepted the sandbox - the arena is being prepared.",
+                                "Кооп: вы приняли песочницу - арена готовится."),
+                        com.fs.starfarer.api.util.Misc.getHighlightColor(),
+                        coop.ui.CoopFeed.Severity.IMPORTANT);
+            } else {
+                coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                                "Co-op: sandbox declined.", "Кооп: песочница отклонена."),
+                        null, coop.ui.CoopFeed.Severity.INFO);
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop sandbox: could not answer the invitation", ex);
+        }
+    }
+
+    private void handleSandboxReply(coop.sandbox.CoopSandboxInvite.Reply reply, String senderId) {
+        long now = clockMillis.getAsLong();
+        coop.sandbox.CoopSandboxInviteLedger.Answer answer = reply.accepted()
+                ? sandboxInvites.accept(reply.inviteId(), senderId, now)
+                : sandboxInvites.decline(reply.inviteId(), senderId, now);
+        CoopLog.info(CoopNetPump.class, "Coop sandbox: reply " + reply.kind() + " for offer "
+                + reply.inviteId() + " from " + describeAlly(senderId) + " -> " + answer);
+        switch (answer) {
+            case ACCEPTED -> {
+                coop.sandbox.CoopSandboxInvite accepted = sandboxInvites.consumeAccepted();
+                if (accepted != null) {
+                    launchSandboxArena(accepted);
+                }
+            }
+            case DECLINED -> coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                            "Co-op: the sandbox was declined.", "Кооп: песочница отклонена."),
+                    null, coop.ui.CoopFeed.Severity.INFO);
+            case EXPIRED -> coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                            "Co-op: the sandbox invitation expired before an answer.",
+                            "Кооп: приглашение в песочницу истекло без ответа."),
+                    null, coop.ui.CoopFeed.Severity.IMPORTANT);
+            default -> CoopLog.info(CoopNetPump.class,
+                    "Coop sandbox: reply ignored (" + answer + "); no arena is started by it");
+        }
+    }
+
+    /**
+     * Host side: builds the two throwaway fleets and starts the training battle. The host starts in
+     * its flagship copy; the enemy side starts with one idle target, so the first thing the pilot sees
+     * is a gun range rather than a fight. The guest's starter hull is spawned by the arena on its
+     * first frame, which is also what seats the guest.
+     */
+    private void launchSandboxArena(coop.sandbox.CoopSandboxInvite accepted) {
+        try {
+            com.fs.starfarer.api.campaign.SectorAPI sector =
+                    com.fs.starfarer.api.Global.getSector();
+            com.fs.starfarer.api.campaign.CampaignUIAPI ui =
+                    sector == null ? null : sector.getCampaignUI();
+            com.fs.starfarer.api.campaign.CampaignFleetAPI player =
+                    sector == null ? null : sector.getPlayerFleet();
+            if (ui == null || player == null) {
+                CoopLog.warn(CoopNetPump.class, "Coop sandbox: no campaign UI to start the arena");
+                return;
+            }
+            String hostVariant = accepted.hostShipVariantId().isEmpty()
+                    ? "wolf" : accepted.hostShipVariantId();
+            sandboxHostVariantId = hostVariant;
+            com.fs.starfarer.api.fleet.FleetMemberAPI hostMember =
+                    sandboxBuildMember(hostVariant, "Sandbox Host");
+            com.fs.starfarer.api.fleet.FleetMemberAPI targetMember =
+                    sandboxBuildMember("hound", "Sparring Target");
+            if (hostMember == null) {
+                coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                                "Co-op: the sandbox starter hull could not be built.",
+                                "Кооп: стартовый корпус песочницы не удалось собрать."),
+                        null, coop.ui.CoopFeed.Severity.IMPORTANT);
+                return;
+            }
+            coop.sandbox.CoopSandboxSetup setup = accepted.toSetup();
+            if (!liveCombatSession.armAuthorityForSandbox(setup)) {
+                CoopLog.warn(CoopNetPump.class, "Coop sandbox: the session refused the setup");
+                return;
+            }
+            coop.combat.live.CoopLiveCombatAuthority live = ensureLiveCombatAuthority();
+            sandboxAuthority = new coop.sandbox.CoopSandboxAuthority(sandboxCatalog,
+                    liveCombatSession, live, new coop.sandbox.CoopSandboxAuthority.Transport() {
+                        @Override
+                        public void sendState(String body) {
+                            sendSandboxStateFrame(body);
+                        }
+
+                        @Override
+                        public void postFeed(String line, boolean important) {
+                            CoopNetPump.this.postFeed("sandbox-" + (++sandboxInviteSeq), clockMillis.getAsLong(),
+                                    line, important ? FEED_GOOD_COLOR : null);
+                        }
+                    });
+            sandboxAuthority.arm(setup, hostMember.getId(),
+                    targetMember == null ? "" : targetMember.getId(), hostVariant);
+            try {
+                if (sandboxAuthority.arena() != null) {
+                    sandboxAuthority.arena().setAuthorNames(id -> {
+                        String name = displayNameFor(id);
+                        return name == null || name.isBlank() ? id : name;
+                    });
+                }
+            } catch (RuntimeException | LinkageError ignored) {
+            }
+            sandboxPanel.close();
+            sandboxClientState = null;
+            sandboxClientRevision = 0L;
+            sandboxClientEventSeq = 0L;
+            sandboxArmedAtMillis = clockMillis.getAsLong();
+            sandboxHostMemberId = hostMember.getId();
+            sandboxTargetMemberId = targetMember == null ? "" : targetMember.getId();
+
+            com.fs.starfarer.api.campaign.CampaignFleetAPI allies =
+                    com.fs.starfarer.api.Global.getFactory().createEmptyFleet("player",
+                            "Sandbox Range", true);
+            com.fs.starfarer.api.campaign.CampaignFleetAPI enemies =
+                    com.fs.starfarer.api.Global.getFactory().createEmptyFleet("pirates",
+                            "Sparring Target", true);
+            try {
+                com.fs.starfarer.api.characters.PersonAPI commander = sector.getPlayerPerson();
+                if (commander == null) {
+                    commander = com.fs.starfarer.api.Global.getFactory().createPerson();
+                    commander.getStats().getCommandPoints().setBaseValue(5f);
+                }
+                allies.setCommander(commander);
+            } catch (RuntimeException | LinkageError ex) {
+                CoopLog.warn(CoopNetPump.class, "Coop sandbox: no commander for the range fleet", ex);
+            }
+            allies.getFleetData().addFleetMember(hostMember);
+            if (targetMember != null) {
+                enemies.getFleetData().addFleetMember(targetMember);
+            }
+            com.fs.starfarer.api.campaign.LocationAPI loc = player.getContainingLocation();
+            if (loc == null) {
+                loc = sector.getHyperspace();
+            }
+            float px = player.getLocation() == null ? 0f : player.getLocation().x;
+            float py = player.getLocation() == null ? 0f : player.getLocation().y;
+            if (loc != null) {
+                allies.setContainingLocation(loc);
+                enemies.setContainingLocation(loc);
+            }
+            allies.setLocation(px, py);
+            enemies.setLocation(px, py);
+            com.fs.starfarer.api.combat.BattleCreationContext ctx =
+                    new com.fs.starfarer.api.combat.BattleCreationContext(
+                            allies, com.fs.starfarer.api.fleet.FleetGoal.ATTACK,
+                            enemies, com.fs.starfarer.api.fleet.FleetGoal.ATTACK);
+            ctx.objectivesAllowed = false;
+            ctx.aiRetreatAllowed = false;
+            ctx.enemyDeployAll = true;
+            ctx.fightToTheLast = true;
+            CoopLog.info(CoopNetPump.class, "Coop sandbox: starting arena " + setup.arenaId()
+                    + " hostVariant=" + hostVariant + " target=" + (targetMember == null
+                    ? "none" : targetMember.getVariant().getHullVariantId()));
+            ui.startBattle(ctx);
+            coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                            "Co-op: sandbox arena - press F10 or the SANDBOX button to create hulls."
+                                    + " Training range: no campaign effects.",
+                            "Кооп: арена-песочница - нажмите F10 или кнопку SANDBOX, чтобы создавать"
+                                    + " корабли. Полигон: без последствий для кампании."),
+                    com.fs.starfarer.api.util.Misc.getHighlightColor(),
+                    coop.ui.CoopFeed.Severity.IMPORTANT);
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop sandbox: could not start the arena", ex);
+            liveCombatSession.endBattle();
+        }
+    }
+
+    /** A throwaway member for the starter fleets: the player's copy, or the stock variant. */
+    private com.fs.starfarer.api.fleet.FleetMemberAPI sandboxBuildMember(String variantId,
+                                                                        String name) {
+        try {
+            String id = variantId == null ? "" : variantId.trim();
+            if (id.isEmpty()) {
+                id = "wolf";
+            }
+            com.fs.starfarer.api.campaign.SectorAPI sector =
+                    com.fs.starfarer.api.Global.getSector();
+            com.fs.starfarer.api.campaign.CampaignFleetAPI player =
+                    sector == null ? null : sector.getPlayerFleet();
+            if (player != null && player.getFleetData() != null) {
+                for (com.fs.starfarer.api.fleet.FleetMemberAPI member
+                        : player.getFleetData().getMembersListCopy()) {
+                    if (member == null || member.getVariant() == null
+                            || member.getVariant().getHullVariantId() == null) {
+                        continue;
+                    }
+                    if (id.equals(member.getVariant().getHullVariantId())) {
+                        com.fs.starfarer.api.combat.ShipVariantAPI variant =
+                                member.getVariant().clone();
+                        if (variant != null) {
+                            com.fs.starfarer.api.fleet.FleetMemberAPI copy =
+                                    com.fs.starfarer.api.Global.getFactory().createFleetMember(
+                                            com.fs.starfarer.api.fleet.FleetMemberType.SHIP, variant);
+                            if (copy != null) {
+                                copy.setShipName(name);
+                                copy.setFlagship(true);
+                                return copy;
+                            }
+                        }
+                    }
+                }
+            }
+            com.fs.starfarer.api.combat.ShipVariantAPI stock =
+                    com.fs.starfarer.api.Global.getSettings() == null ? null
+                            : com.fs.starfarer.api.Global.getSettings().getVariant(id);
+            if (stock == null) {
+                com.fs.starfarer.api.combat.ShipHullSpecAPI hull =
+                        com.fs.starfarer.api.Global.getSettings().getHullSpec("wolf");
+                if (hull == null) {
+                    return null;
+                }
+                stock = com.fs.starfarer.api.Global.getSettings().createEmptyVariant(
+                        "sbx_start", hull);
+            }
+            if (stock == null) {
+                return null;
+            }
+            com.fs.starfarer.api.fleet.FleetMemberAPI member =
+                    com.fs.starfarer.api.Global.getFactory().createFleetMember(
+                            com.fs.starfarer.api.fleet.FleetMemberType.SHIP, stock.clone());
+            if (member != null) {
+                member.setShipName(name);
+                member.setFlagship(true);
+            }
+            return member;
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop sandbox: could not build the starter hull", ex);
+            return null;
+        }
+    }
+
+    /** Host side: one state snapshot to the guest. */
+    private void sendSandboxStateFrame(String body) {
+        try {
+            if (service.role() != CoopConnectionRole.HOST || body == null || body.isEmpty()) {
+                return;
+            }
+            String guest = liveCombatSession.sandboxSetup() == null ? ""
+                    : liveCombatSession.sandboxSetup().guestPlayerId();
+            CoopMessages.Message message = CoopMessages.sandboxOp(sessionState.sessionId(),
+                    service.nextSeq(), clockMillis.getAsLong(), body);
+            if (!guest.isEmpty()) {
+                service.sendTo(guest, message);
+            } else {
+                service.send(message);
+            }
+            service.flushOutbound();
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop sandbox: could not send the state", ex);
+        }
+    }
+
+    /** One {@code SANDBOX_OP} frame: a command on the host, a state snapshot on the guest. */
+    void handleSandboxOp(CoopMessages.Message message) {
+        if (droppedBeforeTheSession(message.type())) {
+            return;
+        }
+        String body = CoopMessages.parseBody(message);
+        if (body == null || body.isBlank()) {
+            return;
+        }
+        try {
+            if (body.startsWith(coop.sandbox.CoopSandboxState.WIRE_VERSION)) {
+                if (service.role() == CoopConnectionRole.GUEST) {
+                    handleSandboxState(coop.sandbox.CoopSandboxState.decode(body));
+                }
+                return;
+            }
+            if (service.role() != CoopConnectionRole.HOST) {
+                return;
+            }
+            coop.sandbox.CoopSandboxOp op = coop.sandbox.CoopSandboxOp.decode(body);
+            if (op == null || sandboxAuthority == null) {
+                return;
+            }
+            String guest = liveCombatSession.sandboxSetup() == null ? ""
+                    : liveCombatSession.sandboxSetup().guestPlayerId();
+            if (!op.authorPlayerId().isEmpty() && !guest.isEmpty()
+                    && !op.authorPlayerId().equals(guest)
+                    && !op.authorPlayerId().equals(sessionState.localPlayerId())) {
+                CoopLog.warn(CoopNetPump.class, "Coop sandbox: refusing an op from "
+                        + describeAlly(op.authorPlayerId()) + " - not a pilot of this arena");
+                return;
+            }
+            sandboxAuthority.queue(op);
+            CoopLog.info(CoopNetPump.class, "Coop sandbox: queued " + op.describe());
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Failed to handle SANDBOX_OP", ex);
+        }
+    }
+
+    /** Guest side: the host's roster. Prints only event lines it has not printed yet. */
+    private void handleSandboxState(coop.sandbox.CoopSandboxState state) {
+        if (state == null || state.arenaId().isEmpty()) {
+            return;
+        }
+        if (state.revision() < sandboxClientRevision) {
+            return;
+        }
+        sandboxClientRevision = state.revision();
+        sandboxClientState = state;
+        for (coop.sandbox.CoopSandboxState.EventLine line : state.events()) {
+            if (line.seq() <= sandboxClientEventSeq) {
+                continue;
+            }
+            sandboxClientEventSeq = line.seq();
+            coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr("Sandbox: " + line.line(),
+                    "Песочница: " + line.line()), null, coop.ui.CoopFeed.Severity.INFO);
+        }
+    }
+
+    /** Guest side: one command to the host. */
+    private void sendSandboxOpFrame(coop.sandbox.CoopSandboxOp op) {
+        try {
+            if (op == null || !op.isValid()) {
+                return;
+            }
+            String hostId = liveCombatSession.sandboxSetup() == null ? ""
+                    : liveCombatSession.sandboxSetup().hostPlayerId();
+            CoopMessages.Message message = CoopMessages.sandboxOp(sessionState.sessionId(),
+                    service.nextSeq(), clockMillis.getAsLong(), op.encode());
+            if (!hostId.isEmpty()) {
+                service.sendTo(hostId, message);
+            } else {
+                service.send(message);
+            }
+            service.flushOutbound();
+            CoopLog.info(CoopNetPump.class, "Coop sandbox: sent " + op.describe());
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop sandbox: could not send the command", ex);
+        }
+    }
+
+    /** Host side: the arena tick, plus keeping the panel's view fresh. */
+    void tickSandboxAuthority(com.fs.starfarer.api.combat.CombatEngineAPI engine, long nowMillis) {
+        try {
+            if (sandboxAuthority == null) {
+                return;
+            }
+            sandboxAuthority.tick(engine, nowMillis);
+            sandboxLockHostControls(sandboxPanel.isOpen(), engine);
+            sandboxOverlay.update(sandboxPanel, true);
+            float[] screen = sandboxScreen();
+            coop.sandbox.CoopSandboxPanel.View view = sandboxView();
+            sandboxPanel.layout(view, screen[0], screen[1]);
+            sandboxOverlay.layoutButton(screen[0], screen[1]);
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop sandbox authority tick failed", ex);
+        }
+    }
+
+    /** Guest side: ask for a snapshot, keep the panel's view fresh, suppress steering while open. */
+    void tickSandboxClient(com.fs.starfarer.api.combat.CombatEngineAPI engine,
+                           java.util.List<com.fs.starfarer.api.input.InputEventAPI> events,
+                           long nowMillis) {
+        try {
+            if (sandboxClientState == null && !sandboxStateRequested) {
+                sandboxStateRequested = true;
+                sendSandboxOpFrame(coop.sandbox.CoopSandboxOp.state(
+                        "sbx-req-" + (++sandboxInviteSeq), sessionState.localPlayerId()));
+            }
+            if (liveCombatClient != null) {
+                liveCombatClient.setInputSuppressed(sandboxPanel.isOpen());
+            }
+            sandboxOverlay.update(sandboxPanel, true);
+            float[] screen = sandboxScreen();
+            coop.sandbox.CoopSandboxPanel.View view = sandboxView();
+            sandboxPanel.layout(view, screen[0], screen[1]);
+            sandboxOverlay.layoutButton(screen[0], screen[1]);
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop sandbox client tick failed", ex);
+        }
+    }
+
+    /** Campaign-frame tick for the sandbox: invitations, their expiry and the arm timeout. */
+    void tickSandbox() {
+        long now = clockMillis.getAsLong();
+        sandboxInvites.expire(now);
+        if (sandboxInvites.stateAt(now) == coop.sandbox.CoopSandboxInviteLedger.State.EXPIRED
+                && !sandboxExpiryNotified) {
+            sandboxExpiryNotified = true;
+            coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                            "Co-op: the sandbox invitation expired - offer it again when ready.",
+                            "Кооп: приглашение в песочницу истекло - предложите снова."),
+                    null, coop.ui.CoopFeed.Severity.INFO);
+        }
+        if (sandboxInviteDialogs.isRequested() && !sandboxMayRequest()) {
+            sandboxInviteDialogs.close();
+        } else {
+            sandboxInviteDialogs.tick();
+        }
+        if (liveCombatSession.role() == coop.combat.live.CoopLiveCombatSession.Role.NONE
+                && liveCombatSession.isSandboxBattle()) {
+            if (sandboxArmedAtMillis == 0L) {
+                sandboxArmedAtMillis = now;
+            }
+            if (now - sandboxArmedAtMillis > SANDBOX_ARM_TIMEOUT_MILLIS) {
+                sandboxArmedAtMillis = 0L;
+                sandboxInvites.reset();
+                liveCombatSession.endBattle();
+                sandboxAuthority = null;
+                sandboxPanel.close();
+                CoopLog.warn(CoopNetPump.class, "Coop sandbox: the arena did not start within "
+                        + SANDBOX_ARM_TIMEOUT_MILLIS + " ms; the arm is released");
+                coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                                "Co-op: the sandbox did not start - staying in the campaign.",
+                                "Кооп: песочница не началась - остаёмся в кампании."),
+                        FEED_WARN_COLOR, coop.ui.CoopFeed.Severity.IMPORTANT);
+            }
+        }
+    }
+
+    private boolean sandboxMayRequest() {
+        return coop.ui.CoopDialogArbiter.mayRequest(coop.ui.CoopDialogArbiter.PVP,
+                reconnectDialogs.isRequested() ? coop.ui.CoopDialogArbiter.RECONNECT : null,
+                desyncDialogs.isRequested() ? coop.ui.CoopDialogArbiter.DESYNC : null,
+                lobbyDialogs.isRequested() ? coop.ui.CoopDialogArbiter.LOBBY : null,
+                connectingDialogs.isRequested() ? coop.ui.CoopDialogArbiter.CONNECTING : null,
+                markDialogs.isRequested() ? coop.ui.CoopDialogArbiter.MARK : null,
+                allyRecoveryDialogs.isRequested() ? coop.ui.CoopDialogArbiter.ALLY_RECOVERY : null,
+                allyJoinDialogs.isRequested() ? coop.ui.CoopDialogArbiter.ALLY_JOIN : null,
+                dialogSpectatorDialogs.isRequested()
+                        ? coop.ui.CoopDialogArbiter.DIALOG_SPECTATOR : null);
+    }
+
+    // ---- R11: sandbox panel -------------------------------------------------------------------
+
+    /** The screen the panel lays out on; UI units, guarded. */
+    private float[] sandboxScreen() {
+        try {
+            if (com.fs.starfarer.api.Global.getSettings() != null) {
+                return new float[]{com.fs.starfarer.api.Global.getSettings().getScreenWidth(),
+                        com.fs.starfarer.api.Global.getSettings().getScreenHeight()};
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+        }
+        return new float[]{1280f, 720f};
+    }
+
+    /** The roster the panel shows: the host's arena, or the guest's last snapshot. */
+    private java.util.List<coop.sandbox.CoopSandboxShip> sandboxShipList() {
+        if (service.role() == CoopConnectionRole.HOST) {
+            return sandboxAuthority == null ? java.util.List.of() : sandboxAuthority.ships();
+        }
+        coop.sandbox.CoopSandboxState state = sandboxClientState;
+        if (state == null) {
+            return java.util.List.of();
+        }
+        java.util.List<coop.sandbox.CoopSandboxShip> out = new java.util.ArrayList<>();
+        for (coop.sandbox.CoopSandboxState.Entry entry : state.ships()) {
+            out.add(new coop.sandbox.CoopSandboxShip(entry.netId(), entry.netId(), entry.hullId(),
+                    entry.variantId(), entry.name(), entry.team(), entry.aiEnabled(),
+                    entry.seatPlayerId(), "", 0L));
+        }
+        return out;
+    }
+
+    /** Builds the panel's view from the caches, the arena and the fit draft. */
+    private coop.sandbox.CoopSandboxPanel.View sandboxView() {
+        coop.sandbox.CoopSandboxFilters filter = sandboxPanel.filter();
+        String hullKey = filter.query() + "\u0001" + filter.size() + "\u0001" + filter.factionId();
+        if (!hullKey.equals(sandboxHullsKey)) {
+            sandboxHulls = sandboxCatalog.hulls(filter);
+            sandboxHullsKey = hullKey;
+        }
+        coop.sandbox.CoopSandboxHull hull = null;
+        if (!sandboxHulls.isEmpty()) {
+            int index = Math.max(0, Math.min(sandboxPanel.hullIndex(), sandboxHulls.size() - 1));
+            hull = sandboxHulls.get(index);
+        }
+        String hullId = hull == null ? "" : hull.hullId();
+        if (!hullId.equals(sandboxVariantsKey)) {
+            sandboxVariants = sandboxCatalog.variants(hullId);
+            sandboxVariantsKey = hullId;
+        }
+        String variantId = coop.sandbox.CoopSandboxVariants.idAt(sandboxVariants,
+                sandboxPanel.variantIndex());
+
+        java.util.List<coop.sandbox.CoopSandboxShip> ships = sandboxShipList();
+        coop.sandbox.CoopSandboxShip ship = null;
+        long selectedId = sandboxPanel.shipId();
+        for (coop.sandbox.CoopSandboxShip candidate : ships) {
+            if (candidate.id() == selectedId) {
+                ship = candidate;
+                break;
+            }
+        }
+        if (ship == null && !ships.isEmpty()) {
+            ship = ships.get(0);
+        }
+
+        java.util.List<coop.sandbox.CoopSandboxPanel.SlotRow> slots = java.util.List.of();
+        java.util.List<coop.sandbox.CoopSandboxPanel.WeaponRow> weapons = java.util.List.of();
+        java.util.List<coop.sandbox.CoopSandboxPanel.ModRow> mods = java.util.List.of();
+        int vents = sandboxPanel.draftFit().vents();
+        int caps = sandboxPanel.draftFit().caps();
+        if (ship != null && sandboxPanel.tab() == coop.sandbox.CoopSandboxPanel.Tab.FIT) {
+            String fitHull = ship.hullId();
+            String slotKey = fitHull + "\u0001" + sandboxPanel.draftFit().hashCode();
+            if (!slotKey.equals(sandboxSlotsKey)) {
+                java.util.List<coop.sandbox.CoopSandboxPanel.SlotRow> rows =
+                        new java.util.ArrayList<>();
+                for (coop.sandbox.CoopSandboxFitRules.Slot slot
+                        : sandboxCatalog.slots(fitHull)) {
+                    if (!slot.isFittable()) {
+                        continue;
+                    }
+                    String weaponId = sandboxPanel.draftFit().weaponOf(slot.slotId());
+                    String weaponName = weaponId.isEmpty() ? ""
+                            : sandboxCatalog.weaponName(weaponId);
+                    rows.add(new coop.sandbox.CoopSandboxPanel.SlotRow(slot.slotId(),
+                            coop.sandbox.CoopSandboxCatalog.slotLabel(slot), weaponId,
+                            weaponName));
+                }
+                sandboxSlots = rows;
+                sandboxSlotsKey = slotKey;
+            }
+            slots = sandboxSlots;
+            String modKey = fitHull;
+            if (!modKey.equals(sandboxModsKey)) {
+                java.util.List<coop.sandbox.CoopSandboxPanel.ModRow> rows =
+                        new java.util.ArrayList<>();
+                for (coop.sandbox.CoopSandboxFitRules.Mod mod : sandboxCatalog.mods(fitHull)) {
+                    rows.add(new coop.sandbox.CoopSandboxPanel.ModRow(mod.modId(),
+                            mod.label(), false));
+                }
+                sandboxMods = rows;
+                sandboxModsKey = modKey;
+            }
+            java.util.List<coop.sandbox.CoopSandboxPanel.ModRow> modRows =
+                    new java.util.ArrayList<>();
+            for (coop.sandbox.CoopSandboxPanel.ModRow row : sandboxMods) {
+                modRows.add(new coop.sandbox.CoopSandboxPanel.ModRow(row.modId(), row.label(),
+                        sandboxPanel.draftFit().hasHullMod(row.modId())));
+            }
+            mods = modRows;
+            if (sandboxPanel.screen() == coop.sandbox.CoopSandboxPanel.Screen.WEAPONS) {
+                String pickKey = fitHull + "\u0001" + sandboxPanel.pickSlot();
+                if (!pickKey.equals(sandboxWeaponsKey)) {
+                    sandboxWeapons = sandboxCatalog.weapons(fitHull, sandboxPanel.pickSlot());
+                    sandboxWeaponsKey = pickKey;
+                }
+                java.util.List<coop.sandbox.CoopSandboxPanel.WeaponRow> rows =
+                        new java.util.ArrayList<>();
+                String fitted = sandboxPanel.draftFit().weaponOf(sandboxPanel.pickSlot());
+                for (coop.sandbox.CoopSandboxFitRules.Weapon weapon : sandboxWeapons) {
+                    rows.add(new coop.sandbox.CoopSandboxPanel.WeaponRow(weapon.weaponId(),
+                            weapon.label(), weapon.weaponId().equals(fitted)));
+                }
+                weapons = rows;
+            }
+        }
+        String status;
+        if (service.role() == CoopConnectionRole.HOST) {
+            status = sandboxAuthority == null ? "no arena"
+                    : sandboxAuthority.status() + " | ships " + sandboxAuthority.ships().size();
+        } else {
+            status = sandboxClientState == null ? "waiting for the host..."
+                    : sandboxClientState.status() + " | ships "
+                    + sandboxClientState.ships().size();
+        }
+        return new coop.sandbox.CoopSandboxPanel.View(sandboxHulls, hull, sandboxVariants, variantId, ships,
+                ship, coop.sandbox.CoopSandboxFilters.factions(sandboxCatalog.hulls()),
+                slots, weapons, mods, vents, caps, status);
+    }
+
+    /**
+     * One frame's input for the sandbox panel. Returns true when the panel claimed the frame - a
+     * click on a row, a typed character, or the F10 toggle - so vanilla and the live client do not
+     * also act on it.
+     */
+    boolean handleSandboxPanelInput(
+            java.util.List<com.fs.starfarer.api.input.InputEventAPI> events) {
+        if (events == null || events.isEmpty()) {
+            return false;
+        }
+        try {
+            if (!liveCombatSession.isSandboxBattle()) {
+                return false;
+            }
+            sandboxOverlay.update(sandboxPanel, true);
+            float[] screen = sandboxScreen();
+            sandboxOverlay.layoutButton(screen[0], screen[1]);
+            coop.sandbox.CoopSandboxPanel.View view = sandboxView();
+            sandboxPanel.layout(view, screen[0], screen[1]);
+            boolean claimed = false;
+            for (com.fs.starfarer.api.input.InputEventAPI event : events) {
+                if (event == null || event.isConsumed()) {
+                    continue;
+                }
+                if (event.isKeyDownEvent()) {
+                    int key = event.getEventValue();
+                    if (key == org.lwjgl.input.Keyboard.KEY_F10) {
+                        toggleSandboxPanel();
+                        event.consume();
+                        claimed = true;
+                        continue;
+                    }
+                    if (!sandboxPanel.isOpen()) {
+                        continue;
+                    }
+                    char character = ' ';
+                    try {
+                        character = event.getEventChar();
+                    } catch (RuntimeException | LinkageError ignored) {
+                    }
+                    coop.sandbox.CoopSandboxPanel.Action action =
+                            sandboxPanel.onKey(key, character, view);
+                    event.consume();
+                    claimed = true;
+                    sandboxApplyPanelAction(action, view);
+                    continue;
+                }
+                if (event.isLMBDownEvent()) {
+                    if (!sandboxPanel.isOpen()) {
+                        coop.sandbox.CoopSandboxPanel.Rect button = sandboxOverlay.buttonRect();
+                        if (button != null && startsWithClick(button, event)) {
+                            toggleSandboxPanel();
+                            event.consume();
+                            claimed = true;
+                        }
+                        continue;
+                    }
+                    float[] point = coop.ui.CoopUiScale.toUi(coop.ui.CoopUiScale.surface(),
+                            event.getX(), event.getY());
+                    if (sandboxPanel.contains(point[0], point[1])) {
+                        coop.sandbox.CoopSandboxPanel.Action action =
+                                sandboxPanel.onClick(point[0], point[1], view);
+                        event.consume();
+                        claimed = true;
+                        sandboxApplyPanelAction(action, view);
+                    }
+                }
+            }
+            return claimed;
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop sandbox panel input failed", ex);
+            return false;
+        }
+    }
+
+    private static boolean startsWithClick(coop.sandbox.CoopSandboxPanel.Rect rect,
+                                           com.fs.starfarer.api.input.InputEventAPI event) {
+        return coop.ui.CoopUiScale.contains(
+                new coop.ui.CoopLinkHud.PillRect(rect.x(), rect.y(), rect.w(), rect.h()),
+                event.getX(), event.getY());
+    }
+
+    /**
+     * The panel eats the typed characters, but vanilla reads WASD straight from the keyboard - so
+     * while the host's picker is open the host's hull stops taking orders. The lock is released on
+     * every path that closes the panel (close, escape, battle end, reset) and re-asserted only while
+     * it is open, so it cannot outlive the dialog.
+     */
+    private void sandboxLockHostControls(boolean lock,
+                                         com.fs.starfarer.api.combat.CombatEngineAPI engine) {
+        if (service.role() != CoopConnectionRole.HOST || lock == sandboxControlsLocked) {
+            return;
+        }
+        try {
+            com.fs.starfarer.api.combat.ShipAPI player =
+                    engine == null ? null : engine.getPlayerShip();
+            if (player != null) {
+                player.setControlsLocked(lock);
+                sandboxControlsLocked = lock;
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+        }
+    }
+
+    private void toggleSandboxPanel() {
+        if (sandboxPanel.isOpen()) {
+            sandboxPanel.close();
+        } else {
+            sandboxPanel.open();
+            sandboxPanel.setTab(coop.sandbox.CoopSandboxPanel.Tab.SPAWN);
+        }
+        sandboxOverlay.update(sandboxPanel, true);
+    }
+
+    /** Runs one panel action: host side directly, guest side as a {@code SANDBOX_OP}. */
+    private void sandboxApplyPanelAction(coop.sandbox.CoopSandboxPanel.Action action,
+                                         coop.sandbox.CoopSandboxPanel.View view) {
+        if (action == null || action.isNone()) {
+            return;
+        }
+        boolean host = service.role() == CoopConnectionRole.HOST;
+        coop.sandbox.CoopSandboxShip ship = null;
+        for (coop.sandbox.CoopSandboxShip candidate : view.ships()) {
+            if (candidate.id() == action.shipId()) {
+                ship = candidate;
+                break;
+            }
+        }
+        String author = sessionState.localPlayerId();
+        long now = clockMillis.getAsLong();
+        switch (action.act()) {
+            case OPEN_FIT -> {
+                if (ship == null) {
+                    return;
+                }
+                coop.sandbox.CoopSandboxFit fit = host && sandboxAuthority != null
+                        ? sandboxAuthority.fitOf(ship.id())
+                        : sandboxCatalog.stockFit(ship.hullId(), ship.variantId());
+                sandboxPanel.beginFit(ship, fit);
+            }
+            case SPAWN -> sandboxSpawnSelected(host, view, author);
+            case SPAWN_FLAGSHIP -> sandboxSpawnFlagship(host, view, author);
+            case SEAT -> {
+                if (ship == null) {
+                    return;
+                }
+                if (host) {
+                    if (sandboxAuthority == null || !sandboxAuthority.seat(author, ship.id())) {
+                        sandboxFeed("cannot take that hull (enemy, or somebody is flying it)", true);
+                    }
+                } else {
+                    sendSandboxOpFrame(coop.sandbox.CoopSandboxOp.seat(
+                            "sbx-op-" + (++sandboxInviteSeq), author, ship.netId()));
+                }
+            }
+            case RELEASE_SEAT -> {
+                if (host) {
+                    sandboxFeed("the host cannot leave the cockpit - switch ship instead", true);
+                } else {
+                    sendSandboxOpFrame(coop.sandbox.CoopSandboxOp.releaseSeat(
+                            "sbx-op-" + (++sandboxInviteSeq), author));
+                }
+            }
+            case TOGGLE_AI -> {
+                if (ship == null) {
+                    return;
+                }
+                if (host) {
+                    if (sandboxAuthority != null) {
+                        sandboxAuthority.setAi(ship.id(), !ship.aiEnabled(), author);
+                    }
+                } else {
+                    sendSandboxOpFrame(coop.sandbox.CoopSandboxOp.ai(
+                            "sbx-op-" + (++sandboxInviteSeq), author, ship.netId(),
+                            !ship.aiEnabled()));
+                }
+            }
+            case TOGGLE_TEAM -> {
+                if (ship == null) {
+                    return;
+                }
+                int next = ship.isEnemy() ? 0 : 1;
+                if (host) {
+                    if (sandboxAuthority != null) {
+                        sandboxAuthority.setTeam(ship.id(), next, author);
+                    }
+                } else {
+                    sendSandboxOpFrame(coop.sandbox.CoopSandboxOp.team(
+                            "sbx-op-" + (++sandboxInviteSeq), author, ship.netId(), next));
+                }
+            }
+            case REMOVE_SHIP -> {
+                if (ship == null) {
+                    return;
+                }
+                if (host) {
+                    sandboxAuthority.remove(ship.id(), author);
+                } else {
+                    sendSandboxOpFrame(coop.sandbox.CoopSandboxOp.remove(
+                            "sbx-op-" + (++sandboxInviteSeq), author, ship.netId()));
+                }
+            }
+            case REMOVE_LAST -> {
+                if (host) {
+                    sandboxAuthority.removeLast(author);
+                } else {
+                    sendSandboxOpFrame(coop.sandbox.CoopSandboxOp.remove(
+                            "sbx-op-" + (++sandboxInviteSeq), author, 0));
+                }
+            }
+            case REMOVE_ALL -> {
+                if (host) {
+                    sandboxAuthority.removeAll(author);
+                } else {
+                    sendSandboxOpFrame(coop.sandbox.CoopSandboxOp.clear(
+                            "sbx-op-" + (++sandboxInviteSeq), author));
+                }
+            }
+            case APPLY_FIT -> {
+                if (ship == null) {
+                    return;
+                }
+                if (host) {
+                    if (sandboxAuthority != null) {
+                        sandboxAuthority.refit(ship.id(), sandboxPanel.draftFit(), author);
+                    }
+                } else {
+                    sendSandboxOpFrame(coop.sandbox.CoopSandboxOp.refit(
+                            "sbx-op-" + (++sandboxInviteSeq), author, ship.netId(),
+                            sandboxPanel.draftFit()));
+                }
+                sandboxPanel.setTab(coop.sandbox.CoopSandboxPanel.Tab.SHIPS);
+                sandboxPanel.endFit();
+            }
+            case COPY_REPORT -> copySandboxReport();
+            case END_SANDBOX -> {
+                if (!host) {
+                    sandboxFeed("only the host can end the sandbox", true);
+                } else {
+                    sandboxPanel.close();
+                    try {
+                        com.fs.starfarer.api.combat.CombatEngineAPI engine =
+                                com.fs.starfarer.api.Global.getCombatEngine();
+                        if (engine != null) {
+                            engine.endCombat(0f);
+                        }
+                    } catch (RuntimeException | LinkageError ex) {
+                        CoopLog.warn(CoopNetPump.class,
+                                "Coop sandbox: could not end the arena", ex);
+                    }
+                }
+            }
+            case CLOSE -> sandboxPanel.close();
+            default -> {
+            }
+        }
+        sandboxOverlay.update(sandboxPanel, true);
+    }
+
+    private void sandboxSpawnSelected(boolean host, coop.sandbox.CoopSandboxPanel.View view, String author) {
+        coop.sandbox.CoopSandboxHull hull = view.hull();
+        if (hull == null) {
+            sandboxFeed("no hull is selected", true);
+            return;
+        }
+        String variantId = view.variantId();
+        if (host) {
+            if (sandboxAuthority == null) {
+                return;
+            }
+            float[] spot = sandboxSpawnSpot(sandboxView().ships().size());
+            sandboxAuthority.spawn(hull.hullId(), variantId, "", spot[0], spot[1], spot[2], 0,
+                    author, sandboxCatalog.stockFit(hull.hullId(), variantId));
+        } else {
+            float[] spot = sandboxSpawnSpot(view.ships().size());
+            sendSandboxOpFrame(coop.sandbox.CoopSandboxOp.spawn(
+                    "sbx-op-" + (++sandboxInviteSeq), author, hull.hullId(), variantId, "",
+                    spot[0], spot[1], spot[2], 0));
+        }
+    }
+
+    private void sandboxSpawnFlagship(boolean host, coop.sandbox.CoopSandboxPanel.View view, String author) {
+        String hullId = "";
+        String variantId = sandboxHostVariantId;
+        if (!host) {
+            for (coop.sandbox.CoopSandboxShip ship : view.ships()) {
+                if (ship.isSeated() && ship.seatPlayerId().equals(author)) {
+                    hullId = ship.hullId();
+                    variantId = ship.variantId();
+                    break;
+                }
+            }
+        }
+        if (hullId.isEmpty()) {
+            hullId = sandboxHullForVariant(variantId);
+        }
+        if (hullId.isEmpty() || variantId.isEmpty()) {
+            sandboxFeed("your flagship is not available in this arena", true);
+            return;
+        }
+        float[] spot = sandboxSpawnSpot(view.ships().size());
+        if (host) {
+            if (sandboxAuthority == null) {
+                return;
+            }
+            sandboxAuthority.spawn(hullId, variantId, "", spot[0], spot[1], spot[2], 0, author,
+                    sandboxCatalog.stockFit(hullId, variantId));
+        } else {
+            sendSandboxOpFrame(coop.sandbox.CoopSandboxOp.spawn(
+                    "sbx-op-" + (++sandboxInviteSeq), author, hullId, variantId, "",
+                    spot[0], spot[1], spot[2], 0));
+        }
+    }
+
+    private String sandboxHullForVariant(String variantId) {
+        try {
+            if (variantId == null || variantId.isBlank()
+                    || com.fs.starfarer.api.Global.getSettings() == null) {
+                return "";
+            }
+            com.fs.starfarer.api.combat.ShipVariantAPI variant =
+                    com.fs.starfarer.api.Global.getSettings().getVariant(variantId);
+            return variant == null || variant.getHullSpec() == null ? ""
+                    : variant.getHullSpec().getHullId();
+        } catch (RuntimeException | LinkageError ex) {
+            return "";
+        }
+    }
+
+    /** A spot next to the local pilot's hull, fanned out so eight spawns do not stack. */
+    private float[] sandboxSpawnSpot(int existing) {
+        float x = 0f;
+        float y = 0f;
+        float facing = 0f;
+        try {
+            com.fs.starfarer.api.combat.CombatEngineAPI engine =
+                    com.fs.starfarer.api.Global.getCombatEngine();
+            com.fs.starfarer.api.combat.ShipAPI player =
+                    engine == null ? null : engine.getPlayerShip();
+            if (player != null && player.getLocation() != null) {
+                x = player.getLocation().x;
+                y = player.getLocation().y;
+                facing = player.getFacing();
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+        }
+        double angle = Math.toRadians(-90d + (Math.max(0, existing) % 8) * 40d);
+        return new float[]{x + (float) Math.cos(angle) * 260f,
+                y + (float) Math.sin(angle) * 260f, facing};
+    }
+
+    private void copySandboxReport() {
+        try {
+            String report = buildSessionReport();
+            coop.ui.CoopClipboard.Result result = coop.ui.CoopClipboard.copy(report);
+            if (result.copied()) {
+                coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                                "Co-op: sandbox report copied (" + coop.ui.CoopReport.lineCount(report)
+                                        + " lines).",
+                                "Кооп: отчёт песочницы скопирован ("
+                                        + coop.ui.CoopReport.lineCount(report) + " строк)."),
+                        FEED_GOOD_COLOR, coop.ui.CoopFeed.Severity.IMPORTANT);
+            } else {
+                coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                                "Co-op: the clipboard is unavailable (" + result.reason()
+                                        + "); the report is in starsector.log.",
+                                "Кооп: буфер обмена недоступен (" + result.reason()
+                                        + "); отчёт в starsector.log."),
+                        FEED_WARN_COLOR, coop.ui.CoopFeed.Severity.IMPORTANT);
+                CoopLog.info(CoopNetPump.class, "Coop sandbox report (" + result.reason() + "):\n"
+                        + report);
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop sandbox: could not copy the report", ex);
+        }
+    }
+
+    private void sandboxFeed(String line, boolean important) {
+        coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr("Sandbox: " + line,
+                "Песочница: " + line), null, important
+                ? coop.ui.CoopFeed.Severity.IMPORTANT : coop.ui.CoopFeed.Severity.INFO);
+    }
+
+    /** Forgets the panel and the mirror when the arena is over or the session ends. */
+    private void resetSandboxUi() {
+        sandboxPanel.close();
+        sandboxOverlay.update(sandboxPanel, false);
+        sandboxClientState = null;
+        sandboxClientRevision = 0L;
+        sandboxClientEventSeq = 0L;
+        sandboxStateRequested = false;
+        sandboxAuthority = null;
+        sandboxArmedAtMillis = 0L;
+        sandboxAuthoritySawCombatFrame = false;
+        sandboxInvites.reset();
+        sandboxHostMemberId = "";
+        sandboxTargetMemberId = "";
+        sandboxHostVariantId = "";
+        sandboxHullsKey = "";
+        sandboxHulls = java.util.List.of();
+        sandboxVariantsKey = "";
+        sandboxVariants = java.util.List.of();
+        sandboxWeaponsKey = "";
+        sandboxWeapons = java.util.List.of();
+        sandboxModsKey = "";
+        sandboxMods = java.util.List.of();
+        sandboxSlotsKey = "";
+        sandboxSlots = java.util.List.of();
+        sandboxCatalog.resetCaches();
+    }
+
     /** Host side: one answer to one accepted invitation, unicast to its player when we can address it. */
     private void sendAllyJoinResult(String partnerId, String offerId,
                                     coop.combat.CoopAllyReinforceCoordinator.JoinOutcome outcome,
@@ -16434,6 +17707,10 @@ public class CoopNetPump implements EveryFrameScript {
                 pvpOverlay.reset();
                 pvpInvites.reset();
                 pvpAuthoritySawCombatFrame = false;
+                resetSandboxUi();
+                if (sandboxInviteDialogs.isRequested()) {
+                    sandboxInviteDialogs.close();
+                }
                 if (pvpSetupDialogs.isRequested()) {
                     pvpSetupDialogs.close();
                 }
@@ -16451,6 +17728,8 @@ public class CoopNetPump implements EveryFrameScript {
         // the engine. Release the session so the next battle - real or another duel - starts clean.
         if (liveCombatSession.role() == coop.combat.live.CoopLiveCombatSession.Role.AUTHORITY
                 && liveCombatSession.isTrainingBattle() && pvpAuthoritySawCombatFrame) {
+            boolean sandbox = liveCombatSession.isSandboxBattle();
+            sandboxAuthoritySawCombatFrame = false;
             pvpAuthoritySawCombatFrame = false;
             pvpArmedAtMillis = 0L;
             pvpOverlay.reset();
@@ -16462,11 +17741,17 @@ public class CoopNetPump implements EveryFrameScript {
             }
             liveCombatSession.endBattle();
             pvpInvites.reset();
-            CoopLog.info(CoopNetPump.class, "Coop PvP: back on the campaign map; the training arena"
-                    + " is over and nothing about it is left in either campaign");
+            resetSandboxUi();
+            CoopLog.info(CoopNetPump.class, "Coop " + (sandbox ? "sandbox" : "PvP")
+                    + ": back on the campaign map; the training arena is over and nothing about it"
+                    + " is left in either campaign");
             postFeed(FEED_BATTLE_REENTRY, clockMillis.getAsLong(),
-                    coop.ui.CoopUiLang.tr("Coop: the PvP arena is over - back in the campaign.",
-                            "Кооп: PvP-арена окончена - снова в кампании."),
+                    sandbox
+                            ? coop.ui.CoopUiLang.tr(
+                                    "Coop: the sandbox arena is over - back in the campaign.",
+                                    "Кооп: арена-песочница окончена - снова в кампании.")
+                            : coop.ui.CoopUiLang.tr("Coop: the PvP arena is over - back in the campaign.",
+                                    "Кооп: PvP-арена окончена - снова в кампании."),
                     FEED_GOOD_COLOR);
             return;
         }
@@ -16505,6 +17790,7 @@ public class CoopNetPump implements EveryFrameScript {
             }
             liveCombatSession.endBattle();
             pvpOverlay.reset();
+            resetSandboxUi();
             return;
         }
         // R8.9: the session is live again after a drop. If the authority still has a battle, its

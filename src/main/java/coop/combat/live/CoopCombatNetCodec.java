@@ -2,6 +2,7 @@ package coop.combat.live;
 
 import coop.campaign.CoopDelimited;
 import coop.pvp.CoopPvpSetup;
+import coop.sandbox.CoopSandboxSetup;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -105,7 +106,7 @@ public final class CoopCombatNetCodec {
     public record CombatInit(String battleId, float mapWidth, float mapHeight,
                              String authorityName, String partnerPlayerId,
                              int initialPilotNetId, List<ObjectiveInit> objectives,
-                             boolean observer, CoopPvpSetup pvp) {
+                             boolean observer, CoopPvpSetup pvp, CoopSandboxSetup sandbox) {
         public CombatInit {
             battleId = safe(battleId);
             authorityName = safe(authorityName);
@@ -118,7 +119,7 @@ public final class CoopCombatNetCodec {
                           String authorityName, String partnerPlayerId,
                           int initialPilotNetId, List<ObjectiveInit> objectives) {
             this(battleId, mapWidth, mapHeight, authorityName, partnerPlayerId,
-                    initialPilotNetId, objectives, false, null);
+                    initialPilotNetId, objectives, false, null, null);
         }
 
         /** Shape without a PvP setup: an ordinary (non-duel) arena. */
@@ -127,12 +128,31 @@ public final class CoopCombatNetCodec {
                           int initialPilotNetId, List<ObjectiveInit> objectives,
                           boolean observer) {
             this(battleId, mapWidth, mapHeight, authorityName, partnerPlayerId,
-                    initialPilotNetId, objectives, observer, null);
+                    initialPilotNetId, objectives, observer, null, null);
+        }
+
+        /** Shape with a PvP setup and no sandbox: the R5 duel frame. */
+        public CombatInit(String battleId, float mapWidth, float mapHeight,
+                          String authorityName, String partnerPlayerId,
+                          int initialPilotNetId, List<ObjectiveInit> objectives,
+                          boolean observer, CoopPvpSetup pvp) {
+            this(battleId, mapWidth, mapHeight, authorityName, partnerPlayerId,
+                    initialPilotNetId, objectives, observer, pvp, null);
         }
 
         /** True for an R5 training duel. */
         public boolean isPvp() {
             return pvp != null;
+        }
+
+        /** R11: true for a sandbox arena. */
+        public boolean isSandbox() {
+            return sandbox != null;
+        }
+
+        /** True for either training arena: the campaign half must stay out. */
+        public boolean isTraining() {
+            return pvp != null || sandbox != null;
         }
     }
 
@@ -297,7 +317,7 @@ public final class CoopCombatNetCodec {
         // that follows lives at a fixed position and must not be mistaken for the observer flag.
         if (init.observer()) {
             sb.append("|1");
-        } else if (init.pvp() != null) {
+        } else if (init.pvp() != null || init.sandbox() != null) {
             sb.append("|0");
         }
         if (init.pvp() != null) {
@@ -310,6 +330,9 @@ public final class CoopCombatNetCodec {
                     .append(init.pvp().hostTeam()).append('|')
                     .append(init.pvp().guestTeam()).append('|')
                     .append(init.pvp().timeLimitSeconds());
+        } else if (init.sandbox() != null) {
+            // R11: the sandbox group sits where the PVP group would; the two are exclusive.
+            sb.append('|').append(init.sandbox().encode());
         }
         for (ObjectiveInit o : init.objectives()) {
             sb.append("\nO|")
@@ -334,6 +357,7 @@ public final class CoopCombatNetCodec {
         int pilotNetId = 0;
         boolean observer = false;
         CoopPvpSetup pvp = null;
+        CoopSandboxSetup sandbox = null;
         boolean header = false;
         List<ObjectiveInit> objs = new ArrayList<>();
         for (String line : body.split("\n")) {
@@ -352,6 +376,9 @@ public final class CoopCombatNetCodec {
                 // Tolerant: an old frame has no eighth field at all, which means "not an observer".
                 observer = f.size() >= 8 && "1".equals(f.get(7).trim());
                 pvp = decodePvp(f);
+                if (pvp == null) {
+                    sandbox = CoopSandboxSetup.decode(f, 8);
+                }
             } else if ("O".equals(f.get(0)) && f.size() >= 6) {
                 objs.add(new ObjectiveInit(f.get(1), f.get(2),
                         parseFloat(f.get(3), 0f), parseFloat(f.get(4), 0f),
@@ -359,7 +386,7 @@ public final class CoopCombatNetCodec {
             }
         }
         return header ? new CombatInit(battleId, mapW, mapH, authName, partnerId,
-                pilotNetId, objs, observer, pvp) : null;
+                pilotNetId, objs, observer, pvp, sandbox) : null;
     }
 
     /**

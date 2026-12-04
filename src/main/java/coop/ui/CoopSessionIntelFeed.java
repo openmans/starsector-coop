@@ -74,6 +74,9 @@ public final class CoopSessionIntelFeed {
     /** R5: the host's PvP entry point - availability is read live, the press opens the hull picker. */
     private volatile java.util.function.BooleanSupplier pvpAvailable;
     private volatile Runnable pvpOpener;
+    /** R11: the host's sandbox entry point, same live-availability rule as the duel. */
+    private volatile java.util.function.BooleanSupplier sandboxAvailable;
+    private volatile Runnable sandboxOpener;
     private volatile java.util.function.Consumer<String> tradePartnerOpener;
     private volatile java.util.function.Supplier<List<PlayerRow>> playerRows;
     private volatile java.util.function.Predicate<String> kicker;
@@ -289,6 +292,42 @@ public final class CoopSessionIntelFeed {
     public void setPvpHook(java.util.function.BooleanSupplier available, Runnable opener) {
         this.pvpAvailable = available;
         this.pvpOpener = opener;
+    }
+
+    /** R11: registers the host-only sandbox entry point. Pass null to hide the button. */
+    public void setSandboxHook(java.util.function.BooleanSupplier available, Runnable opener) {
+        this.sandboxAvailable = available;
+        this.sandboxOpener = opener;
+    }
+
+    /** True when this session can offer a sandbox right now (host, one guest, no battle). */
+    public static boolean isSandboxAvailable() {
+        CoopSessionIntelFeed feed = active;
+        if (feed == null || feed.currentRole() != CoopConnectionRole.HOST) {
+            return false;
+        }
+        java.util.function.BooleanSupplier check = feed.sandboxAvailable;
+        if (check == null || feed.sandboxOpener == null) {
+            return false;
+        }
+        try {
+            return check.getAsBoolean();
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    /** Opens the sandbox invitation. Never throws: a button press must not take the page down. */
+    public static void requestOpenSandbox() {
+        CoopSessionIntelFeed feed = active;
+        Runnable opener = feed == null ? null : feed.sandboxOpener;
+        if (opener != null) {
+            try {
+                opener.run();
+            } catch (RuntimeException | LinkageError ignored) {
+                // never crash intel UI
+            }
+        }
     }
 
     /** True when this session can offer a PvP arena right now (host, connected, no battle). */

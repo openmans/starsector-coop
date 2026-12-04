@@ -13,6 +13,7 @@ import coop.combat.live.CoopCombatNetCodec.ShipStateBatch;
 import coop.pvp.CoopPvpResult;
 import coop.pvp.CoopPvpSetup;
 import coop.pvp.CoopPvpSides;
+import coop.sandbox.CoopSandboxSetup;
 import coop.util.CoopLog;
 
 import java.util.ArrayDeque;
@@ -154,6 +155,12 @@ public final class CoopLiveCombatSession {
      */
     private CoopPvpSetup pvpSetup;
     /**
+     * R11: the sandbox this battle is, or null. A sandbox is a training battle like a PvP duel -
+     * no campaign half, no result - but it has no teams a pilot owns and no verdict, so it is a
+     * separate record rather than a PvP setup with special fields.
+     */
+    private CoopSandboxSetup sandboxSetup;
+    /**
      * True while this battle is a training duel: a synthetic fight with no campaign stake. Every
      * campaign-effecting path is gated on it, so a PvP arena cannot write a loss, a result or a
      * reputation change into either campaign.
@@ -272,6 +279,36 @@ public final class CoopLiveCombatSession {
     /** The PvP arena this battle is, or null. */
     public synchronized CoopPvpSetup pvpSetup() {
         return pvpSetup;
+    }
+
+    /**
+     * R11: arms this authority for a sandbox arena. Like {@link #armAuthorityForPvp} the session is
+     * armed for the guest <em>before</em> the synthetic battle starts, because the first combat frame
+     * is what sends the guest its INIT. The training flag is what keeps the campaign half out.
+     *
+     * @return false when the setup cannot describe two different players
+     */
+    public synchronized boolean armAuthorityForSandbox(CoopSandboxSetup setup) {
+        if (setup == null || !setup.isValid()) {
+            return false;
+        }
+        this.sandboxSetup = setup;
+        this.trainingBattle = true;
+        this.pvpSetup = null;
+        this.pvpResult = null;
+        this.pvpResultAcknowledged = false;
+        armAuthorityForClient(setup.guestPlayerId(), "Sandbox");
+        return isAuthorityArmed() && setup.guestPlayerId().equals(partnerPlayerId);
+    }
+
+    /** The sandbox this battle is, or null. */
+    public synchronized CoopSandboxSetup sandboxSetup() {
+        return sandboxSetup;
+    }
+
+    /** True when this battle is an R11 sandbox (either side). */
+    public synchronized boolean isSandboxBattle() {
+        return sandboxSetup != null;
     }
 
     /** True when this battle is an R5 PvP arena (either side). */
@@ -528,9 +565,16 @@ public final class CoopLiveCombatSession {
         // clears the previous duel, exactly as it clears every other per-battle fact.
         if (init.pvp() != null) {
             this.pvpSetup = init.pvp();
+            this.sandboxSetup = null;
+            this.trainingBattle = true;
+        } else if (init.sandbox() != null) {
+            // R11: a sandbox is training too - same campaign half switched off, no verdict.
+            this.sandboxSetup = init.sandbox();
+            this.pvpSetup = null;
             this.trainingBattle = true;
         } else if (!sameBattle) {
             this.pvpSetup = null;
+            this.sandboxSetup = null;
             this.trainingBattle = false;
         }
         if (!sameBattle) {
@@ -973,6 +1017,7 @@ public final class CoopLiveCombatSession {
         observerClientMode = false;
         localPlayerId = "";
         pvpSetup = null;
+        sandboxSetup = null;
         trainingBattle = false;
         pvpResult = null;
         pvpResultAcknowledged = false;

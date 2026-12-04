@@ -268,6 +268,8 @@ public final class CoopBattleBridge {
      * knowing anything else about PvP.
      */
     private java.util.function.Supplier<coop.combat.live.CoopPvpCombatOverlay> pvpOverlaySource;
+    /** R11: the sandbox panel's renderer, or null when this side has none. */
+    private java.util.function.Supplier<coop.ui.CoopSandboxOverlay> sandboxOverlaySource;
 
     /**
      * Lifecycle of the host {@code coopFleetId}s a battle involves, so the rest of the mod can act on
@@ -327,6 +329,28 @@ public final class CoopBattleBridge {
     public void setPvpOverlaySource(
             java.util.function.Supplier<coop.combat.live.CoopPvpCombatOverlay> source) {
         this.pvpOverlaySource = source;
+    }
+
+    /** R11: registers the sandbox panel renderer. Pass null to draw none. */
+    public void setSandboxOverlaySource(
+            java.util.function.Supplier<coop.ui.CoopSandboxOverlay> source) {
+        this.sandboxOverlaySource = source;
+    }
+
+    /** R11: draws the sandbox panel over the arena. Called from the combat plugin's UI pass. */
+    public void renderSandboxOverlay(com.fs.starfarer.api.combat.ViewportAPI viewport) {
+        java.util.function.Supplier<coop.ui.CoopSandboxOverlay> source = sandboxOverlaySource;
+        if (source == null) {
+            return;
+        }
+        try {
+            coop.ui.CoopSandboxOverlay overlay = source.get();
+            if (overlay != null) {
+                overlay.render(viewport);
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // A cosmetic overlay never takes the battle down.
+        }
     }
 
     /** The PvP result overlay, or null when this session has none. Never throws. */

@@ -84,6 +84,7 @@ class CoopMessageTypePolicyTest {
             CoopMessages.Type.ALLY_JOIN_OFFER, CoopMessages.Type.ALLY_JOIN_REPLY,
             CoopMessages.Type.ALLY_JOIN_RESULT,
             CoopMessages.Type.PVP_INVITE,
+            CoopMessages.Type.SANDBOX_INVITE, CoopMessages.Type.SANDBOX_OP,
             CoopMessages.Type.DIALOG_SYNC, CoopMessages.Type.DIALOG_VOTE,
             CoopMessages.Type.COMBAT_INIT, CoopMessages.Type.COMBAT_SPAWN,
             CoopMessages.Type.COMBAT_STATE, CoopMessages.Type.COMBAT_INPUT,

@@ -1,0 +1,280 @@
+package coop.sandbox;
+
+import org.junit.jupiter.api.Test;
+import org.lwjgl.input.Keyboard;
+
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/** R11: the in-combat panel's keyboard and mouse contract. */
+class CoopSandboxPanelTest {
+
+    private static CoopSandboxHull hull(String id, String name, CoopSandboxHull.Size size) {
+        return new CoopSandboxHull(id, name, "", size, "hegemony", 10, java.util.Set.of(),
+                false, false, false, false, false, 2);
+    }
+
+    private static CoopSandboxPanel.View view() {
+        List<CoopSandboxHull> hulls = List.of(
+                hull("wolf", "Wolf", CoopSandboxHull.Size.FRIGATE),
+                hull("onslaught", "Onslaught", CoopSandboxHull.Size.CAPITAL_SHIP));
+        List<CoopSandboxVariants.Choice> variants = CoopSandboxVariants.build("wolf",
+                List.of("wolf_Standard"), List.of(), "wolf_empty");
+        List<CoopSandboxShip> ships = List.of(
+                new CoopSandboxShip(1L, 11, "wolf", "wolf_Standard", "Wolf #1", 0, true, "",
+                        "host", 1_000L),
+                new CoopSandboxShip(2L, 12, "hound", "", "Hound", 1, false, "", "guest", 2_000L));
+        List<CoopSandboxPanel.SlotRow> slots = List.of(
+                new CoopSandboxPanel.SlotRow("WS1", "WS1 (small ballistic)", "autocannon",
+                        "Autocannon"),
+                new CoopSandboxPanel.SlotRow("WS2", "WS2 (medium energy)", "", ""));
+        List<CoopSandboxPanel.WeaponRow> weapons = List.of(
+                new CoopSandboxPanel.WeaponRow("autocannon", "Autocannon (5 OP)", true),
+                new CoopSandboxPanel.WeaponRow("heavymortar", "Heavy Mortar (10 OP)", false));
+        List<CoopSandboxPanel.ModRow> mods = List.of(
+                new CoopSandboxPanel.ModRow("heavyauth", "Heavy Armor", false),
+                new CoopSandboxPanel.ModRow("armoredmount", "Armored Mount", true));
+        return new CoopSandboxPanel.View(hulls, hulls.get(0), variants, "wolf_Standard", ships,
+                ships.get(0), List.of("hegemony", "pirates"), slots, weapons, mods, 4, 6,
+                "ready");
+    }
+
+    private static CoopSandboxPanel.Row row(CoopSandboxPanel panel, String needle) {
+        for (CoopSandboxPanel.Row row : panel.rows()) {
+            if (row.label().contains(needle)) {
+                return row;
+            }
+        }
+        return null;
+    }
+
+    private static void click(CoopSandboxPanel panel, CoopSandboxPanel.Row row) {
+        assertNotNull(row, "row not found");
+        panel.onClick(row.rect().x() + 4f, row.rect().y() + 4f, view());
+    }
+
+    @Test
+    void thePanelIsClosedUntilOpenedAndLaysOutInsideTheScreen() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        assertFalse(panel.isOpen());
+        panel.open();
+        assertTrue(panel.isOpen());
+        List<CoopSandboxPanel.Row> rows = panel.layout(view(), 1280f, 720f);
+        assertFalse(rows.isEmpty());
+        CoopSandboxPanel.Rect rect = panel.panelRect();
+        assertTrue(rect.x() >= 0f && rect.y() >= 0f);
+        assertTrue(rect.x() + rect.w() <= 1280f);
+        assertTrue(rect.y() + rect.h() <= 720f);
+        assertTrue(panel.contains(rect.x() + 5f, rect.y() + 5f));
+        assertFalse(panel.contains(1f, 1f));
+    }
+
+    @Test
+    void navigationSkipsHeadersAndStopsAtTheEnds() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        panel.open();
+        panel.layout(view(), 1280f, 720f);
+        assertEquals(1, panel.rowIndex());
+        panel.onKey(Keyboard.KEY_UP, '\0', view());
+        assertEquals(1, panel.rowIndex());
+        panel.onKey(Keyboard.KEY_DOWN, '\0', view());
+        assertEquals(2, panel.rowIndex());
+        panel.onKey(Keyboard.KEY_HOME, '\0', view());
+        assertEquals(1, panel.rowIndex());
+    }
+
+    @Test
+    void enterOnTheSizeRowCyclesTheSizeFilter() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        panel.open();
+        panel.layout(view(), 1280f, 720f);
+        panel.onKey(Keyboard.KEY_RETURN, '\0', view());
+        assertEquals(CoopSandboxHull.Size.FIGHTER, panel.size());
+        panel.layout(view(), 1280f, 720f);
+        panel.onKey(Keyboard.KEY_RETURN, '\0', view());
+        assertEquals(CoopSandboxHull.Size.FRIGATE, panel.size());
+    }
+
+    @Test
+    void typingFiltersTheHullListAndBackspaceUndoesIt() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        panel.open();
+        panel.layout(view(), 1280f, 720f);
+        panel.onKey(0, 'w', view());
+        panel.onKey(0, 'o', view());
+        assertEquals("wo", panel.search());
+        panel.onKey(Keyboard.KEY_BACK, '\0', view());
+        assertEquals("w", panel.search());
+    }
+
+    @Test
+    void clickingAHullSelectsItAndTheSpawnRowAsksForASpawn() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        panel.open();
+        panel.layout(view(), 1280f, 720f);
+        CoopSandboxPanel.Row hullRow = row(panel, "Onslaught");
+        assertNotNull(hullRow);
+        click(panel, hullRow);
+        assertEquals(1, panel.hullIndex());
+        panel.layout(viewAfterSelect(1), 1280f, 720f);
+        CoopSandboxPanel.Row spawnRow = row(panel, "Spawn the selected hull");
+        assertNotNull(spawnRow);
+        CoopSandboxPanel.Action spawn = panel.onClick(spawnRow.rect().x() + 4f,
+                spawnRow.rect().y() + 4f, viewAfterSelect(1));
+        assertEquals(CoopSandboxPanel.Act.SPAWN, spawn.act());
+    }
+
+    /** A view whose hull is the one just selected, so the spawn row exists on the same frame. */
+    private static CoopSandboxPanel.View viewAfterSelect(int hullIndex) {
+        CoopSandboxPanel.View base = view();
+        return new CoopSandboxPanel.View(base.hulls(), base.hulls().get(hullIndex),
+                base.variants(), base.variantId(), base.ships(), base.ship(), base.factions(),
+                base.slots(), base.weapons(), base.mods(), base.vents(), base.caps(),
+                base.status());
+    }
+
+    @Test
+    void theVariantRowSelectsAVariantAndRightCyclesIt() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        panel.open();
+        panel.layout(view(), 1280f, 720f);
+        CoopSandboxPanel.Row variant = row(panel, "Empty hull");
+        assertNotNull(variant);
+        click(panel, variant);
+        assertEquals(1, panel.variantIndex());
+        panel.onKey(Keyboard.KEY_RIGHT, '\0', view());
+        assertEquals(0, panel.variantIndex());
+    }
+
+    @Test
+    void tabCyclesTheThreeTabsAndEscapeCloses() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        panel.open();
+        panel.layout(view(), 1280f, 720f);
+        panel.onKey(Keyboard.KEY_TAB, '\0', view());
+        assertEquals(CoopSandboxPanel.Tab.SHIPS, panel.tab());
+        panel.onKey(Keyboard.KEY_TAB, '\0', view());
+        assertEquals(CoopSandboxPanel.Tab.FIT, panel.tab());
+        panel.onKey(Keyboard.KEY_TAB, '\0', view());
+        assertEquals(CoopSandboxPanel.Tab.SPAWN, panel.tab());
+        CoopSandboxPanel.Action closed = panel.onKey(Keyboard.KEY_ESCAPE, '\0', view());
+        assertEquals(CoopSandboxPanel.Act.CLOSE, closed.act());
+        assertFalse(panel.isOpen());
+    }
+
+    @Test
+    void theShipTabSelectsAShipAndAsksForItsFit() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        panel.open();
+        panel.setTab(CoopSandboxPanel.Tab.SHIPS);
+        panel.layout(view(), 1280f, 720f);
+        CoopSandboxPanel.Row hound = row(panel, "Hound");
+        assertNotNull(hound);
+        click(panel, hound);
+        assertEquals(2L, panel.shipId());
+        panel.layout(view(), 1280f, 720f);
+        CoopSandboxPanel.Row refit = row(panel, "Refit this ship");
+        assertNotNull(refit);
+        CoopSandboxPanel.Action action = panel.onClick(refit.rect().x() + 4f,
+                refit.rect().y() + 4f, view());
+        assertEquals(CoopSandboxPanel.Act.OPEN_FIT, action.act());
+        assertEquals(2L, action.shipId());
+    }
+
+    @Test
+    void theSeatActionIsOfferedForAFriendlyHullAndRefusedForAnEnemyOne() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        panel.open();
+        panel.setTab(CoopSandboxPanel.Tab.SHIPS);
+        panel.beginFit(new CoopSandboxShip(1L, 11, "wolf", "", "Wolf #1", 0, true, "", "host",
+                1_000L), CoopSandboxFit.empty());
+        panel.setTab(CoopSandboxPanel.Tab.SHIPS);
+        panel.layout(view(), 1280f, 720f);
+        CoopSandboxPanel.Row wolf = row(panel, "Wolf #1");
+        click(panel, wolf);
+        panel.layout(view(), 1280f, 720f);
+        assertNotNull(row(panel, "Take this ship"));
+        // The Hound is the enemy hull; selecting it must not offer a seat.
+        CoopSandboxPanel.Row hound = row(panel, "Hound");
+        click(panel, hound);
+        panel.layout(view(), 1280f, 720f);
+        assertNullRow(panel, "Take this ship");
+        assertNotNull(row(panel, "turn it ally"));
+    }
+
+    private static void assertNullRow(CoopSandboxPanel panel, String needle) {
+        for (CoopSandboxPanel.Row row : panel.rows()) {
+            assertFalse(row.label().contains(needle), "unexpected row: " + row.label());
+        }
+    }
+
+    @Test
+    void theFitScreenLoadsASlotAndAssignsThePickedWeapon() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        panel.open();
+        CoopSandboxShip ship = new CoopSandboxShip(1L, 11, "wolf", "", "Wolf #1", 0, true, "",
+                "host", 1_000L);
+        panel.beginFit(ship, CoopSandboxFit.empty().withWeapon("WS1", "autocannon")
+                .withVents(4).withCaps(6));
+        panel.layout(view(), 1280f, 720f);
+        CoopSandboxPanel.Row slot = row(panel, "WS2");
+        assertNotNull(slot);
+        click(panel, slot);
+        assertEquals(CoopSandboxPanel.Screen.WEAPONS, panel.screen());
+        assertEquals("WS2", panel.pickSlot());
+        panel.layout(view(), 1280f, 720f);
+        CoopSandboxPanel.Row weapon = row(panel, "Heavy Mortar");
+        assertNotNull(weapon);
+        click(panel, weapon);
+        assertEquals(CoopSandboxPanel.Screen.LIST, panel.screen());
+        assertEquals("heavymortar", panel.draftFit().weaponOf("WS2"));
+    }
+
+    @Test
+    void aHullmodRowTogglesInTheDraftAndTheVentRowAdjusts() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        panel.open();
+        CoopSandboxShip ship = new CoopSandboxShip(1L, 11, "wolf", "", "Wolf #1", 0, true, "",
+                "host", 1_000L);
+        panel.beginFit(ship, CoopSandboxFit.empty().withVents(4).withCaps(6));
+        panel.layout(view(), 1280f, 720f);
+        CoopSandboxPanel.Row mod = row(panel, "Heavy Armor");
+        assertNotNull(mod);
+        click(panel, mod);
+        assertTrue(panel.draftFit().hasHullMod("heavyauth"));
+        CoopSandboxPanel.Row vents = row(panel, "Vents:");
+        assertNotNull(vents);
+        click(panel, vents);
+        assertEquals(5, panel.draftFit().vents());
+        panel.onKey(Keyboard.KEY_RIGHT, '\0', view());
+        assertEquals(6, panel.draftFit().vents());
+        panel.onKey(Keyboard.KEY_LEFT, '\0', view());
+        panel.onKey(Keyboard.KEY_LEFT, '\0', view());
+        assertEquals(4, panel.draftFit().vents());
+    }
+
+    @Test
+    void clickingOutsideDoesNothingAndClickingAHeaderIsNotAnAction() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        panel.open();
+        panel.layout(view(), 1280f, 720f);
+        assertEquals(CoopSandboxPanel.Act.NONE, panel.onClick(-10f, -10f, view()).act());
+        CoopSandboxPanel.Row header = row(panel, "Filters");
+        assertNotNull(header);
+        assertEquals(CoopSandboxPanel.Act.NONE, panel.onClick(header.rect().x() + 4f,
+                header.rect().y() + 4f, view()).act());
+    }
+
+    @Test
+    void aClosedPanelHasNoRowsAndIgnoresInput() {
+        CoopSandboxPanel panel = new CoopSandboxPanel();
+        assertEquals(CoopSandboxPanel.Act.NONE,
+                panel.onKey(Keyboard.KEY_RETURN, '\0', view()).act());
+        assertEquals(CoopSandboxPanel.Act.NONE, panel.onClick(10f, 10f, view()).act());
+        assertFalse(panel.contains(10f, 10f));
+    }
+}

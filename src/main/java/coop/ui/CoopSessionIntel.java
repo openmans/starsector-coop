@@ -133,6 +133,8 @@ public class CoopSessionIntel extends BaseIntelPlugin {
     static final String BUTTON_OPEN_TRADE = "coop_open_trade";
     /** R5: host-only entry point into a PvP training arena. */
     static final String BUTTON_OPEN_PVP = "coop_open_pvp";
+    /** R11: host-only entry point into the sandbox range. */
+    static final String BUTTON_OPEN_SANDBOX = "coop_open_sandbox";
     static final String BUTTON_TOGGLE_LANG = "coop_toggle_lang";
     /** R4: opens and closes the short in-game reference; see {@link CoopSessionHelp}. */
     static final String BUTTON_HELP = "coop_session_help";
@@ -524,6 +526,13 @@ public class CoopSessionIntel extends BaseIntelPlugin {
             // diagnostics: it is a thing two players do, not a report.
             info.addButton(CoopUiLang.tr("PvP duel (training arena)", "PvP-бой (тренировочная арена)"),
                     BUTTON_OPEN_PVP, 300f, 26f, 6f);
+        }
+        if (CoopSessionIntelFeed.isSandboxAvailable()) {
+            // R11: the gun range. Next to the duel because it is the same kind of thing - a battle
+            // both players choose - but it never starts one without the guest's yes.
+            info.addButton(CoopUiLang.tr("Sandbox (create and fit ships)",
+                            "Песочница (создавать и фитить корабли)"),
+                    BUTTON_OPEN_SANDBOX, 300f, 26f, 6f);
         }
         if (CoopSessionIntelFeed.isReportAvailable()) {
             // R8.4: the support button, next to the other page-level actions rather than buried in
@@ -996,6 +1005,9 @@ public class CoopSessionIntel extends BaseIntelPlugin {
             // The pump opens the hull picker; the page itself does not change yet (the invitation is
             // sent from the dialog, not from here), so no re-render is requested.
             CoopSessionIntelFeed.requestOpenPvp();
+        } else if (BUTTON_OPEN_SANDBOX.equals(buttonId)) {
+            // R11: one press sends the invitation; the arena opens only after the guest accepts.
+            CoopSessionIntelFeed.requestOpenSandbox();
         } else if (BUTTON_RELEASE_PAUSE.equals(buttonId)) {
             // No confirm step: this undoes a pause, and the worst case is that the partner's live
             // screen re-asserts it a second later. A confirmation here would be a second frozen

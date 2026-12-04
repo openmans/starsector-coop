@@ -414,6 +414,15 @@ public final class CoopMessages {
          * simply offers again - the button is still there, and the dialog is the retry.
          */
         PVP_INVITE,
+        /**
+         * R11: the sandbox exchange. {@code SANDBOX_INVITE} is the offer/accept/decline (body
+         * {@code SBX1|...}, one conversation, like the duel); {@code SANDBOX_OP} is every command
+         * inside a running sandbox plus the authority's state snapshots ({@code SBXOP1|...} and
+         * {@code SBXS1|...}). Split because an offer describes an arena that has not started, while
+         * an op belongs to one that is live and must be applied on the combat thread.
+         */
+        SANDBOX_INVITE,
+        SANDBOX_OP,
         /** Speaking player (Host or Guest) &rarr; partner(s): live BG3-style dialog mirror & cursor snapshot. */
         DIALOG_SYNC,
         /** Spectating partner &rarr; speaking player: BG3-style option vote recommendation. */
@@ -633,6 +642,7 @@ public final class CoopMessages {
                   // R5: an offer describes an arena that has not started; the host re-offers instead
                   // of replaying a pre-drop invitation onto a resumed socket.
                   PVP_INVITE,
+                  SANDBOX_INVITE, SANDBOX_OP,
                   DIALOG_SYNC, DIALOG_VOTE,
                   COMBAT_INIT, COMBAT_SPAWN, COMBAT_STATE, COMBAT_INPUT, COMBAT_ARMOR_DELTA,
                   COMBAT_PROJ_SPAWN, COMBAT_PROJ_HIT, COMBAT_MISSILE_STATE, COMBAT_BEAMS, COMBAT_EVENT,
@@ -3377,6 +3387,16 @@ public final class CoopMessages {
     /** R5: one {@code PVP1|...} invitation frame, in either direction. */
     public static Message pvpInvite(String sessionId, long seq, long sentAtMillis, String body) {
         return bodyMessage(Type.PVP_INVITE, sessionId, seq, sentAtMillis, body);
+    }
+
+    /** R11: one {@code SBX1|...} sandbox invitation frame, in either direction. */
+    public static Message sandboxInvite(String sessionId, long seq, long sentAtMillis, String body) {
+        return bodyMessage(Type.SANDBOX_INVITE, sessionId, seq, sentAtMillis, body);
+    }
+
+    /** R11: one {@code SBXOP1|...} command or {@code SBXS1|...} state snapshot. */
+    public static Message sandboxOp(String sessionId, long seq, long sentAtMillis, String body) {
+        return bodyMessage(Type.SANDBOX_OP, sessionId, seq, sentAtMillis, body);
     }
 
     public static Message dialogSync(String sessionId, long seq, long sentAtMillis, String body) {
