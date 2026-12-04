@@ -122,8 +122,9 @@
       описывают титульный лобби-экран (F7) и per-player save vault.
 - [x] Тултип пароля в лаунчере «Generated for you and included in the invite»
       (`CoopLauncherApp.java:736`) — генерация убрана в 0.2.26/0.2.28.
-- [ ] Решить судьбу `Coop Launcher.sh`: README обещает Linux/macOS, `package-release.ps1:373-375`
-      его в zip не кладёт.
+- [x] Решить судьбу `Coop Launcher.sh`: **решено — не поддерживаем.** Лончер официально Windows-only
+      (`Starsector Coop Launcher.exe` / `Coop Launcher.cmd`), `.sh` остаётся в репозитории как есть и в
+      релизный zip не входит; README больше не обещает Linux/macOS.
 
 **Приёмка:** `grep` по каждому исправленному утверждению не находит старой формулировки; в
 TEST-CHECKLIST нет версий ниже текущей; `node docs/roadmap_gen.js` печатает `No drift`.
@@ -268,7 +269,7 @@ authority сходится ±0; (2) Alt+F4 напарника в бою → вт
 ## R4. UX и наблюдаемость (P2)
 
 - [x] In-game помощь по F8-чату, титульному лобби (F7) и Coop Session — сейчас этого нет в доках.
-- [ ] HUD-строка состояния сессии: ping, quality, tick-лаг, `dropped`.
+- [x] HUD-строка состояния сессии: ping, quality, tick-лаг, `dropped`. (0.3.x)
 - [x] Desync-детект в игре: сейчас только на reject-границах (handshake/seed/resume/lobby);
       непрерывного сравнения мира нет, тихий in-play desync не ловится
       (`CoopNetPump.java:1626-1697`).
