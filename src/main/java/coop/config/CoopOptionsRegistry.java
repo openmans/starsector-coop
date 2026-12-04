@@ -276,6 +276,16 @@ public final class CoopOptionsRegistry {
     public static final String ALLY_DEPLOY_SHIPS = "coop.allyDeployShips";
     public static final String PARTNER_COLOR = "coop.partnerColor";
     public static final String MARK_KEY = "coop.markKey";
+    /**
+     * R7.0: live piloting inside a battle the 3D Sector mod ({@code starsector3d}) is running.
+     * Off by default, and deliberately so: vanilla {@code ShipAPI} objects are frozen in that
+     * mod's arena, so the co-op live-piloting stream has nothing to drive and breaks the arena
+     * instead of flying it. With this off and the 3D mod enabled, the battle is left alone, the
+     * co-op campaign keeps running, and the feed says why live piloting was skipped
+     * ({@code coop.combat.live.CoopStarsector3DGuard}). Turning it on is the pre-R7 behaviour -
+     * the arena is attempted anyway - and is logged as unsupported until R7.A/R7.B land.
+     */
+    public static final String STARSECTOR_3D = "coop.integration.starsector3d";
 
     // ---- -D only, forever --------------------------------------------------------------------
 
@@ -440,6 +450,14 @@ public final class CoopOptionsRegistry {
                         + " the Atlas/Prometheus class - in their campaign fleet, all deploys the"
                         + " whole fleet minus mothballed hulls. Local to this install: read when the"
                         + " ally fleet is deployed, so a change shows up in the next battle."));
+        options.add(boolOption(STARSECTOR_3D, Tier.CLIENT, "false", "R7.0", "immediately",
+                ApplyBoundary.IMMEDIATE,
+                "Live piloting in a battle the 3D Sector mod (starsector3d) is running. Off by"
+                        + " default: with the 3D mod enabled and this off, that battle is left to"
+                        + " the 3D mod - live piloting is not started, the feed says why, and the"
+                        + " co-op campaign keeps working. On runs the pre-R7 behaviour (the live"
+                        + " arena is attempted in a 3D battle), which is logged as unsupported"
+                        + " until the R7.A/R7.B integration ships."));
         options.add(stringOption(PARTNER_COLOR, Tier.CLIENT, "", true, "Phase 8", "immediately", ApplyBoundary.IMMEDIATE,
                 "Optional partner marker colour: cyan, green, amber, magenta, blue, orange, red,"
                         + " white, or #RRGGBB hex (empty = player faction default)."));

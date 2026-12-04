@@ -124,6 +124,12 @@ public final class CoopAllyReinforceCoordinator {
         NO_MIRROR,
         /** The mirror exists but the battle refused to take it (already engaged elsewhere, threw). */
         JOIN_FAILED,
+        /**
+         * R7.0: the battle runs under the 3D Sector mod, where the co-op live arena has nothing it
+         * can fly. The fleet was not pulled in and no live piloting was started; the guest prints
+         * the same line the host's own feed carries.
+         */
+        LIVE_3D_UNAVAILABLE,
         /** The replier declined; the fighting side acknowledges it so the guest's line can settle. */
         DECLINED;
 

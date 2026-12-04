@@ -216,6 +216,8 @@ public final class CoopLauncherApp {
     private JSpinner reconnectGraceSpinner;
     private JComboBox<String> hudCornerBox;
     private JTextField markKeyField;
+    /** R7.0: "3D mode" - the player-facing switch for live piloting in a 3D Sector battle. */
+    private JCheckBox threeDBox;
     private JCheckBox diagnosticsBox;
     private JCheckBox wiretapBox;
     private JSpinner wiretapSampleSpinner;
@@ -1084,6 +1086,15 @@ public final class CoopLauncherApp {
         hudCornerBox.setToolTipText("Where the one-line link status sits on screen. Local only.");
         form.pair("Port mapping", portMappingBox, "Link HUD corner", hudCornerBox);
 
+        // R7.0: the player asked for this one as a visible switch, not a line in a file. Off keeps
+        // a 3D Sector battle out of the co-op live arena; the label is translated by the launcher's
+        // own RU/EN pass ("3D mode (3D Sector)" -> "Режим 3D (3D Sector)").
+        threeDBox = flag("3D mode (3D Sector)", "Live piloting in a battle the 3D Sector mod runs."
+                + " Off (default) keeps 3D battles out of the co-op live arena and says so in the"
+                + " game feed; the co-op campaign is unaffected. Turn it on only to try the pre-R7"
+                + " behaviour, which is not supported yet.");
+        form.full(null, threeDBox);
+
         markKeyField = CoopTheme.textField(CoopOptionsRegistry.require(CoopOptionsRegistry.MARK_KEY)
                 .defaultValue());
         markKeyField.setToolTipText("Writes a COOP-MARK line into both players' logs when you press"
@@ -1514,6 +1525,7 @@ public final class CoopLauncherApp {
                 registryDefault(CoopOptionsRegistry.PORT_MAPPING));
         select(hudCornerBox, config.value(CoopLauncherConfig.HUD_CORNER),
                 registryDefault(CoopOptionsRegistry.HUD_CORNER));
+        setFlag(threeDBox, CoopLauncherConfig.STARSECTOR_3D);
         markKeyField.setText(orDefault(config.value(CoopLauncherConfig.MARK_KEY),
                 registryDefault(CoopOptionsRegistry.MARK_KEY)));
         select(sectorSizeBox, config.value(CoopLauncherConfig.SECTOR_SIZE), DEFAULT_SECTOR_SIZE);
@@ -1654,6 +1666,17 @@ public final class CoopLauncherApp {
         if (pauseScrollButton != null) {
             pauseScrollButton.setToolTipText(
                     t("Auto-scroll paused; click to follow the newest line again."));
+        }
+        if (threeDBox != null) {
+            threeDBox.setToolTipText(tr(
+                    "Live piloting in a battle the 3D Sector mod runs. Off (default) keeps 3D"
+                            + " battles out of the co-op live arena and says so in the game feed;"
+                            + " the co-op campaign is unaffected. Turn it on only to try the pre-R7"
+                            + " behaviour, which is not supported yet.",
+                    "Живое пилотирование в бою, который ведёт мод 3D Sector. Выкл (по умолчанию) —"
+                            + " 3D-бой остаётся вне живой кооп-арены, а в ленте игры появляется"
+                            + " объяснение; кооп-кампания не затрагивается. Включайте только чтобы"
+                            + " попробовать поведение до R7 — оно пока не поддерживается."));
         }
     }
 
@@ -3420,6 +3443,10 @@ public final class CoopLauncherApp {
                 String.valueOf(reconnectGraceSpinner.getValue()));
         owned.put(CoopLauncherConfig.HUD_CORNER, selected(hudCornerBox));
         owned.put(CoopLauncherConfig.MARK_KEY, markKeyField.getText().trim());
+        // R7.0: only written when it differs from the registry default, so an off switch leaves no
+        // line in the file and the shipped default (off) keeps meaning the same thing.
+        owned.put(CoopLauncherConfig.STARSECTOR_3D,
+                nonDefault(threeDBox, CoopLauncherConfig.STARSECTOR_3D));
         if (host) {
             owned.put(CoopLauncherConfig.SECTOR_SIZE, selected(sectorSizeBox));
             owned.put(CoopLauncherConfig.SECTOR_AGE, selected(sectorAgeBox));

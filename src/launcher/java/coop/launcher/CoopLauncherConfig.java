@@ -53,6 +53,11 @@ public final class CoopLauncherConfig {
     public static final String RECONNECT_GRACE_SECONDS = CoopOptionsRegistry.RECONNECT_GRACE_SECONDS;
     public static final String HUD_CORNER = CoopOptionsRegistry.HUD_CORNER;
     public static final String MARK_KEY = CoopOptionsRegistry.MARK_KEY;
+    /**
+     * R7.0: "3D mode" - live piloting in a battle the 3D Sector mod runs. Off by default; the game
+     * reads it at battle start and skips live piloting in a 3D battle unless this is on.
+     */
+    public static final String STARSECTOR_3D = CoopOptionsRegistry.STARSECTOR_3D;
     public static final String SECTOR_SIZE = CoopOptionsRegistry.SECTOR_SIZE;
     public static final String SECTOR_AGE = CoopOptionsRegistry.SECTOR_AGE;
 
@@ -96,6 +101,7 @@ public final class CoopLauncherConfig {
             RECONNECT_GRACE_SECONDS,
             HUD_CORNER,
             MARK_KEY,
+            STARSECTOR_3D,
             SECTOR_SIZE,
             SECTOR_AGE,
             FULL_FIDELITY_GUEST_SYSTEM,

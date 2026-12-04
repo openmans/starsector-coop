@@ -13066,6 +13066,20 @@ public class CoopNetPump implements EveryFrameScript {
                         null, coop.ui.CoopFeed.Severity.INFO);
                 return;
             }
+            // R7.0: a battle run by the 3D Sector mod has no vanilla ships to seat or stream.
+            // Refuse before any mirror hull is pulled into it, and answer with its own outcome so
+            // the guest's feed says what happened instead of blaming its fleet (JOIN_FAILED).
+            if (reply.choice() == coop.combat.CoopAllyReinforceCoordinator.JoinChoice.JOIN_LIVE_COMBAT) {
+                coop.combat.live.CoopStarsector3DGuard.Decision threeD =
+                        coop.combat.live.CoopStarsector3DGuard.decision();
+                if (refusedByThreeDFuse(threeD, "ally join", "")) {
+                    sendAllyJoinResult(partnerId, offerId,
+                            coop.combat.CoopAllyReinforceCoordinator.JoinOutcome.LIVE_3D_UNAVAILABLE,
+                            coop.combat.live.CoopStarsector3DGuard.blockedDetail());
+                    return;
+                }
+                coop.combat.live.CoopStarsector3DGuard.logDecision(threeD, "ally join", "");
+            }
             com.fs.starfarer.api.campaign.SectorAPI sector = com.fs.starfarer.api.Global.getSector();
             com.fs.starfarer.api.campaign.CampaignFleetAPI player =
                     sector == null ? null : sector.getPlayerFleet();
@@ -13203,6 +13217,16 @@ public class CoopNetPump implements EveryFrameScript {
                                 "Кооп: ваш флот не смог войти в бой " + fighter
                                         + (result.detail().isEmpty() ? "" : " (" + result.detail() + ")") + "."),
                         null, coop.ui.CoopFeed.Severity.IMPORTANT);
+                case LIVE_3D_UNAVAILABLE -> {
+                    // R7.0: the same line the fighting side's own feed carries, in this client's
+                    // language. The generic JOIN_FAILED wording would blame the fleet, and the
+                    // fleet is fine - the battle is a 3D one the co-op arena cannot fly.
+                    coop.ui.CoopFeed.post(coop.combat.live.CoopStarsector3DGuard.blockedFeedLine(),
+                            FEED_BAD_COLOR, coop.ui.CoopFeed.Severity.IMPORTANT);
+                    if (allyJoinDialogs.isRequested()) {
+                        allyJoinDialogs.close();
+                    }
+                }
                 case DECLINED -> coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
                                 "Co-op: " + fighter + " noted that you are staying out of this battle.",
                                 "Кооп: " + fighter + " учёл, что вы не участвуете в этом бою."),
@@ -13687,6 +13711,32 @@ public class CoopNetPump implements EveryFrameScript {
     }
 
     /**
+     * R7.0: the one place that turns the {@link coop.combat.live.CoopStarsector3DGuard} answer into
+     * player-visible behaviour. Returns true when live piloting must not start for this battle; the
+     * caller's only remaining job is to stop what it was about to do (send the refusal, or drop the
+     * INIT). The log line and the feed sentence are posted here so all three gates - the guest's
+     * {@code COMBAT_INIT}, the pre-battle ally join and the mid-battle one - say the same thing.
+     *
+     * @param decision the already-read answer, so a caller that also needs the WARN for an opted-in
+     *                 3D battle does not read the mod list and the option twice
+     * @param where    the call site, for the log
+     * @param battleId the battle's id when one is known, otherwise {@code ""}
+     */
+    private static boolean refusedByThreeDFuse(
+            coop.combat.live.CoopStarsector3DGuard.Decision decision,
+            String where, String battleId) {
+        if (decision == null || !decision.blocksLivePiloting()) {
+            return false;
+        }
+        coop.combat.live.CoopStarsector3DGuard.logDecision(decision, where, battleId);
+        // A plain colour, not Misc.getNegativeHighlightColor(): Misc's own static initializer reads
+        // SettingsAPI, and this path is exercised headlessly by the pump tests.
+        coop.ui.CoopFeed.post(coop.combat.live.CoopStarsector3DGuard.blockedFeedLine(),
+                FEED_BAD_COLOR, coop.ui.CoopFeed.Severity.IMPORTANT);
+        return true;
+    }
+
+    /**
      * Ships that will actually join a battle out of a mirror fleet: mothballed hulls excluded,
      * civilian ones too unless {@code coop.allyDeployShips=all} — the same rule
      * {@code CoopBattleBridge.deployPartnerMirrorIfMissing} deploys by, so the "joined your battle
@@ -13801,6 +13851,20 @@ public class CoopNetPump implements EveryFrameScript {
             allyReinforce.consumeOutgoingOffer(partnerId, reply.offerId());
             if (!reply.choice().joinsBattle()) {
                 return;
+            }
+            // R7.0: same fuse as the pre-battle path. A mid-battle join in a 3D battle would deploy
+            // mirror hulls into a simulation the co-op arena cannot drive, so it is refused before
+            // the deployment, with the reason on both feeds.
+            if (reply.choice() == coop.combat.CoopAllyReinforceCoordinator.JoinChoice.JOIN_LIVE_COMBAT) {
+                coop.combat.live.CoopStarsector3DGuard.Decision threeD =
+                        coop.combat.live.CoopStarsector3DGuard.decision();
+                if (refusedByThreeDFuse(threeD, "mid-battle join", "")) {
+                    sendAllyJoinResult(partnerId, reply.offerId(),
+                            coop.combat.CoopAllyReinforceCoordinator.JoinOutcome.LIVE_3D_UNAVAILABLE,
+                            coop.combat.live.CoopStarsector3DGuard.blockedDetail());
+                    return;
+                }
+                coop.combat.live.CoopStarsector3DGuard.logDecision(threeD, "mid-battle join", "");
             }
             coop.combat.CoopBattleBridge.notePartnerDeployRequest(
                     partnerId, reply.scope(), reply.flagshipHullId());
@@ -16220,6 +16284,16 @@ public class CoopNetPump implements EveryFrameScript {
                                             + init.battleId());
                             return;
                         }
+                        // R7.0: a battle the 3D Sector mod is running has no vanilla ships for this
+                        // arena to drive. With coop.integration.starsector3d off, the INIT is not
+                        // accepted, no puppet arena is launched, and both the log and the feed say
+                        // why; the campaign keeps running. With the option on, the pre-R7 behaviour
+                        // is kept and the acceptance below logs it as unsupported.
+                        coop.combat.live.CoopStarsector3DGuard.Decision threeD =
+                                coop.combat.live.CoopStarsector3DGuard.decision();
+                        if (refusedByThreeDFuse(threeD, "COMBAT_INIT", init.battleId())) {
+                            return;
+                        }
                         // A duplicate INIT used to reset the client and re-arm the launch while the
                         // arena was already live: the next frame deleted every streamed ship as a
                         // "marker" and re-entered startBattle. Ignore it while our arena runs —
@@ -16270,6 +16344,8 @@ public class CoopNetPump implements EveryFrameScript {
                         if (liveCombatClient != null) {
                             liveCombatClient.resetState();
                         }
+                        coop.combat.live.CoopStarsector3DGuard.logDecision(threeD,
+                                "COMBAT_INIT accepted", init.battleId());
                         liveCombatSession.acceptClientInit(init, message.senderId());
                         if (init.observer()) {
                             coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(

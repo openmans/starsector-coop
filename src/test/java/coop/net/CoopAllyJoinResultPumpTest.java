@@ -14,6 +14,7 @@ import com.fs.starfarer.api.combat.ShipAPI;
 import com.fs.starfarer.api.fleet.FleetMemberAPI;
 import coop.combat.CoopAllyReinforceCoordinator;
 import coop.combat.CoopBattleBridge;
+import coop.combat.live.CoopStarsector3DGuard;
 import coop.fleet.CoopMirrorTags;
 import coop.testing.ProxyDefaults;
 import coop.testing.RecordingNetService;
@@ -144,6 +145,38 @@ class CoopAllyJoinResultPumpTest {
                 "the observer must be marked so the authority never seats it");
     }
 
+    /**
+     * R7.0: when the fuse says the battle is a 3D one and live piloting is off, the answer is its
+     * own outcome - not JOIN_FAILED, which would blame the fleet - and the mirror is never pulled
+     * into the battle. The feed says why, in the player's language.
+     */
+    @Test
+    void aThreeDBattleRefusesLivePilotingBeforeTouchingTheMirror() {
+        CoopNetPump pump = pump(hostWithGuests(1));
+        BattleAPI battle = battle();
+        installSector(battle);
+        Mirror mirror = mirror("guest-a", 800f, "a-1");
+        locationFleets.add(mirror.proxy);
+
+        CoopStarsector3DGuard.forceDecisionForTests(
+                CoopStarsector3DGuard.Decision.LIVE_PILOTING_BLOCKED);
+        try {
+            pump.handleAllyJoinReply(replyFrom("guest-a", OFFER,
+                    CoopAllyReinforceCoordinator.JoinChoice.JOIN_LIVE_COMBAT));
+        } finally {
+            CoopStarsector3DGuard.clearForcedDecisionForTests();
+        }
+
+        CoopAllyReinforceCoordinator.JoinResult result = onlyResult();
+        assertEquals(CoopAllyReinforceCoordinator.JoinOutcome.LIVE_3D_UNAVAILABLE,
+                result.outcome());
+        assertTrue(result.detail().contains("3D"), result.detail());
+        assertEquals(0, mirror.joins, "a 3D battle must not take the mirror fleet");
+        assertTrue(feed.stream().anyMatch(line -> line.contains("3D-бой")
+                        || line.contains("3D battle")),
+                "the host's own feed carries the sentence: " + feed);
+    }
+
     @Test
     void aOneShipJoinIsAnsweredOneAndDeploysOnlyThatHull() {
         // The complaint: the guest asked for one ship and the whole fleet arrived. The reply now
@@ -233,6 +266,25 @@ class CoopAllyJoinResultPumpTest {
 
         assertTrue(feed.stream().anyMatch(line -> line.contains("5")),
                 "the fleet-in-battle line carries the count: " + feed);
+    }
+
+    /** R7.0: the guest prints the same 3D sentence the host's feed carried, not a fleet failure. */
+    @Test
+    void theGuestSeesTheThreeDLineWhenTheHostRefusedLivePiloting() {
+        CoopNetPump pump = pump(guestSession());
+        installSector(null);
+        pump.noteLastAllyJoinOfferForTest(OFFER);
+
+        pump.handleAllyJoinResult(resultMessage(
+                new CoopAllyReinforceCoordinator.JoinResult(OFFER,
+                        CoopAllyReinforceCoordinator.JoinOutcome.LIVE_3D_UNAVAILABLE,
+                        CoopStarsector3DGuard.blockedDetail()), "host-player"));
+
+        assertTrue(feed.stream().anyMatch(line -> line.contains("3D-бой")
+                        || line.contains("3D battle")),
+                "the guest is told why live piloting was refused: " + feed);
+        assertTrue(feed.stream().noneMatch(line -> line.contains("could not join")),
+                "the fleet is fine; a 3D refusal must not read as a fleet failure: " + feed);
     }
 
     @Test

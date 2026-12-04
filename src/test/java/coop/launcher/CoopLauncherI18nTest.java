@@ -80,4 +80,13 @@ class CoopLauncherI18nTest {
                     "Russian translation is the English text: " + en);
         }
     }
+
+    /** R7.0: the player asked for the switch by its Russian name, so the label must be translated. */
+    @Test
+    void theThreeDModeSwitchIsRussianInTheRussianLauncher() {
+        assertEquals("3D mode (3D Sector)",
+                CoopLauncherI18n.t(CoopLauncherI18n.Lang.EN, "3D mode (3D Sector)"));
+        assertEquals("Режим 3D (3D Sector)",
+                CoopLauncherI18n.t(CoopLauncherI18n.Lang.RU, "3D mode (3D Sector)"));
+    }
 }

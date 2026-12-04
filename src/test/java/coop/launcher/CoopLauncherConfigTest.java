@@ -60,6 +60,26 @@ class CoopLauncherConfigTest {
     }
 
     @Test
+    void theThreeDModeSwitchIsWrittenWhenOnAndLeftOutWhenOff() {
+        CoopLauncherConfig config = CoopLauncherConfig.parse("{}");
+
+        JSONObject on = reparse(config.compose(true, owned(
+                CoopLauncherConfig.HOST_PORT, "7777",
+                CoopLauncherConfig.STARSECTOR_3D, "true")));
+        assertEquals("true", on.optString(CoopLauncherConfig.STARSECTOR_3D),
+                "the player's explicit 3D mode choice reaches the file");
+
+        JSONObject off = reparse(config.compose(true, owned(
+                CoopLauncherConfig.HOST_PORT, "7777",
+                CoopLauncherConfig.STARSECTOR_3D, "")));
+        assertFalse(off.has(CoopLauncherConfig.STARSECTOR_3D),
+                "off is the shipped default, so the switch leaves no line in the settings file");
+        assertEquals("false",
+                coop.config.CoopOptionsRegistry.require(CoopLauncherConfig.STARSECTOR_3D)
+                        .defaultValue());
+    }
+
+    @Test
     void theLogMarkerKeyRoundTripsAndBlankRemovesIt() {
         CoopLauncherConfig config = CoopLauncherConfig.parse("{}");
 
