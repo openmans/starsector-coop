@@ -4516,7 +4516,8 @@ public class CoopNetPump implements EveryFrameScript {
                 // pause-key intent locally (see CoopSharedPauseCoordinator#recordGuestPauseKeyPress),
                 // so it would otherwise attribute its own press to the host. The host ships the
                 // holder in the 5 Hz TIME_SNAPSHOT; the pre-field fallback is "it came from the host".
-                String fromHost = latestTimeSnapshot == null ? "" : latestTimeSnapshot.pausedBy();
+                String fromHost = latestTimeSnapshot == null ? ""
+                        : coop.time.CoopPauseWire.token(latestTimeSnapshot.pausedBy());
                 if (fromHost != null && !fromHost.isEmpty()) {
                     rawHolder = fromHost;
                 } else if (pauseCoordinator.observedPaused()) {
@@ -4733,7 +4734,11 @@ public class CoopNetPump implements EveryFrameScript {
             return CoopHudState.HOLDER_RECONNECT;
         }
         if (pauseCoordinator.hostPauseIntent()) {
-            return CoopHudState.HOLDER_HOST;
+            // R13 (second live run): the host's own press is stamped with the cluster he was in, so a
+            // press in hyperspace does not freeze a guest who is in a system. The cluster rides the
+            // only free-form field the snapshot has - see CoopPauseWire.
+            return coop.time.CoopPauseWire.encode(CoopHudState.HOLDER_HOST,
+                    pauseCoordinator.hostPauseClusterKey());
         }
         if (pauseCoordinator.allowGuestPause() && pauseCoordinator.guestKeyPauseIntent()) {
             return CoopHudState.HOLDER_GUEST;
@@ -9580,7 +9585,8 @@ public class CoopNetPump implements EveryFrameScript {
                     || pauseCoordinator.clusterPauseHeld();
         }
         if (service.role() == CoopConnectionRole.GUEST) {
-            String fromHost = latestTimeSnapshot == null ? "" : latestTimeSnapshot.pausedBy();
+            String fromHost = latestTimeSnapshot == null ? ""
+                        : coop.time.CoopPauseWire.token(latestTimeSnapshot.pausedBy());
             return fromHost != null && fromHost.equals(CoopHudState.HOLDER_HOST);
         }
         return false;
@@ -9831,10 +9837,25 @@ public class CoopNetPump implements EveryFrameScript {
         boolean guestPausedAtMeasurement = isSectorPausedForStream();
 
         try {
-            timeLock.apply(latestTimeSnapshot);
+            // R13 (second live run): the host's pause belongs to the cluster he pressed in. If the
+            // guest is elsewhere, the shared clock keeps running here even though the host's own
+            // engine is stopped - exactly what "пауза не общая, если мы в разных пространствах"
+            // means. An unscoped token (older peer) applies everywhere, as before.
+            CoopTimeLock.TimeSnapshot appliedSnapshot = latestTimeSnapshot;
+            if (latestTimeSnapshot.paused()
+                    && !coop.time.CoopPauseWire.appliesHere(latestTimeSnapshot.pausedBy(),
+                            localPauseClusterKey(clockMillis.getAsLong()))) {
+                appliedSnapshot = new CoopTimeLock.TimeSnapshot(false,
+                        latestTimeSnapshot.fastForward(),
+                        latestTimeSnapshot.timestampMillis(),
+                        latestTimeSnapshot.campaignDay(),
+                        latestTimeSnapshot.sentAtMillis(),
+                        latestTimeSnapshot.pausedBy());
+            }
+            timeLock.apply(appliedSnapshot);
             // The guest's clock mirrors the host snapshot; record it so the guest pause key resolves
             // against the observed state instead of blindly toggling a private intent.
-            pauseCoordinator.setObservedPaused(latestTimeSnapshot.paused());
+            pauseCoordinator.setObservedPaused(appliedSnapshot.paused());
             pauseCoordinator.setObservedFastForward(latestTimeSnapshot.fastForward());
             // The snapshot is re-applied every frame, but it is one measurement: feed it to the
             // reconciler once, or the ring fills at frame rate with one stale host stamp against an

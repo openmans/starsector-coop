@@ -181,6 +181,11 @@ public final class CoopSharedPauseCoordinator {
         return hostPauseIntent;
     }
 
+    /** The cluster the host's own press belongs to, or null when it was not scoped. */
+    public synchronized String hostPauseClusterKey() {
+        return hostPauseCluster;
+    }
+
     /**
      * R13 live test: "паузу должен снять любой, принудительно".
      *
