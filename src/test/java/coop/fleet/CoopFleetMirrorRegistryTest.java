@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -285,6 +286,130 @@ class CoopFleetMirrorRegistryTest {
         assertEquals(0, registry.size());
         assertTrue(creationOrder.get(0).disposed);
         assertTrue(creationOrder.get(1).disposed);
+    }
+
+    // ---- R13: a scoped set is authoritative only for its own cells --------------------------------
+
+    /** A scoped frame, the way the host builds one after R13. */
+    private static CoopNpcFleetSetSnapshot scopedSet(Set<String> scope, CoopNpcFleetSnapshot... fleets) {
+        return CoopNpcFleetSetSnapshot.create(List.of(fleets), scope);
+    }
+
+    @Test
+    void aScopedSetOnlyDisposesMirrorsInsideItsOwnCells() {
+        // The regression this rule exists to prevent: cutting the payload down to the players' systems
+        // and then reconciling against it as "the whole world" would delete every mirror in every
+        // other system on the very first scoped frame.
+        CoopFleetMirrorRegistry registry = newRegistry();
+        registry.applySet(set(fleet("a", "corvus", "wolf"), fleet("b", "corvus", "lasher"),
+                fleet("c", "arcadia", "kite")), 0.0);
+        FakeMirror mirrorA = creationOrder.get(0);
+        FakeMirror mirrorB = creationOrder.get(1);
+        FakeMirror mirrorC = creationOrder.get(2);
+
+        registry.applySet(scopedSet(Set.of("corvus"), fleet("a", "corvus", "wolf")), 1.0);
+
+        assertEquals(2, registry.size(), "the far system's mirror survives a Corvus-scoped frame");
+        assertTrue(registry.fleetIds().contains("c"));
+        assertFalse(mirrorA.disposed);
+        assertTrue(mirrorB.disposed, "a Corvus mirror the Corvus frame dropped is gone");
+        assertFalse(mirrorC.disposed, "a mirror outside the scope is left alone, frozen where it was");
+        assertEquals(2, mirrorA.snapshotApplies, "the fleet the frame does report is re-applied");
+    }
+
+    @Test
+    void aMirrorOutsideTheScopeKeepsTakingMotionAndCanBeUpdatedLater() {
+        // "Frozen" means no set arrives for its cell, not that the mirror is dead: a motion record for
+        // it still routes, and a later frame for its own cell still applies.
+        CoopFleetMirrorRegistry registry = newRegistry();
+        registry.applySet(set(fleet("c", "arcadia", "kite")), 0.0);
+        FakeMirror mirrorC = creationOrder.get(0);
+
+        registry.applySet(scopedSet(Set.of("corvus")), 1.0);
+        assertFalse(mirrorC.disposed);
+
+        registry.applyMotion(List.of(new CoopNpcFleetMotion("c", "arcadia", 5f, 5f, 0f, 0f,
+                sensors(150f, 90f))), 2.0);
+        assertEquals(1, mirrorC.motionApplies, "a surviving mirror is still driven by the motion stream");
+
+        registry.applySet(scopedSet(Set.of("arcadia"), fleet("c", "arcadia", "onslaught")), 3.0);
+        assertFalse(mirrorC.disposed);
+        assertEquals(2, mirrorC.snapshotApplies);
+        assertEquals("onslaught", mirrorC.lastSnapshot.members().get(0).hullId());
+    }
+
+    @Test
+    void applyingTheSameScopedSetTwiceIsIdempotent() {
+        // Duplicated scope, re-sent frame: nothing is created, nothing is disposed, nothing is
+        // duplicated. The set carries "corvus" twice and is applied twice.
+        CoopFleetMirrorRegistry registry = newRegistry();
+        CoopNpcFleetSetSnapshot duplicateScope = scopedSet(
+                new java.util.LinkedHashSet<>(List.of("corvus", "corvus")), fleet("a", "corvus", "wolf"));
+
+        registry.applySet(duplicateScope, 0.0);
+        registry.applySet(duplicateScope, 1.0);
+
+        assertEquals(1, registry.size());
+        assertEquals(1, creationOrder.size());
+        assertFalse(creationOrder.get(0).disposed);
+        assertEquals(2, creationOrder.get(0).snapshotApplies);
+        assertEquals(Set.of("corvus"), duplicateScope.scope(), "the scope is a set, not a list");
+    }
+
+    @Test
+    void aScopedFrameReadOffTheWireStillDisposesOnlyItsOwnCells() {
+        // The seam itself: what the guest actually holds is a decoded body, not the object the host
+        // built. If the scope did not survive encode/decode it would come back null and this frame
+        // would delete the Arcadia mirror.
+        CoopFleetMirrorRegistry registry = newRegistry();
+        registry.applySet(set(fleet("a", "corvus", "wolf"), fleet("c", "arcadia", "kite")), 0.0);
+        FakeMirror mirrorC = creationOrder.get(1);
+
+        CoopNpcFleetSetSnapshot wire = CoopNpcFleetSetSnapshot.decode(
+                scopedSet(Set.of("corvus"), fleet("a", "corvus", "wolf")).encode());
+        registry.applySet(wire, 1.0);
+
+        assertFalse(mirrorC.disposed);
+        assertEquals(2, registry.size());
+    }
+
+    @Test
+    void aFleetThatLeavesTheScopeIsDisposedByTheFrameThatStopsReportingIt() {
+        // The fleet jumped out of the players' system: the Corvus frame no longer reports it, so its
+        // Corvus mirror goes. It will be recreated by the frame for wherever it went.
+        CoopFleetMirrorRegistry registry = newRegistry();
+        registry.applySet(set(fleet("a", "corvus", "wolf")), 0.0);
+        FakeMirror mirrorA = creationOrder.get(0);
+
+        registry.applySet(scopedSet(Set.of("corvus")), 1.0);
+
+        assertTrue(mirrorA.disposed);
+        assertEquals(0, registry.size());
+    }
+
+    @Test
+    void anUnscopedFrameStillDisposesEveryAbsentMirror() {
+        // The pre-R13 rule, pinned: a frame with no scope is the whole world, so absence means gone.
+        // This is what a pre-R13 body, a recorded fixture or an unreadable observer set still gets.
+        CoopFleetMirrorRegistry registry = newRegistry();
+        registry.applySet(set(fleet("a", "corvus", "wolf"), fleet("c", "arcadia", "kite")), 0.0);
+        FakeMirror mirrorC = creationOrder.get(1);
+
+        registry.applySet(set(fleet("a", "corvus", "wolf")), 1.0);
+
+        assertTrue(mirrorC.disposed, "no scope means the frame speaks for everything");
+    }
+
+    @Test
+    void theDisposablePredicateIsPureAndDefaultsToTheWholeWorld() {
+        assertTrue(CoopFleetMirrorRegistry.isDisposableByScope("arcadia", null));
+        assertTrue(CoopFleetMirrorRegistry.isDisposableByScope("arcadia", Set.of()),
+                "no scope is the pre-R13 whole-world rule");
+        assertTrue(CoopFleetMirrorRegistry.isDisposableByScope("corvus", Set.of("corvus")));
+        assertFalse(CoopFleetMirrorRegistry.isDisposableByScope("arcadia", Set.of("corvus")),
+                "outside the frame's cells the mirror is not the frame's to delete");
+        assertTrue(CoopFleetMirrorRegistry.isDisposableByScope(null, Set.of("corvus")),
+                "a mirror with no recorded cell is a leftover, and nothing would ever update it again");
     }
 
     // ---- Phase 15: post-battle freeze --------------------------------------------------------------

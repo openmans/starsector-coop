@@ -448,29 +448,184 @@ class CoopNpcFleetReplicatorTest {
     }
 
     @Test
-    void farStructuralChurnMovesOnlyTheRateLimitedTrigger() {
-        // The pure half of the rule: with an observer only in Corvus, a fleet in Arcadia toggling its
-        // transponder must not be able to put a 20 KB set on the wire inside the frame.
-        List<CoopNpcFleetSnapshot> before = List.of(
-                snapshot("near", "corvus", true), snapshot("far", "arcadia", true));
-        List<CoopNpcFleetSnapshot> after = List.of(
-                snapshot("near", "corvus", true), snapshot("far", "arcadia", false));
+    void farStructuralChurnCannotMoveEitherTriggerBecauseItIsNotInThePayload() {
+        // The pure half of the rule, restated for R13: a fleet in a system no observer is in is not
+        // sent, so it is not in the list either hash is computed over. The old rule ("far structural
+        // churn rides the 10 s floor") needed the far fleet in the payload to be meaningful; now the
+        // payload is the scope and there is nothing far in it.
+        Set<String> corvus = Set.of("corvus");
+        List<CoopNpcFleetSnapshot> payloadBefore = List.of(snapshot("near", "corvus", true));
 
         CoopNpcFleetReplicator.SetTriggers a =
-                CoopNpcFleetReplicator.computeTriggers(before, Set.of("corvus"));
+                CoopNpcFleetReplicator.computeTriggers(payloadBefore, corvus);
         CoopNpcFleetReplicator.SetTriggers b =
-                CoopNpcFleetReplicator.computeTriggers(after, Set.of("corvus"));
+                CoopNpcFleetReplicator.computeTriggers(payloadBefore, corvus);
 
         assertEquals(a.nearHash(), b.nearHash());
-        assertFalse(a.softHash().equals(b.softHash()), "far structure still has to reach the guest");
+        assertEquals(a.softHash(), b.softHash(), "an unchanged scope sends nothing, floor or not");
         assertFalse(CoopNpcFleetReplicator.shouldSendSet(
                         !a.nearHash().equals(b.nearHash()), !a.softHash().equals(b.softHash()),
-                        1_000L, 10_000L),
-                "before the floor a far-only change sends nothing");
-        assertTrue(CoopNpcFleetReplicator.shouldSendSet(
-                        !a.nearHash().equals(b.nearHash()), !a.softHash().equals(b.softHash()),
                         10_000L, 10_000L),
-                "on the floor it goes out as one full set");
+                "a far system moving is invisible to both hashes");
+    }
+
+    /** The cell rule itself: a system is unbounded, hyperspace is a radius, no scope is the world. */
+    @Test
+    void theSendScopeIsACellPerObserverWithHyperspaceAsARadius() {
+        Set<String> systems = Set.of("corvus", "magec");
+        assertTrue(CoopNpcFleetReplicator.isInScope("corvus", false, false, systems),
+                "inside a star system distance does not matter: the cell is the system");
+        assertTrue(CoopNpcFleetReplicator.isInScope("magec", false, false, systems));
+        assertFalse(CoopNpcFleetReplicator.isInScope("arcadia", false, true, systems),
+                "a system no observer is in does not belong in the frame, near or not");
+
+        Set<String> hyperspace = Set.of("hyperspace", "corvus");
+        assertTrue(CoopNpcFleetReplicator.isInScope("hyperspace", true, true, hyperspace),
+                "hyperspace is an interest radius, so range decides");
+        assertFalse(CoopNpcFleetReplicator.isInScope("hyperspace", true, false, hyperspace),
+                "past the radius the fleet is not sent, so its motion cannot cost a full set");
+
+        assertTrue(CoopNpcFleetReplicator.isInScope("arcadia", false, false, null),
+                "no scope means the whole world: the pre-R13 fallback");
+        assertTrue(CoopNpcFleetReplicator.isInScope("arcadia", false, false, Set.of()));
+    }
+
+    @Test
+    void anAlreadyMirroredFleetKeepsItsMirrorOutToTwiceTheRadius() {
+        // A fleet hovering at the interest edge would otherwise be added and dropped (a full set per
+        // crossing) every time it drifted back and forth.
+        assertEquals(1f, CoopNpcFleetReplicator.scopeRadiusScale(false));
+        assertTrue(CoopNpcFleetReplicator.scopeRadiusScale(true)
+                > CoopNpcFleetReplicator.RANGE_MARGIN);
+        assertEquals(CoopNpcFleetReplicator.SCOPE_KEEP_MARGIN,
+                CoopNpcFleetReplicator.scopeRadiusScale(true));
+    }
+
+    @Test
+    void theScopeKeyIsOrderIndependentAndNamesTheWorldWhenUnscoped() {
+        assertEquals(CoopNpcFleetReplicator.scopeKey(Set.of("magec", "corvus")),
+                CoopNpcFleetReplicator.scopeKey(Set.of("corvus", "magec")),
+                "a scope is a set of cells, not a sequence");
+        assertEquals("", CoopNpcFleetReplicator.scopeKey(null));
+        assertEquals("", CoopNpcFleetReplicator.scopeKey(Set.of()));
+        assertEquals("world", CoopNpcFleetReplicator.describeScope(null),
+                "the send log has to say which cells the frame spoke for");
+        assertEquals("{corvus,magec}",
+                CoopNpcFleetReplicator.describeScope(Set.of("magec", "corvus")));
+    }
+
+    @Test
+    void theSetCarriesOnlyTheObserversCellsAndSaysWhichOnesTheyAre() {
+        CoopGuestMirrorHandle.clear();
+        TwoSystemWorld world = twoSystemWorld();
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopNpcFleetReplicator replicator = new CoopNpcFleetReplicator(service,
+                TestSessions.activeHostSession(), () -> 0L, new CoopStreamClock(), sent::add);
+
+        replicator.sendSetIfChanged(world.sector, 0L);
+
+        CoopNpcFleetSetSnapshot set = decodeSet(service.sent.get(0));
+        assertEquals(Set.of("corvus"), set.scope(), "the frame names the cell it is authoritative for");
+        assertEquals(List.of("near-fleet"), fleetIds(set),
+                "the far system's fleet is not in the payload at all");
+    }
+
+    /**
+     * The live measurement the scope change came from, reproduced against an engine stub: the host
+     * player parked in Corvus, one NPC fleet beside him and one in Arcadia churning. Before the fix
+     * every far event was a full ~20-25 KB set within the frame — 12 of them in 28 s with both
+     * players stationary — and between the S4-C floor fix and R13 it still cost a set every 10 s for
+     * a system neither player could see.
+     */
+    @Test
+    void aFarSystemsChurnNeverSendsAndANearChangeIsStillImmediate() {
+        CoopGuestMirrorHandle.clear();
+        TwoSystemWorld world = twoSystemWorld();
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopNpcFleetReplicator replicator = new CoopNpcFleetReplicator(service,
+                TestSessions.activeHostSession(), () -> 0L, new CoopStreamClock(), sent::add);
+
+        replicator.sendSetIfChanged(world.sector, 0L);
+        assertEquals(1, service.sent.size(), "the first set is always structural");
+
+        world.farTransponder = false;
+        replicator.sendSetIfChanged(world.sector, 1_000L);
+        world.farPresent = false;
+        replicator.sendSetIfChanged(world.sector, 2_000L);
+        replicator.sendSetIfChanged(world.sector, 10_000L);
+        replicator.sendSetIfChanged(world.sector, 60_000L);
+        assertEquals(1, service.sent.size(),
+                "a transponder toggle and a despawn in a system nobody is in cannot move either"
+                        + " trigger, at the floor or long past it: they are not in the payload");
+
+        world.nearTransponder = false;
+        replicator.sendSetIfChanged(world.sector, 60_100L);
+        assertEquals(2, service.sent.size(), "a change beside the player is immediate, floor or not");
+        assertEquals(List.of("near-fleet"), fleetIds(decodeSet(service.sent.get(1))),
+                "and the churning far fleet still never appears");
+
+        replicator.sendSetIfChanged(world.sector, 60_200L);
+        assertEquals(2, service.sent.size(), "nothing moved: nothing sends");
+    }
+
+    /**
+     * The scope is part of the send decision on its own: two players parked in a system with no NPC
+     * fleets at all, one of them jumping to an equally empty neighbour, must still re-send so the
+     * receiver knows the frame now speaks for a different cell. Without that comparison both sets
+     * hash to the same empty digest and the scope would never travel.
+     */
+    @Test
+    void aPlayerJumpResendsTheScopeEvenWhenNoFleetChanged() {
+        CoopGuestMirrorHandle.clear();
+        Object[] playerLocation = new Object[1];
+        LocationAPI corvus = (LocationAPI) stub(LocationAPI.class, (name, args) -> switch (name) {
+            case "getId" -> "corvus";
+            case "getFleets" -> new ArrayList<CampaignFleetAPI>();
+            default -> null;
+        });
+        LocationAPI magec = (LocationAPI) stub(LocationAPI.class, (name, args) -> switch (name) {
+            case "getId" -> "magec";
+            case "getFleets" -> new ArrayList<CampaignFleetAPI>();
+            default -> null;
+        });
+        playerLocation[0] = corvus;
+        CampaignFleetAPI player = (CampaignFleetAPI) stub(CampaignFleetAPI.class,
+                (name, args) -> switch (name) {
+                    case "getId" -> "player-fleet";
+                    case "getContainingLocation" -> playerLocation[0];
+                    case "getLocation" -> new Vector2f(0f, 0f);
+                    default -> null;
+                });
+        SectorAPI sector = (SectorAPI) stub(SectorAPI.class, (name, args) -> switch (name) {
+            case "getPlayerFleet" -> player;
+            case "getCurrentLocation" -> playerLocation[0];
+            case "getAllLocations" -> new ArrayList<>(List.of(corvus, magec));
+            default -> null;
+        });
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopNpcFleetReplicator replicator = new CoopNpcFleetReplicator(service,
+                TestSessions.activeHostSession(), () -> 0L, new CoopStreamClock(), sent::add);
+
+        replicator.sendSetIfChanged(sector, 0L);
+        assertEquals(Set.of("corvus"), decodeSet(service.sent.get(0)).scope());
+
+        playerLocation[0] = magec;
+        replicator.sendSetIfChanged(sector, 1_000L);
+        assertEquals(2, service.sent.size(),
+                "the new cell has to be named even though neither system holds a fleet");
+        assertEquals(Set.of("magec"), decodeSet(service.sent.get(1)).scope());
+
+        replicator.sendSetIfChanged(sector, 2_000L);
+        assertEquals(2, service.sent.size(), "same scope, same (empty) payload: nothing sends");
+    }
+
+    /** The fleet ids a decoded frame carries, in payload order. */
+    private static List<String> fleetIds(CoopNpcFleetSetSnapshot set) {
+        List<String> ids = new ArrayList<>();
+        for (CoopNpcFleetSnapshot fleet : set.fleets()) {
+            ids.add(fleet.coopFleetId());
+        }
+        return ids;
     }
 
     @Test
@@ -495,37 +650,6 @@ class CoopNpcFleetReplicatorTest {
      * every far event was a full ~20-25 KB set within the frame — 12 of them in 28 s with both
      * players stationary, bursts of 19-29 a minute.
      */
-    @Test
-    void aFarSystemsChurnRidesTheFloorWhileANearChangeIsImmediate() {
-        CoopGuestMirrorHandle.clear();
-        TwoSystemWorld world = twoSystemWorld();
-        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
-        CoopNpcFleetReplicator replicator = new CoopNpcFleetReplicator(service,
-                TestSessions.activeHostSession(), () -> 0L, new CoopStreamClock(), sent::add);
-
-        replicator.sendSetIfChanged(world.sector, 0L);
-        assertEquals(1, service.sent.size(), "the first set is always structural");
-
-        world.farTransponder = false;
-        replicator.sendSetIfChanged(world.sector, 1_000L);
-        world.farPresent = false;
-        replicator.sendSetIfChanged(world.sector, 2_000L);
-        assertEquals(1, service.sent.size(),
-                "a transponder toggle and a despawn in a system nobody is in must not send");
-
-        replicator.sendSetIfChanged(world.sector, 10_000L);
-        assertEquals(2, service.sent.size(), "past the floor the far state still reaches the guest");
-        assertEquals(1, decodeSet(service.sent.get(1)).fleets().size(),
-                "and the set it reaches on is the full set, with the despawned fleet gone");
-
-        world.nearTransponder = false;
-        replicator.sendSetIfChanged(world.sector, 10_100L);
-        assertEquals(3, service.sent.size(), "a change beside the player is immediate, floor or not");
-
-        replicator.sendSetIfChanged(world.sector, 10_200L);
-        assertEquals(3, service.sent.size(), "nothing moved: nothing sends");
-    }
-
     @Test
     void aFleetJumpingIntoTheObserversSystemIsImmediate() {
         CoopGuestMirrorHandle.clear();

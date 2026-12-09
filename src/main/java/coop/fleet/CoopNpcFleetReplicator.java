@@ -30,16 +30,39 @@ import java.util.function.LongSupplier;
  * the Phase 8 guest-player mirror, and stations) and:
  *
  * <ul>
- *   <li>emits the full {@code NPC_FLEET_SET} over reliable TCP whenever the structural state of the
+ *   <li>emits the scoped {@code NPC_FLEET_SET} over reliable TCP whenever the structural state of the
  *       fleets in a location an observer is in changes ({@link CoopNpcFleetSetSnapshot#computeNearHash},
  *       2026-09-14), and at most once every {@link #SOFT_RESYNC_INTERVAL_MILLIS} when only soft state
- *       moved — member CR/hull, cosmetic action text, or the structural state of a fleet no player is
- *       anywhere near ({@link CoopNpcFleetSetSnapshot#computeSoftHash(java.util.List, java.util.Set)}).
- *       The <em>message</em> stays sector-wide either way: every send carries the full set, which is
- *       what the guest's add/dispose reconciliation reads;</li>
+ *       moved — member CR/hull or cosmetic action text
+ *       ({@link CoopNpcFleetSetSnapshot#computeSoftHash(java.util.List, java.util.Set)}) within the same
+ *       scope;</li>
  *   <li>emits {@code NPC_FLEET_MOTION} over UDP at 10 Hz for fleets in a location where either player
- *       currently is (bounded bandwidth; off-screen mirrors keep their last set position).</li>
+ *       currently is, within {@link #streamRadius} of one of them (bounded bandwidth; off-screen
+ *       mirrors keep their last set position).</li>
  * </ul>
+ *
+ * <h2>R13: the set is scoped to the players' cells</h2>
+ * A <em>cell</em> is one location: a star system as a whole (any distance inside it is shared — that is
+ * the R13 rule) or an interest radius in hyperspace ({@link #streamRadius}, the same radius the motion
+ * filter uses). {@link #sendSetIfChanged} ships only the fleets of the cells its two observers are in —
+ * the host player's location and the guest mirror's location — and names them in the frame's trailing
+ * scope group. Before this the message was the whole sector on every send: a spawn, despawn or
+ * transponder toggle anywhere re-sent every fleet, and the guest's mirrors in systems nobody was in
+ * were re-pinned by traffic that could not be observed.
+ *
+ * <p>Two things follow, and both are load-bearing:
+ * <ul>
+ *   <li>traffic for a cell falls to zero once nothing in it changes — a far system's fleets are not
+ *       even in the payload, so their motion and churn cannot move either send trigger;</li>
+ *   <li>the guest's mirrors outside the scope freeze at their last replicated state rather than being
+ *       disposed, because {@code CoopFleetMirrorRegistry} only disposes what the frame's scope covers.
+ *       On entering a system the first set creates its mirrors, which is the R13 "supplied by snapshot
+ *       on arrival" contract.</li>
+ * </ul>
+ *
+ * <p>If neither player's location can be read the send falls back to the unscoped, whole-sector frame —
+ * exactly the pre-R13 behaviour, and the same safe direction {@code computeNearHash} takes: extra
+ * traffic beats a guest with a stale world.
  *
  * <p>Positions leaving here are run through {@link CoopNpcFleetMotionSmoother} unless the fleet is in
  * the host's own current location. The engine advances every other location once per 60 frames with a
@@ -69,6 +92,12 @@ public final class CoopNpcFleetReplicator {
      * (S4-C remainder): the guest cannot observe a far system until it travels there, and travelling
      * there makes those fleets near, so ten seconds of staleness is invisible by construction. The
      * bound argument is unchanged — one extra full set per 10 s however many far systems churn.
+     *
+     * <p>Since R13 that second half is gone from the wire entirely: a far fleet is not in the scoped
+     * payload, so nothing about it can move either trigger and the floor carries only the in-scope
+     * cells' health and action text. What it must still do is carry <em>those</em>: with the set now
+     * the sole carrier of both, a fleet repairing to full in the system the guest is standing in has
+     * to reach it without waiting for an unrelated structural change.
      */
     static final long SOFT_RESYNC_INTERVAL_MILLIS = 10_000L;
 
@@ -87,6 +116,17 @@ public final class CoopNpcFleetReplicator {
      */
     static final float RANGE_FLOOR_SU = 3000f;
     static final float RANGE_MARGIN = 1.5f;
+    /**
+     * How much further than the streaming radius a fleet already mirrored may drift before the R13
+     * scope lets it go (hyperspace only — a system cell is unbounded).
+     *
+     * <p>Membership in a scoped frame is what creates and disposes mirrors, and a removal or arrival
+     * on its own is a structural change: a full set within the frame. Without this band a fleet
+     * hovering at exactly the interest radius in hyperspace would add and drop itself (and a set) on
+     * every crossing. A fleet the guest already has keeps its mirror until it is twice the radius out,
+     * so the churn is bounded to the fleets that genuinely left.
+     */
+    static final float SCOPE_KEEP_MARGIN = 2f;
     /**
      * How long one {@code getMaxSensorRangeToDetect} answer is reused. The call is an engine stat
      * read per (player, fleet) pair and this path runs at 10 Hz over every fleet in a player's
@@ -171,6 +211,13 @@ public final class CoopNpcFleetReplicator {
     private String lastSoftHash = "";
     /** Earliest wall-clock time a soft-only change may cause a send; see the interval constant. */
     private long nextSoftResendAtMillis;
+    /**
+     * The scope {@link #scopeKey} of the last set actually sent (R13), {@code ""} for an unscoped one.
+     * A scope change means the frame now speaks for a different set of cells — the guest has to
+     * receive it even if every fleet in it hashes the same, or the mirrors of the new cell would never
+     * appear and the old cell's would never be let go.
+     */
+    private String lastSentScope = "";
     private int lastFleetCount;
     /** S4-C: fleet ids actually sent in the previous {@code NPC_FLEET_SET}; empty before the first send. */
     private Set<String> lastSentFleetIds = Set.of();
@@ -312,6 +359,9 @@ public final class CoopNpcFleetReplicator {
         lastSetHash = "";
         lastNearHash = "";
         lastSoftHash = "";
+        // R13: a re-armed broadcast must also re-send the scope even if the cells did not move, so the
+        // next tick compares against "nothing was ever sent" rather than the last scope.
+        lastSentScope = "";
         nextSoftResendAtMillis = 0L;
         lastFleetCount = 0;
         lastSentFleetIds = Set.of();
@@ -362,20 +412,33 @@ public final class CoopNpcFleetReplicator {
         List<CampaignFleetAPI> guestMirrors = CoopGuestMirrorHandle.all();
         CampaignFleetAPI guestMirror = guestMirrors.isEmpty() ? null : guestMirrors.get(0);
         String hostPlayerLabel = CoopPresenceIndicator.presenceLabel(sessionState.localName());
+        // R13: the cells this frame speaks for — the host player's location and the guest mirror's.
+        // Unreadable (neither observer can say where it is) means no scope at all, which the receiver
+        // reads as the whole sector: the pre-R13 behaviour, and the bounded-cost direction to fail in.
+        List<CampaignFleetAPI> observers = playerObservers(sector, guestMirrors);
+        Set<String> observerLocationIds = observerLocationIds(observers);
+        Set<String> scope = observerLocationIds.isEmpty() ? null : observerLocationIds;
+        String hyperspaceId = hyperspaceLocationKey(sector);
         // 2026-09-13: inflate before capture, not after. See inflateForGuestIfNeeded.
         int[] inflationBudget = {MAX_GUEST_INFLATIONS_PER_SET};
         expireRadiusCache(now);
         forEachReplicatedFleet(sector, fleet -> {
+            if (!inSendScope(fleet, scope, hyperspaceId, observers, lastSentFleetIds.contains(safeId(fleet)))) {
+                return;
+            }
             inflateForGuestIfNeeded(fleet, guestMirrors, inflationBudget);
             fleets.add(toSnapshot(fleet, hostLocation, hostPlayerFleet, guestMirror, hostPlayerLabel));
         });
-        CoopNpcFleetSetSnapshot set = CoopNpcFleetSetSnapshot.create(fleets);
+        CoopNpcFleetSetSnapshot set = CoopNpcFleetSetSnapshot.create(fleets, scope);
         // 2026-09-14 (S4-C remainder): the send decision is scoped to where the players are, not to
-        // the whole sector. Same observer resolution the motion filter uses.
+        // the whole sector. Same observer resolution the motion filter uses; since R13 the payload is
+        // the same scope, so "near" and "sent" are the same set of fleets.
         SetTriggers triggers = computeTriggers(fleets,
-                observerLocationIds(playerObservers(sector, guestMirrors)),
+                observerLocationIds,
                 lastNearHash.isEmpty() ? null : lastSentFleetIds);
-        boolean structuralChanged = !triggers.nearHash().equals(lastNearHash);
+        String scopeIdentity = scopeKey(scope);
+        boolean structuralChanged = !triggers.nearHash().equals(lastNearHash)
+                || !scopeIdentity.equals(lastSentScope);
         boolean softChanged = !triggers.softHash().equals(lastSoftHash);
         if (!shouldSendSet(structuralChanged, softChanged, now, nextSoftResendAtMillis)) {
             return;
@@ -391,6 +454,7 @@ public final class CoopNpcFleetReplicator {
         lastSentFleetIds = sentIds;
         lastNearHash = triggers.nearHash();
         lastSoftHash = triggers.softHash();
+        lastSentScope = scopeIdentity;
         // Every send resets the floor, structural or not: the set that just went out carried the
         // current health and action text, so the next soft-only send is a full interval away either
         // way.
@@ -398,8 +462,89 @@ public final class CoopNpcFleetReplicator {
         lastFleetCount = fleets.size();
         CoopLog.info(CoopNpcFleetReplicator.class,
                 "Coop sent NPC_FLEET_SET fleets=" + fleets.size()
+                        + " scope=" + describeScope(scope)
                         + " trigger=" + (structuralChanged ? "structural" : "soft"));
         reportRosterChanges(fleets);
+    }
+
+    /** The scope as it reads in the send log: the cell ids, or {@code world} for an unscoped frame. */
+    static String describeScope(Set<String> scope) {
+        if (scope == null || scope.isEmpty()) {
+            return "world";
+        }
+        List<String> ids = new ArrayList<>(scope);
+        ids.sort(null);
+        return "{" + String.join(",", ids) + "}";
+    }
+
+    /**
+     * The comparable form of a scope: the cell ids sorted, or {@code ""} when the frame has none.
+     * Compared against {@link #lastSentScope} so a player jumping between systems sends the new
+     * scope even when the fleets in it happen to hash the same.
+     */
+    static String scopeKey(Set<String> scope) {
+        if (scope == null || scope.isEmpty()) {
+            return "";
+        }
+        List<String> ids = new ArrayList<>(scope);
+        ids.removeIf(id -> id == null || id.isEmpty());
+        ids.sort(null);
+        return String.join("\n", ids);
+    }
+
+    /**
+     * Whether a fleet belongs in this frame (R13).
+     *
+     * <p>Unscoped means the frame is the whole sector, which is what an unreadable observer set
+     * degrades to. Otherwise the fleet's location has to be one of the scope's cells, and then:
+     * <ul>
+     *   <li><b>a star system is unbounded</b> — the cell is the system itself, so a fleet 200,000 su
+     *       across it is as shared as one beside the player (that is the point of the cell rule);</li>
+     *   <li><b>hyperspace is a radius</b> — the same {@link #streamRadius} the motion filter uses,
+     *       widened by {@link #SCOPE_KEEP_MARGIN} for a fleet the guest already mirrors so a fleet
+     *       hovering at the edge does not create and drop a mirror (a full set each time) per
+     *       crossing.</li>
+     * </ul>
+     */
+    private boolean inSendScope(CampaignFleetAPI fleet, Set<String> scope, String hyperspaceId,
+                                List<CampaignFleetAPI> observers, boolean alreadyMirrored) {
+        if (scope == null || scope.isEmpty()) {
+            return true;
+        }
+        LocationAPI loc = safeContainingLocation(fleet);
+        String locationId = CoopLocations.keyOf(loc);
+        if (locationId == null || !scope.contains(locationId)) {
+            return false;
+        }
+        boolean hyperspace = hyperspaceId != null && hyperspaceId.equals(locationId);
+        boolean withinRange = hyperspace
+                && withinStreamRange(observers, fleet, loc, scopeRadiusScale(alreadyMirrored));
+        return isInScope(locationId, hyperspace, withinRange, scope);
+    }
+
+    /**
+     * The pure half of {@link #inSendScope}: is a fleet at {@code locationId} inside a scope. Kept
+     * separate so the cell rule (a system is unbounded, hyperspace is a radius) is testable without a
+     * sector, the way {@link #withinRange} is.
+     *
+     * @param hyperspace whether the fleet's location is hyperspace
+     * @param withinRange the caller's radius answer for it (only consulted in hyperspace)
+     * @param scope the frame's cells, null/empty for an unscoped whole-world frame
+     */
+    static boolean isInScope(String locationId, boolean hyperspace, boolean withinRange,
+                             Set<String> scope) {
+        if (scope == null || scope.isEmpty()) {
+            return true;
+        }
+        if (locationId == null || !scope.contains(locationId)) {
+            return false;
+        }
+        return !hyperspace || withinRange;
+    }
+
+    /** The interest radius multiplier for a fleet in this frame; see {@link #SCOPE_KEEP_MARGIN}. */
+    static float scopeRadiusScale(boolean alreadyMirrored) {
+        return alreadyMirrored ? SCOPE_KEEP_MARGIN : 1f;
     }
 
     /**
@@ -432,8 +577,12 @@ public final class CoopNpcFleetReplicator {
      * visited (measured 2026-09-14: 12 structural sends in 28 s with both players parked, all of them
      * far), and none of it is observable, so their structural state rides the 10 s soft floor.
      *
-     * <p>Note what is <em>not</em> partitioned: the message. Each send still carries every fleet,
-     * because the guest's reconciliation disposes any mirror the set omits.
+     * <p>Note what is <em>not</em> partitioned any more (R13): the message. It used to carry every
+     * fleet, because the guest's reconciliation disposed any mirror the set omitted. Since R13 the
+     * payload is the same scope the partition is computed over — {@code sendSetIfChanged} hands this
+     * method only the fleets of the observers' cells and the frame names those cells — so the two
+     * halves agree: "near" is what is sent, and the receiver disposes only within the scope it is
+     * told about.</p>
      */
     static SetTriggers computeTriggers(List<CoopNpcFleetSnapshot> fleets,
                                        Set<String> observerLocationIds) {
@@ -680,6 +829,16 @@ public final class CoopNpcFleetReplicator {
     /** True when any observer in the fleet's own location is close enough to be streamed its motion. */
     private boolean withinStreamRange(List<CampaignFleetAPI> observers, CampaignFleetAPI fleet,
                                       LocationAPI loc) {
+        return withinStreamRange(observers, fleet, loc, 1f);
+    }
+
+    /**
+     * {@link #withinStreamRange(List, CampaignFleetAPI, LocationAPI)} with the radius scaled, which
+     * only the R13 scope uses: a fleet the guest already mirrors is kept until it is
+     * {@link #SCOPE_KEEP_MARGIN} times the streaming radius out.
+     */
+    private boolean withinStreamRange(List<CampaignFleetAPI> observers, CampaignFleetAPI fleet,
+                                      LocationAPI loc, float radiusScale) {
         Vector2f target = safeLocation(fleet);
         if (target == null) {
             // No position to compare: stream it rather than silently freeze a mirror.
@@ -695,7 +854,8 @@ public final class CoopNpcFleetReplicator {
             if (eye == null) {
                 continue;
             }
-            if (withinRange(eye.x, eye.y, target.x, target.y, cachedRadius(observer, fleet))) {
+            if (withinRange(eye.x, eye.y, target.x, target.y,
+                    cachedRadius(observer, fleet) * radiusScale)) {
                 return true;
             }
         }
@@ -934,6 +1094,19 @@ public final class CoopNpcFleetReplicator {
     private static LocationAPI hostCurrentLocation(SectorAPI sector) {
         try {
             return sector.getCurrentLocation();
+        } catch (RuntimeException | LinkageError ex) {
+            return null;
+        }
+    }
+
+    /**
+     * The cross-client key of hyperspace (R13): the one location whose cell is a radius rather than
+     * the whole location. Read from the engine rather than hardcoded, because it is the peer's key
+     * that has to match, and that is whatever {@link CoopLocations#keyOf} produces for it.
+     */
+    private static String hyperspaceLocationKey(SectorAPI sector) {
+        try {
+            return CoopLocations.keyOf(sector.getHyperspace());
         } catch (RuntimeException | LinkageError ex) {
             return null;
         }

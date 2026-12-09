@@ -6,7 +6,10 @@ import java.util.List;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CoopNpcFleetSetSnapshotTest {
     private static CoopNpcFleetSnapshot fleet(String id, String faction, String location, String hullId) {
@@ -441,6 +444,137 @@ class CoopNpcFleetSetSnapshotTest {
     void emptySetRoundTrips() {
         CoopNpcFleetSetSnapshot set = CoopNpcFleetSetSnapshot.create(List.of());
         assertEquals(set, CoopNpcFleetSetSnapshot.decode(set.encode()));
+    }
+
+    // ---- R13: the scoped frame and its trailing optional group -----------------------------------
+
+    @Test
+    void aScopedFrameRoundTripsItsCells() {
+        // The scope is what tells the receiver which mirrors it may dispose. If it did not survive the
+        // wire the guest would fall back to whole-world reconcile and delete every other system's
+        // mirrors on every frame — the exact regression the scope exists to prevent.
+        CoopNpcFleetSetSnapshot set = CoopNpcFleetSetSnapshot.create(List.of(
+                fleet("f1", "hegemony", "corvus", "lasher")), Set.of("corvus", "hyperspace"));
+
+        CoopNpcFleetSetSnapshot decoded = CoopNpcFleetSetSnapshot.decode(set.encode());
+
+        assertEquals(set, decoded);
+        assertEquals(Set.of("corvus", "hyperspace"), decoded.scope());
+        assertTrue(decoded.hasScope());
+    }
+
+    @Test
+    void aSetWithNoScopeRoundTripsAsTheWholeWorld() {
+        CoopNpcFleetSetSnapshot set = CoopNpcFleetSetSnapshot.create(
+                List.of(fleet("f1", "hegemony", "corvus", "lasher")));
+
+        CoopNpcFleetSetSnapshot decoded = CoopNpcFleetSetSnapshot.decode(set.encode());
+
+        assertNull(set.scope());
+        assertNull(decoded.scope(), "an unscoped frame stays unscoped across a round trip");
+        assertFalse(decoded.hasScope());
+        assertEquals(set, decoded);
+    }
+
+    @Test
+    void aPreR13BodyDecodesAsTheWholeWorld() {
+        // A recorded body or a fixture from before R13: two header fields, fleet lines, no group.
+        String legacy = CoopNpcFleetSetSnapshot.create(
+                List.of(fleet("f1", "hegemony", "corvus", "lasher"))).encode();
+        assertFalse(legacy.contains("#scope"));
+
+        CoopNpcFleetSetSnapshot decoded = CoopNpcFleetSetSnapshot.decode(legacy);
+
+        assertEquals(1, decoded.fleets().size());
+        assertNull(decoded.scope());
+    }
+
+    @Test
+    void aPreR13DecoderReadsAScopedFrameAsAWholeWorldSet() {
+        // Wire compatibility, spelled out: the header keeps its two fields and the scope group sits
+        // past the declared fleet count, so the old reader (which reads exactly `count` lines after
+        // the header and ignores everything else) parses this frame and treats it as unscoped — its
+        // own "whole world" reading — instead of throwing and dropping the set.
+        String encoded = CoopNpcFleetSetSnapshot.create(List.of(
+                fleet("f1", "hegemony", "corvus", "lasher"),
+                fleet("f2", "pirates", "corvus", "wolf")), Set.of("corvus")).encode();
+
+        // The pre-R13 decoder, verbatim in its two load-bearing steps.
+        String[] lines = encoded.split("\n", -1);
+        List<String> header = CoopFleetCodec.split(lines[0]);
+        assertEquals(2, header.size(), "the old header shape is untouched");
+        int count = Integer.parseInt(header.get(0));
+        List<CoopNpcFleetSnapshot> fleets = new java.util.ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            fleets.add(CoopNpcFleetSnapshot.decode(CoopFleetCodec.unescape(lines[i + 1])));
+        }
+        CoopNpcFleetSetSnapshot asPreR13ReadsIt =
+                new CoopNpcFleetSetSnapshot(fleets, header.get(1));
+
+        assertNull(asPreR13ReadsIt.scope(), "the extra line is past the fleet count and is never read");
+        assertEquals(2, asPreR13ReadsIt.fleets().size());
+        assertEquals(1, lines.length - 1 - count, "exactly one trailing group line");
+    }
+
+    @Test
+    void aRepeatedCellInTheScopeIsIdempotent() {
+        // A re-sent or duplicated group must not turn into a different scope.
+        String body = CoopNpcFleetSetSnapshot.create(List.of(
+                fleet("f1", "hegemony", "corvus", "lasher")), Set.of("corvus")).encode();
+        String duplicated = body.replace("#scope|corvus",
+                "#scope|corvus|corvus\n#scope|corvus");
+
+        CoopNpcFleetSetSnapshot decoded = CoopNpcFleetSetSnapshot.decode(duplicated);
+
+        assertEquals(Set.of("corvus"), decoded.scope());
+        assertEquals(1, decoded.fleets().size());
+    }
+
+    @Test
+    void anUnknownTrailingGroupIsIgnored() {
+        // Forward compatibility: a later phase appends another group after the scope. The receiver
+        // must still apply the set rather than dropping it.
+        String body = CoopNpcFleetSetSnapshot.create(List.of(
+                fleet("f1", "hegemony", "corvus", "lasher")), Set.of("corvus")).encode();
+
+        CoopNpcFleetSetSnapshot decoded = CoopNpcFleetSetSnapshot.decode(body + "\n#something|else");
+
+        assertEquals(Set.of("corvus"), decoded.scope());
+        assertEquals(1, decoded.fleets().size());
+    }
+
+    @Test
+    void theScopeEncodesCanonicallyWhateverOrderTheCallerHeldItIn() {
+        // Two hosts (or one host twice, a set having no iteration order) naming the same cells must
+        // produce the same bytes, or the frame churns the wiretap and the receiver's comparisons.
+        List<CoopNpcFleetSnapshot> fleets = List.of(fleet("f1", "hegemony", "corvus", "lasher"));
+
+        String a = CoopNpcFleetSetSnapshot.create(fleets, Set.of("magec", "corvus")).encode();
+        String b = CoopNpcFleetSetSnapshot.create(fleets, Set.of("corvus", "magec")).encode();
+
+        assertEquals(a, b);
+        assertEquals("#scope|corvus|magec", a.substring(a.lastIndexOf('\n') + 1));
+    }
+
+    @Test
+    void aScopedSetHashesTheSameAsTheUnscopedOne() {
+        // Scope is routing metadata, not fleet state: it must not touch the set identity the pump's
+        // diagnostics report or the guest's roster decision, which is keyed on fleetHash anyway.
+        List<CoopNpcFleetSnapshot> fleets = List.of(fleet("f1", "hegemony", "corvus", "lasher"));
+
+        assertEquals(CoopNpcFleetSetSnapshot.create(fleets).setHash(),
+                CoopNpcFleetSetSnapshot.create(fleets, Set.of("corvus")).setHash());
+    }
+
+    @Test
+    void anEmptyScopeMeansTheWholeWorldRatherThanNoCells() {
+        // "Authoritative for nothing" would freeze every mirror the guest has; the only sane reading
+        // of an empty cell set is the unscoped one.
+        CoopNpcFleetSetSnapshot set = CoopNpcFleetSetSnapshot.create(
+                List.of(fleet("f1", "hegemony", "corvus", "lasher")), Set.of());
+
+        assertNull(set.scope());
+        assertFalse(set.encode().contains("#scope"));
     }
 
     @Test
