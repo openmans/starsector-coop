@@ -231,6 +231,12 @@ public final class CoopBattleBridge {
     // ---- spectator side ----
     private boolean remoteBattleActive;
     private String remoteBattleId = "";
+    /**
+     * R13 (0.6.6): the place name that rode the partner's {@code BATTLE_BEGIN}, kept so the standing
+     * join banner can name the fight even when this client is in another system — the one case where
+     * the local mirror scan has nothing to read. Empty when no remote battle is known.
+     */
+    private String remoteBattleLocationName = "";
     /** Host {@code coopFleetId}s the partner reported fighting, from its {@code BATTLE_BEGIN}. */
     private final List<String> remoteBattleNpcFleetIds = new ArrayList<>();
     private CoopBattleStatus remoteStatus;
@@ -1843,6 +1849,7 @@ public final class CoopBattleBridge {
         remoteStatus = null;
         remoteStatusDigest = "";
         remoteBattleId = "";
+        remoteBattleLocationName = "";
         List<String> concluded = List.copyOf(remoteBattleNpcFleetIds);
         remoteBattleNpcFleetIds.clear();
         notifyBattleConcluded(concluded, false);
@@ -1903,6 +1910,15 @@ public final class CoopBattleBridge {
         return remoteBattleActive;
     }
 
+    /**
+     * R13 (0.6.6): the place name the partner's {@code BATTLE_BEGIN} carried, or {@code ""} when no
+     * remote battle is known. This is the only thing that can name a fight in a system this client is
+     * not in — the local mirror scan sees nothing there, so the join banner has nothing else to say.
+     */
+    public String remoteBattleLocationName() {
+        return remoteBattleLocationName == null ? "" : remoteBattleLocationName;
+    }
+
     // ---- inbound -------------------------------------------------------------------------------
 
     /** Dispatches one Phase 14 message. The caller has already checked the session is active. */
@@ -1927,6 +1943,8 @@ public final class CoopBattleBridge {
         remoteBattleActive = true;
         remoteBattleSignalAtMillis = clock.getAsLong();
         remoteBattleId = battleId;
+        // R13 (0.6.6): kept so the standing join banner can name a fight this client cannot see.
+        remoteBattleLocationName = location;
         statusReceiveLogged = false;
         remoteBattleNpcFleetIds.clear();
         remoteBattleNpcFleetIds.addAll(
@@ -2009,6 +2027,7 @@ public final class CoopBattleBridge {
         remoteStatus = null;
         remoteStatusDigest = "";
         remoteBattleId = "";
+        remoteBattleLocationName = "";
         // Phase 15 fold-in: restart those fleets' engage cooldowns (host) / freeze their mirrors
         // (guest) at battle END, not at BATTLE_RESULT time. The result waits for the partner's
         // encounter dialog to close, and a just-beaten fleet must not re-fire ENGAGE_GUEST into that

@@ -18756,15 +18756,52 @@ public class CoopNetPump implements EveryFrameScript {
 
     /**
      * R13: one frame of the standing join banner — the offer's 30 s lapse, the arena's 8 s watchdog,
-     * the range gate, and the "the fight is over" retirement. All of it is decided by
+     * the range gate, and "the fight is over" retirement. All of it is decided by
      * {@link coop.combat.CoopBattleJoinPrompt}; this is only the sector read behind it.
+     *
+     * <p><b>R13 (0.6.6): and the wire read, which is the only one that sees another system.</b> The
+     * bridge's scan reads the partner's <em>mirror</em>, so a partner who engages where this client
+     * is not was invisible to it; the fighting side cannot offer either, because it builds
+     * {@code ALLY_JOIN_OFFER} from a mirror it can see. The result was the reported defect: the host
+     * clicked a station, an NPC and the map, and nothing answered — no dialog, no banner, no line.
+     * {@code BATTLE_BEGIN}/{@code BATTLE_END} already carry the fight and its place, so the banner is
+     * raised and retired from those edges, with the reason spoken (out of range / another part of the
+     * map) instead of silence.
      */
     private void tickBattleJoinPrompt(long now) {
         try {
             battleJoin.tick(now);
+            syncBattleJoinFromWire(now);
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopNetPump.class, "Coop battle join prompt tick failed", ex);
         }
+    }
+
+    /**
+     * The wire half of {@link #tickBattleJoinPrompt}: the partner's fight as announced, not as
+     * observed. Never touches a banner the local scan raised — the scan knows the real distance, and
+     * this side cannot measure a fleet in another system at all, which is exactly why it passes
+     * {@link Float#NaN}.
+     */
+    private void syncBattleJoinFromWire(long now) {
+        if (service.role() == CoopConnectionRole.NONE || !isGameplaySessionActive()) {
+            return;
+        }
+        if (!battleBridge.isRemoteBattleActive()) {
+            battleJoin.onPartnerBattleEnded();
+            return;
+        }
+        if (battleBridge.isLocalBattleActive()) {
+            // This player is in a fight of his own; a banner about the partner's would be a second
+            // decision on a screen that already has one (the scan refuses on the same rule).
+            return;
+        }
+        String partnerId = sessionState.remotePlayerId();
+        if (partnerId == null || partnerId.isBlank()) {
+            return;
+        }
+        battleJoin.onPartnerBattleStarted(partnerId, displayNameFor(partnerId.trim()),
+                battleBridge.remoteBattleLocationName(), Float.NaN, now);
     }
 
     /**
