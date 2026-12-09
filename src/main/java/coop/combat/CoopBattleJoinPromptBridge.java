@@ -98,6 +98,12 @@ public final class CoopBattleJoinPromptBridge {
     private String lastLocationKey = "";
     /** Whose battle the banner is about, so the reply can be addressed to them on a multi-guest host. */
     private String partnerPlayerId = "";
+    /**
+     * R13 (0.6.6): the standing banner was raised from {@code BATTLE_BEGIN} rather than from a local
+     * scan, i.e. the fight is in a system this client is not in. Such a banner has no mirror to
+     * watch, so only the wire can retire it — see {@link #onPartnerBattleEnded()}.
+     */
+    private boolean raisedFromWire;
 
     public CoopBattleJoinPromptBridge(LongSupplier clock, Channel channel, PartnerNames names) {
         this.clock = clock == null ? System::currentTimeMillis : clock;
@@ -274,10 +280,134 @@ public final class CoopBattleJoinPromptBridge {
             promptRaisedAtMillis = nowMillis;
             partnerPlayerId = offer.fighterPlayerId();
             int rangeSu = CoopAllyReinforceCoordinator.configuredJoinRangeSu();
-            prompt.availableInRange(CoopAllyReinforceCoordinator.isWithinJoinRange(
-                    offer.distanceSu(), rangeSu));
+            boolean inRange = CoopAllyReinforceCoordinator.isWithinJoinRange(
+                    offer.distanceSu(), rangeSu);
+            prompt.availableInRange(inRange);
+            // R13 (0.6.6): an invitation the player cannot take must say so. Until now the banner
+            // quietly became "[Подлети ближе]" and the feed said nothing at all, which reads exactly
+            // like a broken join button. One line per invitation: this block runs on the raise edge.
+            if (!inRange) {
+                speakNow(rangeReasonLine(offer.fighterName(), place, offer.distanceSu()), true);
+            }
         }
         return raised;
+    }
+
+    /**
+     * R13 (0.6.6): the partner's battle as the wire reports it — the only view available when the
+     * fight is in a system this client is not in.
+     *
+     * <p><b>Why this exists.</b> The scan reads the partner's <em>mirror</em>, which only exists in a
+     * location this client shares, and the fighting side only builds an {@code ALLY_JOIN_OFFER} for a
+     * mirror it can see inside {@code coop.allyJoinRange}. A partner who engages half a galaxy away
+     * was therefore invisible to both: no banner, no window, and not one line in the feed — the
+     * player was left clicking stations that had nothing to do with it. {@code BATTLE_BEGIN} already
+     * carries the place name, so the banner can be raised from the frame that announces the fight,
+     * and its reason can be spoken.
+     *
+     * <p><b>The distance is honestly unknown.</b> This client cannot measure a fleet in another
+     * system, so the range gate gets {@link Float#NaN} — "not here" — which the prompt already reads
+     * as out of range and refuses with {@link CoopBattleJoinPrompt#REASON_OUT_OF_RANGE}. That is the
+     * same answer the scan gives a partner who is in this system but too far, and it is the truthful
+     * one: the player is told where the fight is and what he would have to do.
+     *
+     * <p><b>The scan keeps precedence.</b> A battle this client can see is described by the scan,
+     * which knows the real distance, so a wire frame for the same fight must not downgrade a joinable
+     * banner to "подлети ближе". Only a fight nothing local observes is raised here.
+     *
+     * @param distanceSu the distance the caller can prove, or {@link Float#NaN} when it cannot
+     * @return true when the banner changed because of this call
+     */
+    public boolean onPartnerBattleStarted(String partnerPlayerId, String partnerName,
+                                          String placeName, float distanceSu, long nowMillis) {
+        String partner = partnerPlayerId == null ? "" : partnerPlayerId.trim();
+        if (partner.isEmpty()) {
+            return false;
+        }
+        if (observedBattle != null && nowMillis - battleLastSeenAtMillis <= BATTLE_GONE_GRACE_MILLIS) {
+            // The scan has this fight in view: it is the better witness and has already spoken.
+            return false;
+        }
+        String key = battleKey(partner, placeName);
+        // One banner per fight, raised once: the wire repeats this frame at campaign rate, and an
+        // offer that re-ran every frame would speak its reason sixty times a second.
+        boolean raised = !prompt.aboutBattle(key)
+                && prompt.offer(key, "", partnerName, placeName, nowMillis);
+        if (!prompt.aboutBattle(key)) {
+            // Nothing on screen this fight could speak about.
+            return false;
+        }
+        this.partnerPlayerId = partner;
+        boolean inRange = CoopAllyReinforceCoordinator.isWithinJoinRange(
+                distanceSu, CoopAllyReinforceCoordinator.configuredJoinRangeSu());
+        boolean rangeChanged = prompt.availableInRange(inRange);
+        raisedFromWire = true;
+        if (!raised && !rangeChanged) {
+            // The wire repeats this frame at campaign rate; the banner is already right.
+            return false;
+        }
+        if (raised) {
+            promptRaisedAtMillis = nowMillis;
+        }
+        speakNow(inRange
+                        ? "Кооп: " + partnerLabel(partnerName) + " воюет в " + placeLabel(placeName)
+                                + ". Можно вступить (флагман / весь флот) или смотреть."
+                        : rangeReasonLine(partnerName, placeName, distanceSu),
+                true);
+        return true;
+    }
+
+    /**
+     * R13 (0.6.6): the partner's battle is over, as the wire reports it.
+     *
+     * <p>Only retires a banner this client raised <em>from the wire</em>: a banner backed by an
+     * observed mirror is retired by the scan, which is what keeps "the fight is over" true to what
+     * this side can actually see. Without this a fight in another system would leave its banner up
+     * for {@link #UNOBSERVED_BATTLE_END_MILLIS}.
+     *
+     * @return true when the banner was retired
+     */
+    public boolean onPartnerBattleEnded() {
+        if (!raisedFromWire) {
+            return false;
+        }
+        String was = prompt.partnerName();
+        boolean changed = prompt.onBattleEnded();
+        raisedFromWire = false;
+        partnerPlayerId = "";
+        if (changed) {
+            speakNow(was.isEmpty() ? "Кооп: бой закончился."
+                    : "Кооп: бой " + was + " закончился — предложение вступить снято.", false);
+        }
+        return changed;
+    }
+
+    /**
+     * The one sentence that answers "why can I not press it": where the fight is and what the player
+     * would have to do. {@link Float#NaN} is the wire's "another part of the map", never a distance.
+     */
+    private String rangeReasonLine(String partnerName, String placeName, float distanceSu) {
+        StringBuilder line = new StringBuilder("Кооп: ").append(partnerLabel(partnerName));
+        String place = placeLabel(placeName);
+        if (!place.isEmpty()) {
+            line.append(" воюет в ").append(place);
+        }
+        if (Float.isNaN(distanceSu) || distanceSu < 0f) {
+            line.append(" — бой в другом участке карты, подлети ближе.");
+        } else {
+            line.append(" — до боя далеко (").append(Math.round(distanceSu)).append(" su, предел ")
+                    .append(CoopAllyReinforceCoordinator.configuredJoinRangeSu())
+                    .append(" su), подлети ближе.");
+        }
+        return line.toString();
+    }
+
+    private static String partnerLabel(String name) {
+        return name == null || name.trim().isEmpty() ? "напарник" : name.trim();
+    }
+
+    private static String placeLabel(String place) {
+        return place == null ? "" : place.trim();
     }
 
     /**
@@ -369,6 +499,7 @@ public final class CoopBattleJoinPromptBridge {
         observedBattle = null;
         battleLastSeenAtMillis = 0L;
         partnerPlayerId = "";
+        raisedFromWire = false;
         return changed;
     }
 
@@ -380,6 +511,7 @@ public final class CoopBattleJoinPromptBridge {
         promptRaisedAtMillis = 0L;
         lastLocationKey = "";
         partnerPlayerId = "";
+        raisedFromWire = false;
     }
 
     // ---- world scan ----------------------------------------------------------------------------

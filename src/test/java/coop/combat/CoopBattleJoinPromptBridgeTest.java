@@ -325,6 +325,84 @@ class CoopBattleJoinPromptBridgeTest {
         assertEquals(CoopBattleJoinPrompt.State.JOINED, bridge.prompt().state());
     }
 
+    // ---- R13-0.6.6: a partner's battle in ANOTHER system is never silent ----------------------
+
+    /**
+     * The reported defect: the partner fights half a galaxy away, so his mirror is not in this
+     * location, the scan sees nothing and no {@code ALLY_JOIN_OFFER} can be built (the fighting side
+     * only offers to a mirror it can see). The player was left with no banner, no window and no line.
+     * {@code BATTLE_BEGIN} carries the place name, so the prompt can be raised from the wire, and the
+     * distance it cannot know is honestly "not here" — the same "подлети ближе" the scan says.
+     */
+    @Test
+    void aPartnerBattleInAnotherSystemStillRaisesTheBannerAndSaysWhy() {
+        installSector(null);
+
+        assertTrue(bridge.onPartnerBattleStarted("guest-a", "Артур", "Al Gebbar",
+                Float.NaN, now[0]));
+
+        assertEquals("Бой · Артур · Al Gebbar [Подлети ближе]", bridge.bannerText());
+        assertFalse(bridge.actionEnabled());
+        assertEquals(CoopBattleJoinPrompt.REASON_OUT_OF_RANGE, bridge.banner().reason());
+        assertTrue(channel.feed.stream().anyMatch(l -> l.contains("подлети ближе")),
+                "the wire path must say why, not just draw a disabled pill");
+        assertTrue(channel.feed.stream().anyMatch(l -> l.contains("Al Gebbar")),
+                channel.feed.toString());
+    }
+
+    @Test
+    void theWireRaisedBannerSpeaksOnce() {
+        installSector(null);
+
+        assertTrue(bridge.onPartnerBattleStarted("guest-a", "Артур", "Al Gebbar", Float.NaN, now[0]));
+        for (int i = 1; i <= 5; i++) {
+            assertFalse(bridge.onPartnerBattleStarted("guest-a", "Артур", "Al Gebbar",
+                    Float.NaN, now[0] + i * 16L), "the wire repeats every frame and says nothing new");
+        }
+
+        assertEquals(1, channel.feed.size(), channel.feed.toString());
+    }
+
+    @Test
+    void theWireNeverSecondGuessesTheScanForABattleItCanSee() {
+        Mirror partner = mirror("guest-a", 800f);
+        partnerBattle(partner);
+        installSector(partner);
+        bridge.tick(now[0]);
+        assertEquals(CoopBattleJoinPrompt.State.OFFERED, bridge.prompt().state());
+
+        assertFalse(bridge.onPartnerBattleStarted("guest-a", "Артур", "Corvus",
+                Float.NaN, now[0] + 16L), "the scan owns a battle it can measure");
+
+        assertTrue(bridge.actionEnabled());
+        assertEquals("Бой · Артур · Corvus [Вступить]", bridge.bannerText());
+    }
+
+    @Test
+    void theWireRaisedBannerClosesWhenTheFightEnds() {
+        installSector(null);
+        bridge.onPartnerBattleStarted("guest-a", "Артур", "Al Gebbar", Float.NaN, now[0]);
+
+        assertTrue(bridge.onPartnerBattleEnded());
+
+        assertTrue(bridge.prompt().isIdle());
+        assertEquals("", bridge.bannerText());
+        assertTrue(channel.feed.stream().anyMatch(l -> l.contains("закончился")), channel.feed.toString());
+        assertFalse(bridge.onPartnerBattleEnded(), "one line per fight");
+    }
+
+    @Test
+    void aScanRaisedBannerIsNotTheWiresToClose() {
+        Mirror partner = mirror("guest-a", 800f);
+        partnerBattle(partner);
+        installSector(partner);
+        bridge.tick(now[0]);
+
+        assertFalse(bridge.onPartnerBattleEnded(), "the scan retires its own banner");
+
+        assertEquals(CoopBattleJoinPrompt.State.OFFERED, bridge.prompt().state());
+    }
+
     // ---- fixtures -------------------------------------------------------------------------------
 
     private static final class RecordingChannel implements CoopBattleJoinPromptBridge.Channel {
