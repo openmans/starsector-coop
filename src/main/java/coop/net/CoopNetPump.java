@@ -1149,6 +1149,11 @@ public class CoopNetPump implements EveryFrameScript {
      */
     private static final long EMPTY_DIALOG_GRACE_MILLIS = 1_500L;
     private long emptyDialogSinceMillis;
+    /** R13 live test (crash after an auto-resolved fight): when the incoherent-battle sweep last ran. */
+    private long lastBattleShapeSweepMillis;
+    private static final long BATTLE_SHAPE_SWEEP_MILLIS = 1_000L;
+    /** Fleets already reported once, so a broken battle does not write a line a second. */
+    private final java.util.Set<String> reportedIncoherentBattles = new java.util.HashSet<>();
     private int emptyDialogIdentity;
     /** Phase 30 bridge lever: a guest-side screen-level pause intent asserted by the agent bridge. */
     private boolean bridgePauseIntent;
@@ -12625,7 +12630,9 @@ public class CoopNetPump implements EveryFrameScript {
             detectLocalInteraction(sector);
             applyLocalBlocking(sector);
             pollClaimWait();
-            guardAgainstAnEmptyDialog(clockMillis.getAsLong());
+            long now = clockMillis.getAsLong();
+            guardAgainstAnEmptyDialog(now);
+            sweepIncoherentBattles(sector, now);
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopNetPump.class, "Failed to sync coop interaction gate", ex);
         }
@@ -13007,6 +13014,75 @@ public class CoopNetPump implements EveryFrameScript {
         } catch (RuntimeException | LinkageError ex) {
             emptyDialogSinceMillis = 0L;
             emptyDialogIdentity = 0;
+        }
+    }
+
+    /**
+     * R13 live test (fatal after an auto-resolved fight): vanilla died on
+     * {@code BattleAPI.getSideFor(fleet) == null} inside
+     * {@code FleetInteractionDialogPluginImpl.otherFleetWantsToDisengage -> ModularFleetAI}.
+     *
+     * <p>The fleet still carried a battle object that did not list it as a side: the fight had been
+     * resolved (every enemy dead, result applied elsewhere) and the object was left behind. Vanilla
+     * never expects that state, so pressing any option in the encounter window asked the enemy AI
+     * "do you want to disengage?" and the AI walked into the null.
+     *
+     * <p>We cannot stop vanilla from asking, but we can refuse to leave the state: once a second, any
+     * fleet in the player's location whose battle does not know it is detached from that battle. This
+     * is the same rule the documented {@code playerFleetForBattle} crash needed - clear the stale
+     * battle instead of letting the next dialog press discover it.
+     */
+    private void sweepIncoherentBattles(SectorAPI sector, long nowMillis) {
+        if (nowMillis - lastBattleShapeSweepMillis < BATTLE_SHAPE_SWEEP_MILLIS) {
+            return;
+        }
+        lastBattleShapeSweepMillis = nowMillis;
+        try {
+            CampaignFleetAPI player = sector.getPlayerFleet();
+            if (player == null) {
+                return;
+            }
+            detachIfIncoherent(player);
+            com.fs.starfarer.api.campaign.LocationAPI location = player.getContainingLocation();
+            if (location == null) {
+                return;
+            }
+            for (CampaignFleetAPI fleet : location.getFleets()) {
+                detachIfIncoherent(fleet);
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop battle-shape sweep failed", ex);
+        }
+    }
+
+    /** Detaches one fleet from a battle that does not list it as a side. Never throws out. */
+    private void detachIfIncoherent(CampaignFleetAPI fleet) {
+        try {
+            com.fs.starfarer.api.campaign.BattleAPI battle = fleet.getBattle();
+            if (battle == null) {
+                return;
+            }
+            // The battle must list this fleet as a side; anything else is the state vanilla crashes on
+            // (an NPC AI asking getSideFor and iterating null). A fleet that IS listed is left alone,
+            // including a legitimate NPC-vs-NPC fight we merely happen to see.
+            java.util.List<CampaignFleetAPI> side;
+            try {
+                side = battle.getSideFor(fleet);
+            } catch (RuntimeException | LinkageError ex) {
+                side = null;
+            }
+            if (side != null) {
+                return;
+            }
+            String key = String.valueOf(System.identityHashCode(fleet));
+            if (reportedIncoherentBattles.add(key)) {
+                CoopLog.warn(CoopNetPump.class, "Coop detached a fleet from a battle that does not"
+                        + " list it as a side fleet=\"" + (fleet.getName() == null ? "" : fleet.getName())
+                        + "\" battle=" + battle.getClass().getSimpleName());
+            }
+            fleet.setBattle(null);
+        } catch (RuntimeException | LinkageError ignored) {
+            // A dying fleet or a battle mid-teardown: nothing to detach.
         }
     }
 

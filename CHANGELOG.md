@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.6.5 — флот больше не остаётся «в бою», из которого вышел
+
+**Фатал после боя.** В гиперпространстве пираты атаковали сами, бой разрешился, все враги мертвы — и
+нажатие «вступить в бой» в окне выбора уронило игру:
+
+```
+java.lang.NullPointerException: Cannot invoke "java.util.List.iterator()" because the return value of
+"com.fs.starfarer.api.campaign.BattleAPI.getSideFor(CampaignFleetAPI)" is null
+    at com.fs.starfarer.campaign.ai.TacticalModule.pickEncounterOption
+    at com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.otherFleetWantsToDisengage
+```
+
+Это состояние, которого ваниль не ждёт: у флота остался объект боя, который **не считает его стороной**.
+Теперь раз в секунду проверяются флоты в текущей локации (и флот игрока): если `getSideFor(fleet)`
+возвращает null, флот отцепляется от такого боя (`setBattle(null)`) и в лог пишется одна строка
+`Coop detached a fleet from a battle that does not list it as a side`. Честный NPC-бой, где флот в списке
+сторон, не трогается.
+
 ## 0.6.4 — пауза не переходит между пространствами
 
 **Хост ставил паузу в гиперпространстве — замирал и гость в системе.** Снапшот часов несёт один
