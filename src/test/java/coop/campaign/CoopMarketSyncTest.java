@@ -10,8 +10,10 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CoopMarketSyncTest {
 
@@ -277,5 +279,212 @@ class CoopMarketSyncTest {
         assertEquals(blob, CoopMessages.requiredPayloadString(decoded, "detail"));
         assertEquals("hound_dhull",
                 CoopShipDetail.decode(CoopMessages.requiredPayloadString(decoded, "detail")).hullSpecId());
+    }
+
+    // ---- R13: a transaction answers, and a refusal mutates nothing ---------------------------------
+
+    private static CoopMarketSync.Transaction buy(String submarket, CoopMarketSync.ItemKind kind,
+                                                  String itemId, int qty, float price) {
+        return new CoopMarketSync.Transaction("jangala", submarket, kind, itemId, qty, price);
+    }
+
+    @Test
+    void checkedBuyDecrementsTheShelfAndReportsWhatIsLeft() {
+        CoopMarketSync sync = new CoopMarketSync();
+        sync.applySnapshot("jangala", OPEN, List.of(commodity("supplies", 500)));
+
+        CoopMarketSync.TransactionResult result = sync.applyTransactionChecked(
+                buy(OPEN, CoopMarketSync.ItemKind.COMMODITY, "supplies", 120, 100f));
+
+        assertTrue(result.accepted());
+        assertEquals(CoopMarketSync.Rejection.OK, result.reason());
+        assertEquals(120, result.appliedQty(), "all-or-nothing: the applied qty is the requested one");
+        assertEquals(380, result.remaining());
+        assertEquals(100f, result.unitPrice(), "the price the shelf actually charges");
+        assertEquals("", result.detail(), "an accepted line carries no diagnostic");
+        assertEquals(380, sync.item("jangala", OPEN, CoopMarketSync.ItemKind.COMMODITY, "supplies").quantity());
+    }
+
+    @Test
+    void aBuyBeyondTheShelfIsRefusedWholeRatherThanTrimmed() {
+        CoopMarketSync sync = new CoopMarketSync();
+        sync.applySnapshot("jangala", OPEN, List.of(commodity("supplies", 120)));
+
+        CoopMarketSync.TransactionResult result = sync.applyTransactionChecked(
+                buy(OPEN, CoopMarketSync.ItemKind.COMMODITY, "supplies", 500, 100f));
+
+        assertFalse(result.accepted());
+        assertEquals(CoopMarketSync.Rejection.INSUFFICIENT_STOCK, result.reason());
+        assertEquals(0, result.appliedQty(), "a partial fill would leave the client nothing to roll back");
+        assertEquals(120, result.remaining(), "the shelf's untouched count");
+        assertEquals(120, sync.item("jangala", OPEN, CoopMarketSync.ItemKind.COMMODITY, "supplies").quantity(),
+                "a refused purchase must not touch the shelf");
+    }
+
+    @Test
+    void aRefusalLeavesTheShopExactlyAsItWas() {
+        CoopMarketSync sync = new CoopMarketSync();
+        sync.applySnapshot("jangala", OPEN, List.of(commodity("supplies", 120), commodity("fuel", 9),
+                new CoopMarketSync.StockItem(CoopMarketSync.ItemKind.SHIP, "member-1", 1, 0f, "blob")));
+        String before = CoopMarketSync.encodeStock(sync.contents("jangala", OPEN));
+
+        sync.applyTransactionChecked(buy(OPEN, CoopMarketSync.ItemKind.COMMODITY, "supplies", 500, 100f));
+        sync.applyTransactionChecked(buy(OPEN, CoopMarketSync.ItemKind.COMMODITY, "supplies", 0, 100f));
+        sync.applyTransactionChecked(buy(OPEN, CoopMarketSync.ItemKind.SHIP, "member-1", 2, 0f));
+        sync.applyTransactionChecked(buy(OPEN, CoopMarketSync.ItemKind.SHIP, "member-1", -2, 0f));
+
+        assertEquals(before, CoopMarketSync.encodeStock(sync.contents("jangala", OPEN)),
+                "the whole shop, in wire order, has to be identical after every refusal");
+    }
+
+    @Test
+    void aBuyOfSomethingTheShelfDoesNotHaveIsRefusedAndInventsNoShop() {
+        CoopMarketSync sync = new CoopMarketSync();
+        sync.applySnapshot("jangala", OPEN, List.of(commodity("supplies", 500)));
+
+        CoopMarketSync.TransactionResult result = sync.applyTransactionChecked(
+                buy(OPEN, CoopMarketSync.ItemKind.COMMODITY, "hand_weapons", 5, 100f));
+
+        assertEquals(CoopMarketSync.Rejection.UNKNOWN_ITEM, result.reason());
+        assertFalse(result.accepted());
+        assertEquals(1, sync.contents("jangala", OPEN).size(), "no phantom listing appeared");
+        assertEquals(List.of(), sync.contents("jangala", "never_opened"),
+                "a buy must not materialize a shop either");
+    }
+
+    @Test
+    void aZeroQuantityTransactionIsRefused() {
+        CoopMarketSync sync = new CoopMarketSync();
+        sync.applySnapshot("jangala", OPEN, List.of(commodity("supplies", 500)));
+
+        CoopMarketSync.TransactionResult result = sync.applyTransactionChecked(
+                buy(OPEN, CoopMarketSync.ItemKind.COMMODITY, "supplies", 0, 100f));
+
+        assertEquals(CoopMarketSync.Rejection.BAD_QUANTITY, result.reason());
+        assertEquals(500, sync.item("jangala", OPEN, CoopMarketSync.ItemKind.COMMODITY, "supplies").quantity());
+    }
+
+    @Test
+    void twoPlayersCannotBothBuyTheLastUnit() {
+        CoopMarketSync sync = new CoopMarketSync();
+        sync.applySnapshot("jangala", OPEN, List.of(commodity("supplies", 1)));
+
+        CoopMarketSync.TransactionResult first = sync.applyTransactionChecked(
+                buy(OPEN, CoopMarketSync.ItemKind.COMMODITY, "supplies", 1, 100f));
+        CoopMarketSync.TransactionResult second = sync.applyTransactionChecked(
+                buy(OPEN, CoopMarketSync.ItemKind.COMMODITY, "supplies", 1, 100f));
+
+        assertTrue(first.accepted());
+        assertEquals(0, first.remaining());
+        assertFalse(second.accepted(), "this is the R13 defect: both buyers used to be told yes");
+        assertEquals(CoopMarketSync.Rejection.UNKNOWN_ITEM, second.reason(),
+                "the listing is gone once its last unit sells");
+        assertNull(sync.item("jangala", OPEN, CoopMarketSync.ItemKind.COMMODITY, "supplies"));
+    }
+
+    @Test
+    void uniqueListingsAreBoughtAndSoldOneAtATime() {
+        for (CoopMarketSync.ItemKind kind : List.of(CoopMarketSync.ItemKind.SHIP,
+                CoopMarketSync.ItemKind.OFFICER, CoopMarketSync.ItemKind.MERC,
+                CoopMarketSync.ItemKind.ADMIN)) {
+            CoopMarketSync sync = new CoopMarketSync();
+            sync.applySnapshot("jangala", OPEN, List.of(new CoopMarketSync.StockItem(kind, "u-1", 1, 0f)));
+
+            assertEquals(CoopMarketSync.Rejection.BAD_QUANTITY,
+                    sync.applyTransactionChecked(buy(OPEN, kind, "u-1", 2, 0f)).reason(),
+                    kind + " cannot be bought in bulk");
+            assertEquals(CoopMarketSync.Rejection.BAD_QUANTITY,
+                    sync.applyTransactionChecked(buy(OPEN, kind, "u-1", -2, 0f)).reason(),
+                    kind + " cannot be sold in bulk");
+
+            CoopMarketSync.TransactionResult bought = sync.applyTransactionChecked(buy(OPEN, kind, "u-1", 1, 0f));
+            assertTrue(bought.accepted(), kind + " is buyable one at a time");
+            assertEquals(0, bought.remaining());
+            assertNull(sync.item("jangala", OPEN, kind, "u-1"));
+
+            CoopMarketSync.TransactionResult again = sync.applyTransactionChecked(buy(OPEN, kind, "u-1", 1, 0f));
+            assertFalse(again.accepted(), "a hired " + kind + " cannot be hired twice");
+            assertEquals(CoopMarketSync.Rejection.UNKNOWN_ITEM, again.reason(),
+                    "the second buyer's answer has to be the same one an empty shelf gives");
+        }
+    }
+
+    @Test
+    void aSellOfSomethingUnlistedPutsItOnTheShelf() {
+        // Explicit R13 decision: a sell is additive and carries its own price and detail, so it may
+        // create a listing -- including a shop the host has not snapshotted yet (a locker deposit).
+        CoopMarketSync sync = new CoopMarketSync();
+
+        CoopMarketSync.TransactionResult result = sync.applyTransactionChecked(new CoopMarketSync.Transaction(
+                "jangala", STORAGE, CoopMarketSync.ItemKind.COMMODITY, "supplies", -50, 77f));
+
+        assertTrue(result.accepted(), "a sell of ours returning goods is not an error");
+        assertEquals(-50, result.appliedQty());
+        assertEquals(50, result.remaining());
+        assertEquals(77f, result.unitPrice(), "nothing was listed, so the seller's price is the shelf's");
+        assertEquals(50, sync.item("jangala", STORAGE, CoopMarketSync.ItemKind.COMMODITY, "supplies").quantity());
+    }
+
+    @Test
+    void aSellAddsToAnExistingListingAndKeepsTheShelfsPrice() {
+        CoopMarketSync sync = new CoopMarketSync();
+        sync.applySnapshot("jangala", OPEN, List.of(commodity("supplies", 100)));
+
+        CoopMarketSync.TransactionResult result = sync.applyTransactionChecked(
+                buy(OPEN, CoopMarketSync.ItemKind.COMMODITY, "supplies", -5, 999f));
+
+        assertTrue(result.accepted());
+        assertEquals(105, result.remaining());
+        assertEquals(100f, result.unitPrice(), "a seller cannot reprice a listing that already exists");
+        assertEquals(105, sync.item("jangala", OPEN, CoopMarketSync.ItemKind.COMMODITY, "supplies").quantity());
+    }
+
+    @Test
+    void aSecondCopyOfAUniqueListingCannotBeShelved() {
+        CoopMarketSync sync = new CoopMarketSync();
+        sync.applySnapshot("jangala", OPEN, List.of(
+                new CoopMarketSync.StockItem(CoopMarketSync.ItemKind.SHIP, "member-1", 1, 0f, "blob")));
+
+        CoopMarketSync.TransactionResult result = sync.applyTransactionChecked(new CoopMarketSync.Transaction(
+                "jangala", OPEN, CoopMarketSync.ItemKind.SHIP, "member-1", -1, 0f, "blob"));
+
+        assertEquals(CoopMarketSync.Rejection.DUPLICATE_UNIQUE, result.reason(),
+                "one hull cannot sit on the same shelf twice");
+        assertEquals(1, sync.item("jangala", OPEN, CoopMarketSync.ItemKind.SHIP, "member-1").quantity());
+    }
+
+    @Test
+    void aCheckedBuyReportsTheShelfPriceNotTheClaimedOne() {
+        CoopMarketSync sync = new CoopMarketSync();
+        sync.applySnapshot("jangala", OPEN, List.of(commodity("supplies", 500)));
+
+        CoopMarketSync.TransactionResult result = sync.applyTransactionChecked(
+                buy(OPEN, CoopMarketSync.ItemKind.COMMODITY, "supplies", 1, 1f));
+
+        assertEquals(100f, result.unitPrice(),
+                "a client cannot buy at a price it made up; the shelf's snapshotted price applies");
+    }
+
+    @Test
+    void theWrapperReturnsTheStockAndRefusesExactlyLikeTheCheckedCall() {
+        CoopMarketSync sync = new CoopMarketSync();
+        sync.applySnapshot("jangala", OPEN, List.of(commodity("supplies", 120)));
+
+        List<CoopMarketSync.StockItem> afterRefusal = sync.applyTransaction(
+                buy(OPEN, CoopMarketSync.ItemKind.COMMODITY, "supplies", 500, 100f));
+        List<CoopMarketSync.StockItem> afterSale = sync.applyTransaction(
+                buy(OPEN, CoopMarketSync.ItemKind.COMMODITY, "supplies", -20, 100f));
+
+        assertEquals(1, afterRefusal.size());
+        assertEquals(120, afterRefusal.get(0).quantity(), "the old signature still sees an untouched shelf");
+        assertEquals(140, afterSale.get(0).quantity());
+    }
+
+    @Test
+    void aResultCannotClaimAcceptanceAndARefusalReasonAtOnce() {
+        assertThrows(IllegalArgumentException.class, () -> new CoopMarketSync.TransactionResult(
+                false, 0, 0, 0f, CoopMarketSync.Rejection.OK, ""));
+        assertThrows(IllegalArgumentException.class, () -> new CoopMarketSync.TransactionResult(
+                true, 1, 0, 0f, CoopMarketSync.Rejection.INSUFFICIENT_STOCK, ""));
     }
 }
