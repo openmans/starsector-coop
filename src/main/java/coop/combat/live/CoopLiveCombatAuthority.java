@@ -600,6 +600,14 @@ public final class CoopLiveCombatAuthority {
             shipToNetId.put(ship, netId);
             netIdToShip.put(netId, ship);
             shipAliveLatch.put(netId, ship.isAlive() && !ship.isHulk());
+            // A hull a guest asked for mid-battle: the one place its netId is known, so the line the
+            // report greps carries both the identity and the stream id. One per applied hull.
+            if (admission.source() == CoopAuthoritySpawnGate.Source.REINFORCE) {
+                CoopLog.info(CoopLiveCombatAuthority.class, "Coop reinforcement applied member="
+                        + (memberId.isEmpty() ? "<unknown>" : memberId)
+                        + " hull=" + (safeHullId(ship).isEmpty() ? "<unknown>" : safeHullId(ship))
+                        + " netId=" + netId + " source=reinforce");
+            }
             if (!fighter && owner == 0) {
                 owner0NonFighter++;
                 if ("none".equals(firstSample)) {

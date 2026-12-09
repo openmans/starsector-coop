@@ -210,6 +210,23 @@ public final class CoopMirrorDeployGuard {
         return memberId != null && skippedIds.contains(memberId.trim());
     }
 
+    /**
+     * Takes back "left in the campaign" for one hull: the player asked for it mid-battle, so the
+     * counter that refused it must no longer say it was deliberately kept out. The per-hull "left"
+     * count is decremented with it, so a later rebuild of the same roster does not report the ship
+     * as at home when it is in the engine.
+     *
+     * @return true when a latch actually held this member, i.e. the caller is releasing a real skip
+     */
+    public boolean releaseSkipped(String ownerId, String memberId, String hullId) {
+        String id = memberId == null ? "" : memberId.trim();
+        if (id.isEmpty() || !skippedIds.remove(id)) {
+            return false;
+        }
+        decrement(leftByOwnerHull, countKey(ownerId, bucketOf(hullId)));
+        return true;
+    }
+
     /** Every member id this battle has spawned, for callers that ask the old question. */
     public Set<String> spawnedMemberIds() {
         return Set.copyOf(spawnedIds);
@@ -282,6 +299,19 @@ public final class CoopMirrorDeployGuard {
 
     private static String countKey(String ownerId, String bucket) {
         return (ownerId == null ? "" : ownerId.trim()) + "\u0000" + bucket;
+    }
+
+    /** Reduces one count without leaving a zero behind; a missing key is a no-op. */
+    private static void decrement(Map<String, Integer> counts, String key) {
+        Integer current = counts.get(key);
+        if (current == null) {
+            return;
+        }
+        if (current <= 1) {
+            counts.remove(key);
+        } else {
+            counts.put(key, current - 1);
+        }
     }
 
     private static String ownerKey(String ownerId, String memberId) {

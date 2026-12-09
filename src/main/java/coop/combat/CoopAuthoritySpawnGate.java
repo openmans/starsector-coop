@@ -75,6 +75,12 @@ public final class CoopAuthoritySpawnGate {
         SESSION("session"),
         /** A hull that appeared on the frame following a spawn-replay request. */
         RESYNC("resync"),
+        /**
+         * A hull a guest asked for mid-battle ({@code CoopBattleBridge.reinforcePartnerMirrorMember}):
+         * the deliberate exception to a one-ship join, and its own audit bucket so the log says
+         * whether the extra hull came from a request or from a deploy pass.
+         */
+        REINFORCE("reinforce"),
         /** {@code CoopSandboxAuthority}: spawning there is a feature, not a duplicate. */
         SANDBOX("sandbox");
 

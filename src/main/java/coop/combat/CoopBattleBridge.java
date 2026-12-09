@@ -433,6 +433,8 @@ public final class CoopBattleBridge {
     public static void clearPartnerMirrorFleet() {
         partnerMirrorMemberIdsByPlayer = java.util.Map.of();
         deployGuard.reset();
+        reinforcementLatch.reset();
+        reinforcedMemberIds = java.util.Set.of();
         reportedDeployRefusals = java.util.Set.of();
         joinedDeployOffers = java.util.Set.of();
         deployRequestsByPlayer = java.util.Map.of();
@@ -450,6 +452,8 @@ public final class CoopBattleBridge {
      */
     public static void resetMirrorDeployLatch() {
         deployGuard.reset();
+        reinforcementLatch.reset();
+        reinforcedMemberIds = java.util.Set.of();
         reportedDeployRefusals = java.util.Set.of();
         joinedDeployOffers = java.util.Set.of();
     }
@@ -689,6 +693,20 @@ public final class CoopBattleBridge {
      * back. Cleared when the battle ends, so the next fight deploys afresh.
      */
     private static final CoopMirrorDeployGuard deployGuard = new CoopMirrorDeployGuard();
+
+    /**
+     * Fleet members this battle put in on a player's explicit reinforcement request
+     * ({@code COMBAT_REINFORCE}). The one-ship latch below refuses to take them back into the
+     * campaign again: a hull the player asked for is not a hull "left at home".
+     */
+    private static volatile java.util.Set<String> reinforcedMemberIds = java.util.Set.of();
+
+    /**
+     * The reinforcement ledger: which hull a player already added to this battle, and the ten-hull
+     * cap. Its own object, not a flag on the deploy guard, because the grant is the game's memory
+     * of a decision the deploy loop must never derive on its own.
+     */
+    private static final CoopReinforcement.Latch reinforcementLatch = new CoopReinforcement.Latch();
 
     /**
      * Refusals already reported, so the once-a-second retry logs a duplicate hull once instead of
@@ -1090,6 +1108,7 @@ public final class CoopBattleBridge {
                 for (String eligibleId : CoopAllyDeployFilter.selectForDeploy(
                         roster, effectiveMode, CoopAllyDeployFilter.ShipScope.WHOLE_FLEET, "")) {
                     if (!eligibleId.equals(chosenId)
+                            && !reinforcedMemberIds.contains(eligibleId)
                             && deployGuard.noteSkipped(ownerKey, roster, eligibleId)) {
                         heldBack++;
                     }
@@ -1114,6 +1133,144 @@ public final class CoopBattleBridge {
 
     private static String describePlayer(String playerId) {
         return playerId == null || playerId.isBlank() ? "the partner" : "player=" + playerId;
+    }
+
+    /**
+     * The mid-battle reinforcement: puts one hull of {@code playerId}'s mirror into this authority's
+     * engine because that player asked for it.
+     *
+     * <p>This is the deliberate exception to the one-ship join, and it is the only path that may
+     * undo the {@code FLAGSHIP_ONLY} latch for a hull: {@link CoopMirrorDeployGuard#releaseSkipped}
+     * takes back "left at home", {@link #reinforcedMemberIds} keeps the per-second retry from
+     * putting it back, and the hull is then spawned exactly as a deploy-pass hull is — so the
+     * ordinary discovery gives it its netId and streams it as a normal puppet. Identity is the
+     * fleet member: {@link CoopAuthoritySpawnGate} refuses a second ship of it, and the reply names
+     * whichever member the request resolved to (a rebuilt roster may have handed the same hull a
+     * new id; see {@link CoopReinforcement#resolve}).
+     *
+     * <p>Refusals are values, not exceptions: nothing in the mirror, already live, already added,
+     * destroyed, mothballed, civilian under the current mode, past the ten-hull cap. The caller
+     * logs one line and sends the verdict back.
+     */
+    public static CoopReinforcement.Result reinforcePartnerMirrorMember(
+            CombatEngineAPI engine, String battleId, String playerId, String memberId, String hullId) {
+        if (engine == null) {
+            return CoopReinforcement.Result.refused(CoopReinforcement.Reason.NO_BATTLE,
+                    memberId, hullId);
+        }
+        String ownerKey = cleanPlayerId(playerId);
+        java.util.Set<String> mirror = partnerMirrorMemberIds(playerId);
+        if (mirror.isEmpty()) {
+            return CoopReinforcement.Result.refused(CoopReinforcement.Reason.NOT_IN_MIRROR,
+                    memberId, hullId);
+        }
+        Map<String, FleetMemberAPI> candidates = new LinkedHashMap<>();
+        collectReserveMembers(engine, mirror, candidates);
+        collectCampaignMirrorMembers(playerId, mirror, candidates);
+        if (candidates.isEmpty()) {
+            return CoopReinforcement.Result.refused(CoopReinforcement.Reason.NOT_IN_MIRROR,
+                    memberId, hullId);
+        }
+        java.util.Set<String> present = engineDeployedMemberIds(engine);
+        CoopAllyDeployFilter.Mode mode = CoopAllyDeployFilter.configuredMode();
+        List<CoopReinforcement.Candidate> roster = new ArrayList<>(candidates.size());
+        for (FleetMemberAPI member : candidates.values()) {
+            String id = memberIdOf(member);
+            if (id.isEmpty()) {
+                continue;
+            }
+            boolean live = present.contains(id) || CoopAuthoritySpawnGate.instance().isLive(id);
+            roster.add(new CoopReinforcement.Candidate(id, CoopAllyDeployFilter.hullIdOf(member),
+                    CoopAllyDeployFilter.isFlagship(member),
+                    CoopAllyDeployFilter.isMothballed(member),
+                    CoopAllyDeployFilter.isCivilian(member), live, isHullDead(member)));
+        }
+        CoopReinforcement.Result decision = reinforcementLatch.admit(
+                battleId, ownerKey, memberId, hullId, roster, mode);
+        if (!decision.granted()) {
+            return decision;
+        }
+        FleetMemberAPI member = candidates.get(decision.memberId());
+        if (member == null) {
+            reinforcementLatch.forget(battleId, ownerKey, decision.memberId());
+            return CoopReinforcement.Result.refused(CoopReinforcement.Reason.NOT_IN_MIRROR,
+                    decision.memberId(), decision.hullId());
+        }
+        deployed: {
+            try {
+                com.fs.starfarer.api.combat.CombatFleetManagerAPI fm = engine.getFleetManager(0);
+                if (fm == null) {
+                    break deployed;
+                }
+                // The latch is released only for the hull the engine is about to take: a request
+                // that cannot be spawned leaves the ship where it was.
+                deployGuard.releaseSkipped(ownerKey, decision.memberId(), decision.hullId());
+                float mapHeight = 14_000f;
+                try {
+                    mapHeight = engine.getMapHeight();
+                } catch (RuntimeException | LinkageError ignored) {
+                    // default geometry
+                }
+                int slot = reinforcementLatch.grantedCount(battleId, ownerKey);
+                float spawnX = -640f + 320f * Math.max(0, slot - 1);
+                float spawnY = -(mapHeight * 0.42f);
+                CoopAuthoritySpawnGate.instance().expect(decision.memberId(),
+                        CoopAuthoritySpawnGate.Source.REINFORCE);
+                ShipAPI spawned = fm.spawnFleetMember(member,
+                        new org.lwjgl.util.vector.Vector2f(spawnX, spawnY), 90f, 0f);
+                if (spawned == null) {
+                    break deployed;
+                }
+                try {
+                    spawned.setAlly(true);
+                } catch (RuntimeException | LinkageError ignored) {
+                    // ally-ness is cosmetic here; the ship is in the sim either way
+                }
+                deployGuard.noteSpawned(ownerKey, new CoopMirrorDeployGuard.Decision(
+                        decision.memberId(), decision.hullId(), CoopMirrorDeployGuard.Refusal.NONE));
+                reinforcedMemberIds = unionWith(reinforcedMemberIds, decision.memberId());
+                CoopLog.info(CoopBattleBridge.class, "Coop reinforcement: spawned member="
+                        + decision.memberId() + " hull=" + describeHull(decision.hullId())
+                        + " for " + describePlayer(playerId) + " battle=" + describeBattle(battleId));
+                return decision;
+            } catch (RuntimeException | LinkageError ex) {
+                CoopLog.warn(CoopBattleBridge.class,
+                        "Coop reinforcement: could not spawn member=" + decision.memberId()
+                                + " hull=" + describeHull(decision.hullId())
+                                + " for " + describePlayer(playerId), ex);
+            }
+        }
+        // The engine refused (null ship or a throw): the grant is forgotten so the next press retries.
+        reinforcementLatch.forget(battleId, ownerKey, decision.memberId());
+        return CoopReinforcement.Result.refused(CoopReinforcement.Reason.SPAWN_FAILED,
+                decision.memberId(), decision.hullId());
+    }
+
+    private static java.util.Set<String> unionWith(java.util.Set<String> set, String value) {
+        java.util.Set<String> next = new LinkedHashSet<>(set);
+        if (value != null && !value.isBlank()) {
+            next.add(value.trim());
+        }
+        return java.util.Collections.unmodifiableSet(next);
+    }
+
+    private static String describeHull(String hullId) {
+        return hullId == null || hullId.isBlank() ? "<unknown>" : hullId;
+    }
+
+    private static String describeBattle(String battleId) {
+        return battleId == null || battleId.isBlank() ? "-" : battleId;
+    }
+
+    /** A mirror member whose campaign status says it is destroyed is not a hull to send. */
+    private static boolean isHullDead(FleetMemberAPI member) {
+        try {
+            return member != null && member.getStatus() != null
+                    && member.getStatus().getHullFraction() <= 0f;
+        } catch (RuntimeException | LinkageError ex) {
+            // A status we cannot read is not a death sentence; the spawn gate still refuses a copy.
+            return false;
+        }
     }
 
     /**
