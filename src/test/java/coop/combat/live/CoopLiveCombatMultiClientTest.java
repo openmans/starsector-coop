@@ -251,6 +251,49 @@ class CoopLiveCombatMultiClientTest {
         assertTrue(audit.contains("refused=1"), audit);
     }
 
+    @Test
+    void twoBattlesOnOneMachineDoNotShareTheSpawnGate() {
+        // R13: one player in an arena, another in a simulation in another system - same machine, same
+        // static gate, two battle ids. Neither battle may see, refuse or lose the other's hulls, and
+        // one ending must not wipe the other's table.
+        String simulation = "battle-sim-2";
+        CoopLiveCombatSession arenaSession = new CoopLiveCombatSession();
+        arenaSession.armAuthorityForPartner("guest-1", "Alice");
+        arenaSession.beginAuthorityBattle(BATTLE);
+        CoopLiveCombatAuthority arenaAuthority = newAuthority(arenaSession, new NoopTransport());
+
+        CoopLiveCombatSession simSession = new CoopLiveCombatSession();
+        simSession.armAuthorityForPartner("guest-2", "Bob");
+        simSession.beginAuthorityBattle(simulation);
+        CoopLiveCombatAuthority simAuthority = newAuthority(simSession, new NoopTransport());
+
+        assertEquals(1, arenaAuthority.discoverNewShips(BATTLE,
+                List.of(ship(0, "mem-a", 2_000f)), Map.of()).size());
+        assertEquals(1, simAuthority.discoverNewShips(simulation,
+                List.of(ship(0, "mem-a", 2_000f)), Map.of()).size(),
+                "the same fleet member in another battle is another hull");
+
+        coop.combat.CoopAuthoritySpawnGate gate = coop.combat.CoopAuthoritySpawnGate.instance();
+        assertEquals(1, gate.liveCount(BATTLE));
+        assertEquals(1, gate.liveCount(simulation));
+        assertEquals(0, gate.refusedCount(simulation));
+
+        // The arena ends; the simulation is still flying.
+        arenaAuthority.resetState();
+        assertEquals(0, gate.liveCount(BATTLE), "the closed battle releases its table");
+        assertEquals(1, gate.liveCount(simulation), "and the running one keeps its own");
+
+        assertEquals(1, simAuthority.discoverNewShips(simulation,
+                List.of(ship(0, "mem-b", 1_500f)), Map.of()).size(),
+                "a new hull is still admitted after the other battle closed");
+
+        // Leave the shared gate as the rest of the class expects it: no battle of ours still open.
+        gate.close(simulation);
+        gate.close(BATTLE);
+        assertFalse(gate.battleIds().contains(simulation));
+        assertFalse(gate.battleIds().contains(BATTLE));
+    }
+
     // ---- the 1:1 frame path is still the same ---------------------------------------------------
 
     @Test

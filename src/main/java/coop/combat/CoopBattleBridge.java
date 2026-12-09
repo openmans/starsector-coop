@@ -1061,6 +1061,9 @@ public final class CoopBattleBridge {
                 // deploy guard answers "did *I* spawn it under this owner key"; this gate answers
                 // "is the hull in the fight", which survives `deployGuard.reset()` and a second
                 // owner key. Refusing here is what stops the second copy from being spawned at all.
+                // R13: this layer is handed an engine, not a battle id, so it reads the gate's
+                // current-battle view - the authority names its battle on every frame. Threading a
+                // battle id through CoopNetPump's retry would make it exact for two live battles.
                 CoopAuthoritySpawnGate.Admission live =
                         spawnGate.refusalFor(decision.memberId(), 0, decision.hullId(), from);
                 if (live != null) {
@@ -1179,7 +1182,8 @@ public final class CoopBattleBridge {
             if (id.isEmpty()) {
                 continue;
             }
-            boolean live = present.contains(id) || CoopAuthoritySpawnGate.instance().isLive(id);
+            boolean live = present.contains(id)
+                    || CoopAuthoritySpawnGate.instance().isLive(battleId, id);
             roster.add(new CoopReinforcement.Candidate(id, CoopAllyDeployFilter.hullIdOf(member),
                     CoopAllyDeployFilter.isFlagship(member),
                     CoopAllyDeployFilter.isMothballed(member),
@@ -1214,7 +1218,7 @@ public final class CoopBattleBridge {
                 int slot = reinforcementLatch.grantedCount(battleId, ownerKey);
                 float spawnX = -640f + 320f * Math.max(0, slot - 1);
                 float spawnY = -(mapHeight * 0.42f);
-                CoopAuthoritySpawnGate.instance().expect(decision.memberId(),
+                CoopAuthoritySpawnGate.instance().expect(battleId, decision.memberId(),
                         CoopAuthoritySpawnGate.Source.REINFORCE);
                 ShipAPI spawned = fm.spawnFleetMember(member,
                         new org.lwjgl.util.vector.Vector2f(spawnX, spawnY), 90f, 0f);
