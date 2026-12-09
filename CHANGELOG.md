@@ -17,6 +17,14 @@
 одни и те же факты движка (`CoopPhasePresentation.intentSatisfied`), а клиентская проводка клоака
 тоже идёт через этот класс.
 
+**F мигал клоаком.** У фазового корпуса клоак — это и есть `getSystem()`, поэтому F (`USE_SYSTEM`,
+который пересылался на авторитет) и ПКМ (level-triggered намерение) были двумя писателями в один
+клоак: F включал фазу, а намерение, честно видя «кнопка не зажата», выключало её в следующее окно
+повтора — то есть F мигал вместо полёта. Теперь на таких корпусах F складывается в само намерение
+(клиент не отправляет `CMD_USE_SYSTEM`), а авторитет не пересылает сырой `USE_SYSTEM`
+(`CoopPhasePresentation.systemIsPhaseCloak`) — клоаком владеет ровно один механизм, и это работает
+даже со старой сборкой на другой стороне.
+
 **Time flow.** Авторитет теперь единственный источник времени для боя, и гость его воспроизводит:
 
 * в каждом кадре `COMBAT_STATE` уезжает `CombatEngineAPI.getTimeMult()` (bullet time, slow-motion
@@ -41,8 +49,8 @@
 `PhaseCloakStats` (`setExtraAlphaMult` из форсированного effect level), отдельной записи не добавляли,
 чтобы не спорить со скриптом.
 
-Тесты: 6131, 0 падений, 1 пропуск (+27 новых: `CoopTimeFlowTest`, `CoopCombatStateTimeFlowTest`,
-`CoopPhasePresentationTest`, плюс правила `blocksShots` в `CoopProjectileImpactTest`).
+Тесты: 6132, 0 падений, 1 пропуск (+30 новых: `CoopTimeFlowTest` 11, `CoopCombatStateTimeFlowTest` 11,
+`CoopPhasePresentationTest` 6, плюс правила `blocksShots` в `CoopProjectileImpactTest`).
 
 ## 0.5.1 — враги на клиенте снова враги
 

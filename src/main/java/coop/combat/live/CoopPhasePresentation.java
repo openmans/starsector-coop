@@ -81,4 +81,19 @@ public final class CoopPhasePresentation {
     public static boolean cloakIsSeparateSystem(boolean hasPhaseCloak, boolean cloakIsShipSystem) {
         return hasPhaseCloak && !cloakIsShipSystem;
     }
+
+    /**
+     * Whether the hull's F key ({@code CMD_USE_SYSTEM}) and its phase button are the <em>same</em>
+     * control, because the cloak <em>is</em> the ship's system.
+     *
+     * <p>On such a hull two writers would reach one cloak: the level-triggered phase intent (right
+     * mouse button) and {@code USE_SYSTEM} (F). A pilot who presses F while not holding the button
+     * phases — and the intent, which correctly sees "the button is not held", toggles the cloak
+     * straight back off on its next retry window: in game, F flashes the cloak instead of flying the
+     * hull. So on these hulls F is folded into the phase intent (client) and the raw
+     * {@code USE_SYSTEM} is not forwarded (authority), which leaves exactly one owner for the cloak.
+     */
+    public static boolean systemIsPhaseCloak(boolean hasPhaseCloak, boolean cloakIsShipSystem) {
+        return hasPhaseCloak && cloakIsShipSystem;
+    }
 }

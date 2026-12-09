@@ -71,4 +71,25 @@ class CoopPhasePresentationTest {
     void aHullWithNoShieldAndNoCloakNeverLooksSatisfied() {
         assertFalse(CoopPhasePresentation.intentSatisfied(false, false, false, false));
     }
+
+    // ---- one owner for the cloak ----------------------------------------------------------------
+
+    @Test
+    void fAndThePhaseButtonAreTheSameControlWhenTheCloakIsTheSystem() {
+        // A plain phase ship: F would toggle the cloak, and so does the level-triggered intent - two
+        // writers, one cloak, a flash instead of a phase. Such a hull folds F into the intent.
+        assertTrue(CoopPhasePresentation.systemIsPhaseCloak(true, true));
+        // A hull with a system AND a cloak: F belongs to the other system and must be forwarded.
+        assertFalse(CoopPhasePresentation.systemIsPhaseCloak(true, false));
+        assertFalse(CoopPhasePresentation.systemIsPhaseCloak(false, false));
+        // The two questions are exact complements on a hull that has a cloak at all, which is what
+        // keeps the two call sites honest.
+        for (boolean isSystem : new boolean[]{true, false}) {
+            assertTrue(CoopPhasePresentation.systemIsPhaseCloak(true, isSystem)
+                            != CoopPhasePresentation.cloakIsSeparateSystem(true, isSystem),
+                    "one or the other, never both, when the cloak is a system=" + isSystem);
+        }
+        assertFalse(CoopPhasePresentation.cloakIsSeparateSystem(false, true),
+                "no cloak means nothing to drive, whatever the system column says");
+    }
 }

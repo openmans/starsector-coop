@@ -374,7 +374,18 @@ public final class CoopCombatInputCapture {
                     || pilotedShip.getShield().getType() == ShieldAPI.ShieldType.NONE);
             if (isPhaseShip) {
                 // Vanilla phases while RMB is held, and the streamed phase state is the visual.
-                shieldIntent.setDesired(rmbNow);
+                // On a hull whose cloak IS its system, F is the very same control, so it joins the
+                // intent instead of travelling as USE_SYSTEM: two writers on one cloak meant the
+                // level-triggered intent toggled straight back what F had just switched on, and the
+                // cloak flashed every retry window (see CoopPhasePresentation.systemIsPhaseCloak).
+                boolean cloakIsSystem = pilotedShip.getPhaseCloak() != null
+                        && (pilotedShip.getSystem() == null
+                        || pilotedShip.getPhaseCloak() == pilotedShip.getSystem());
+                boolean phaseKeyHeld = cloakIsSystem && safeKeyDown(Keyboard.KEY_F);
+                shieldIntent.setDesired(rmbNow || phaseKeyHeld);
+                if (cloakIsSystem) {
+                    mask &= ~CoopCombatNetCodec.CMD_USE_SYSTEM;
+                }
                 mask |= CoopCombatNetCodec.CMD_SHIELD_HAS_DESIRED;
                 if (shieldIntent.desired()) {
                     mask |= CoopCombatNetCodec.CMD_SHIELD_DESIRED_ON;

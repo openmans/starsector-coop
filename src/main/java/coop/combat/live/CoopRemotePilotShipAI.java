@@ -217,7 +217,7 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
         if ((mask & CoopCombatNetCodec.CMD_VENT) != 0) {
             ship.giveCommand(ShipCommand.VENT_FLUX, null, 0);
         }
-        if ((mask & CoopCombatNetCodec.CMD_USE_SYSTEM) != 0) {
+        if ((mask & CoopCombatNetCodec.CMD_USE_SYSTEM) != 0 && !systemIsPhaseCloak(ship)) {
             ship.giveCommand(ShipCommand.USE_SYSTEM, null, 0);
         }
         if ((mask & CoopCombatNetCodec.CMD_HOLD_FIRE) != 0) {
@@ -488,6 +488,25 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
     private static boolean safeIsPhased(ShipAPI ship) {
         try {
             return ship.isPhased();
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    /**
+     * Whether this hull's F key and its phase button are one control (the cloak is the system). For
+     * those hulls {@code USE_SYSTEM} is not forwarded: the cloak has a single owner, the
+     * level-triggered phase intent. An older client that still sends the bit is covered here, so the
+     * flicker fix does not depend on both ends being the same build.
+     */
+    private static boolean systemIsPhaseCloak(ShipAPI ship) {
+        try {
+            ShipSystemAPI cloak = ship.getPhaseCloak();
+            ShipSystemAPI system = ship.getSystem();
+            // "The cloak is the ship's system" also covers a hull that reports no system at all: F
+            // has nothing else to do there, and suppressing it is harmless.
+            return CoopPhasePresentation.systemIsPhaseCloak(cloak != null,
+                    cloak != null && (system == null || cloak == system));
         } catch (RuntimeException | LinkageError ex) {
             return false;
         }
