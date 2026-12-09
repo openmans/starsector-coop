@@ -7,6 +7,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
+import coop.util.CoopLog;
+
 import static coop.util.CoopText.requireText;
 
 /**
@@ -23,10 +25,17 @@ import static coop.util.CoopText.requireText;
  * submarket the host has there.
  *
  * <p>Buy/sell/hire applies to the host's canonical market: the acting client sends a
- * {@code MARKET_TXN} ({@link Transaction}); the host applies it ({@link #applyTransaction}) to the
- * authoritative stock and re-broadcasts the resulting snapshot. Credits/cargo/ships/officers land in
- * the acting player's own per-player state (handled by the engine on that client) — this model only
- * tracks the shared stock/availability so both clients agree on what remains for sale.
+ * {@code MARKET_TXN} ({@link Transaction}); the host applies it ({@link #applyTransactionChecked})
+ * to the authoritative stock and re-broadcasts the resulting snapshot. Credits/cargo/ships/officers
+ * land in the acting player's own per-player state (handled by the engine on that client) — this
+ * model only tracks the shared stock/availability so both clients agree on what remains for sale.
+ *
+ * <p><b>R13.</b> The market screen no longer pauses the world, so two clients can trade against the
+ * same shelf at once. {@link #applyTransactionChecked} therefore returns a
+ * {@link TransactionResult} that says whether the line was accepted, how much moved and what is left
+ * — a refused line changes nothing, so the client can undo the purchase it already made optimistically.
+ * {@link #applyTransaction} remains as a stock-returning wrapper for the call sites that only wanted
+ * the new contents, and logs each refusal.
  */
 public final class CoopMarketSync {
 
@@ -113,6 +122,89 @@ public final class CoopMarketSync {
         }
     }
 
+    // ---- Transaction outcomes (R13) --------------------------------------------------------------
+
+    /**
+     * Why {@link #applyTransactionChecked} refused a transaction.
+     *
+     * <p>{@link #OK} is the accepting value rather than a null reason, so every result can be read
+     * without a null check and a {@code TXN_RESULT} can carry the enum's name verbatim.
+     */
+    public enum Rejection {
+        /** The whole transaction was applied. */
+        OK,
+        /**
+         * A buy of a listing this shop does not have. Also the answer to the second buy of a unique
+         * listing: the shelf stopped holding it when the first buyer took it, so there is nothing
+         * left to sell twice.
+         */
+        UNKNOWN_ITEM,
+        /**
+         * A buy for more than the shelf holds. Refused whole, never trimmed — see
+         * {@link TransactionResult} for why partial fills are not offered.
+         */
+        INSUFFICIENT_STOCK,
+        /**
+         * {@code qty == 0}, a unique listing in any quantity other than 1, or a sell large enough to
+         * overflow the shelf's count.
+         */
+        BAD_QUANTITY,
+        /**
+         * A sell-back of a unique listing that is already on the shelf. One hull (or one person)
+         * cannot be shelved twice; a second copy means a duplicated delivery, not a second item.
+         */
+        DUPLICATE_UNIQUE
+    }
+
+    /**
+     * What {@link #applyTransactionChecked} did with a {@link Transaction}.
+     *
+     * <p><b>All or nothing.</b> {@code accepted} is true only when the entire {@code qty} moved, so
+     * {@code appliedQty} is either the transaction's own signed quantity or {@code 0}. A partial fill
+     * is deliberately not offered: the acting client has already handed the player the goods and
+     * charged them (its optimistic purchase runs ahead of the host's answer, now that the market
+     * screen no longer pauses the world), and a half-filled line gives it nothing clean to roll back
+     * to. Refusing the whole line leaves exactly two outcomes the client can act on — keep the
+     * purchase, or undo all of it.
+     *
+     * <p>{@code remaining} is the quantity left on the shelf after the transaction ({@code 0} when
+     * the listing is gone, or when the shop never held it). {@code unitPrice} is the price the shelf
+     * actually applies: the listing's snapshotted price for anything already listed, so a client
+     * cannot talk up the price of what it is buying (or of what it is selling back) by claiming one.
+     * {@code detail} is a short human diagnostic — empty on acceptance, and on a refusal the numbers
+     * behind it, for the one-line log the caller writes.
+     */
+    public record TransactionResult(boolean accepted, int appliedQty, int remaining, float unitPrice,
+                                    Rejection reason, String detail) {
+        public TransactionResult {
+            reason = Objects.requireNonNull(reason, "reason");
+            if (accepted != (reason == Rejection.OK)) {
+                throw new IllegalArgumentException(
+                        "accepted=" + accepted + " contradicts reason=" + reason);
+            }
+            detail = detail == null ? "" : detail;
+        }
+
+        public boolean rejected() {
+            return !accepted;
+        }
+
+        /** The result in one line, for a log or a {@code TXN_RESULT} payload. */
+        public String describe() {
+            return (accepted ? "accepted" : "rejected " + reason)
+                    + " appliedQty=" + appliedQty
+                    + " remaining=" + remaining
+                    + " unitPrice=" + unitPrice
+                    + (detail.isEmpty() ? "" : " (" + detail + ")");
+        }
+    }
+
+    /** SHIP/OFFICER/MERC/ADMIN listings are one-of-a-kind: quantity is 0 or 1, never more. */
+    public static boolean isUnique(ItemKind kind) {
+        return kind == ItemKind.SHIP || kind == ItemKind.OFFICER
+                || kind == ItemKind.MERC || kind == ItemKind.ADMIN;
+    }
+
     // ---- SPECIAL item identity ------------------------------------------------------------------
 
     /**
@@ -183,29 +275,120 @@ public final class CoopMarketSync {
     }
 
     /**
-     * Applies a transaction to the canonical stock: a buy/hire (positive {@code qty}) decrements the
-     * shared availability; a sell (negative {@code qty}) increments it. SHIP/OFFICER/MERC/ADMIN lines
-     * are unique (quantity drops to 0 on purchase, removing the listing). Returns the resulting stock
-     * for the market so the host can re-broadcast it.
+     * Applies a transaction to the canonical stock and says what happened.
+     *
+     * <p>A buy/hire (positive {@code qty}) decrements the shared availability only if the shelf holds
+     * the whole quantity; a sell (negative {@code qty}) increments it. SHIP/OFFICER/MERC/ADMIN lines
+     * are unique — quantity drops to 0 on purchase, removing the listing, and a second buy of it is
+     * refused as {@link Rejection#UNKNOWN_ITEM}.
+     *
+     * <p><b>A sell is additive and self-describing, so it may create a listing.</b> A player selling
+     * something the market never listed (a hull, a stack from their own cargo, a deposit into the
+     * shared locker) is putting goods <em>onto</em> the shelf, and the line carries everything that
+     * listing needs. That is why an unknown item is accepted for a sell and refused for a buy: a buy
+     * of nothing is not a trade, while a sell of something is the only way goods ever reach a shelf
+     * the host has not snapshotted yet.
+     *
+     * <p>Nothing is mutated on a refusal — the shelf is byte-identical to what it was.
      */
-    public synchronized List<StockItem> applyTransaction(Transaction txn) {
+    public synchronized TransactionResult applyTransactionChecked(Transaction txn) {
         Objects.requireNonNull(txn, "txn");
-        Map<String, StockItem> stock = stockByShop.computeIfAbsent(
-                new ShopKey(txn.marketId(), txn.submarketId()), k -> new LinkedHashMap<>());
+        ShopKey shopKey = new ShopKey(txn.marketId(), txn.submarketId());
         String key = txn.kind().name() + ":" + txn.itemId();
-        StockItem existing = stock.get(key);
-        int current = existing == null ? 0 : existing.quantity();
-        float price = existing == null ? txn.unitPrice() : existing.unitPrice();
-        // A sell-back of something the market never listed brings its own detail with it; an existing
-        // listing keeps the one it was snapshotted with.
-        String detail = existing == null ? txn.detail() : existing.detail();
-        int updated = current - txn.qty();
-        if (updated <= 0) {
+        boolean unique = isUnique(txn.kind());
+        if (txn.qty() == 0) {
+            return refusal(Rejection.BAD_QUANTITY, 0, 0f, "qty is zero");
+        }
+        Map<String, StockItem> stock = stockByShop.get(shopKey);
+        StockItem existing = stock == null ? null : stock.get(key);
+        if (txn.qty() > 0) {
+            return applyBuy(txn, stock, existing, key, unique);
+        }
+        return applySell(txn, shopKey, existing, key, unique);
+    }
+
+    private TransactionResult applyBuy(Transaction txn, Map<String, StockItem> stock,
+                                       StockItem existing, String key, boolean unique) {
+        float shelfPrice = existing == null ? 0f : existing.unitPrice();
+        int onShelf = existing == null ? 0 : existing.quantity();
+        if (unique && txn.qty() != 1) {
+            return refusal(Rejection.BAD_QUANTITY, onShelf, shelfPrice,
+                    "a unique listing is bought one at a time, requested " + txn.qty());
+        }
+        if (existing == null) {
+            return refusal(Rejection.UNKNOWN_ITEM, 0, 0f, "no such listing on the shelf");
+        }
+        if (existing.quantity() < txn.qty()) {
+            // Strict: no partial fill. The client rolls its whole purchase back instead.
+            return refusal(Rejection.INSUFFICIENT_STOCK, existing.quantity(), shelfPrice,
+                    "on shelf=" + existing.quantity() + " requested=" + txn.qty());
+        }
+        int remaining = existing.quantity() - txn.qty();
+        if (remaining == 0) {
             stock.remove(key);
         } else {
-            stock.put(key, new StockItem(txn.kind(), txn.itemId(), updated, price, detail));
+            stock.put(key, existing.withQuantity(remaining));
         }
-        return new ArrayList<>(stock.values());
+        return new TransactionResult(true, txn.qty(), remaining, existing.unitPrice(),
+                Rejection.OK, "");
+    }
+
+    private TransactionResult applySell(Transaction txn, ShopKey shopKey, StockItem existing,
+                                        String key, boolean unique) {
+        long delta = -(long) txn.qty();
+        float shelfPrice = existing == null ? 0f : existing.unitPrice();
+        int onShelf = existing == null ? 0 : existing.quantity();
+        if (unique && txn.qty() != -1) {
+            return refusal(Rejection.BAD_QUANTITY, onShelf, shelfPrice,
+                    "a unique listing is sold one at a time, requested " + txn.qty());
+        }
+        if (unique && existing != null) {
+            return refusal(Rejection.DUPLICATE_UNIQUE, existing.quantity(), shelfPrice,
+                    "already shelved as " + existing.key());
+        }
+        long rawRemaining = (existing == null ? 0L : existing.quantity()) + delta;
+        if (rawRemaining > Integer.MAX_VALUE) {
+            return refusal(Rejection.BAD_QUANTITY, onShelf, shelfPrice,
+                    "would overflow the shelf count");
+        }
+        int remaining = (int) rawRemaining;
+        Map<String, StockItem> stock = stockByShop.computeIfAbsent(shopKey, k -> new LinkedHashMap<>());
+        if (existing == null) {
+            // A sell of something the market never listed brings its own detail and price with it.
+            stock.put(key, new StockItem(txn.kind(), txn.itemId(), remaining, txn.unitPrice(),
+                    txn.detail()));
+        } else {
+            // An existing listing keeps the detail and price it was snapshotted with.
+            stock.put(key, existing.withQuantity(remaining));
+        }
+        return new TransactionResult(true, txn.qty(), remaining,
+                existing == null ? txn.unitPrice() : existing.unitPrice(), Rejection.OK, "");
+    }
+
+    private static TransactionResult refusal(Rejection reason, int remaining, float unitPrice,
+                                            String detail) {
+        return new TransactionResult(false, 0, remaining, unitPrice, reason, detail);
+    }
+
+    /**
+     * Applies a transaction and returns the resulting stock for that shop, as before.
+     *
+     * <p>Kept for the existing call sites, which only ever wanted the new stock. It routes through
+     * {@link #applyTransactionChecked} so there is one implementation of the rules, and writes one
+     * {@code CoopLog.warn} line naming the refused line — before R13 a refusal was indistinguishable
+     * from a sale of zero units, and two players could both buy the last item without anyone
+     * noticing. A caller that has to act on the outcome (the client rolling back its optimistic
+     * purchase) calls {@link #applyTransactionChecked} instead.
+     */
+    public synchronized List<StockItem> applyTransaction(Transaction txn) {
+        TransactionResult result = applyTransactionChecked(txn);
+        if (result.rejected()) {
+            CoopLog.warn(CoopMarketSync.class, "Coop MARKET_TXN refused market=" + txn.marketId()
+                    + " submarket=" + txn.submarketId() + " item=" + txn.kind() + ":" + txn.itemId()
+                    + " qty=" + txn.qty() + " reason=" + result.reason() + " " + result.describe());
+        }
+        Map<String, StockItem> stock = stockByShop.get(new ShopKey(txn.marketId(), txn.submarketId()));
+        return stock == null ? List.of() : new ArrayList<>(stock.values());
     }
 
     public synchronized void clear() {
