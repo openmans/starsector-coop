@@ -77,6 +77,11 @@ public final class CoopPilotTarget {
      * @param resolvable     whether that net id names a live, different hull in this engine
      * @param sameAsCurrent  whether the hull's target is already the wanted object (and, for a
      *                       clear, whether the hull already has no target)
+     *
+     * <p>{@code resolvable == false} with a wanted id means "this id names nothing usable" — a dead
+     * hull, a wreck, the pilot's own ship. An id the engine has simply not spawned yet is <em>not</em>
+     * this case: {@code CoopRemotePilotShipAI} keeps the hull's current target and retries, because a
+     * spawn frame still in flight must not blink the pilot's selection off for a frame.
      */
     public static Apply decide(int wantedNetId, boolean resolvable, boolean sameAsCurrent) {
         boolean wantSomething = wantedNetId > 0 && resolvable;

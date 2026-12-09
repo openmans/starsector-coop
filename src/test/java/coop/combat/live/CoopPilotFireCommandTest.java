@@ -95,7 +95,30 @@ class CoopPilotFireCommandTest {
     }
 
     @Test
-    void aTargetThatIsGoneIsCleared() {
+    void anIdTheAuthorityDoesNotKnowYetKeepsTheOldTargetAndIsRetried() {
+        RecordingShip ship = new RecordingShip();
+        ship.addGroup(false);
+        RecordingShip first = new RecordingShip();
+        RecordingShip later = new RecordingShip();
+        CoopRemotePilotShipAI ai = ai(ship);
+
+        ai.setShipLookup(netId -> netId == 5 ? first.proxy : null);
+        ai.applyInput(inputWithTarget(0, 5));
+        assertSame(first.proxy, ship.target);
+
+        // The new selection names a hull whose spawn frame has not arrived yet: the pilot's choice is
+        // not wrong, so the hull keeps what it has instead of being cleared for a frame.
+        ai.setShipLookup(netId -> null);
+        ai.applyInput(inputWithTarget(0, 9));
+        assertSame(first.proxy, ship.target, "an unknown net id is a race, not a clear");
+
+        ai.setShipLookup(netId -> netId == 9 ? later.proxy : null);
+        ai.applyInput(inputWithTarget(0, 9));
+        assertSame(later.proxy, ship.target, "and it is retried until it resolves");
+    }
+
+    @Test
+    void aTargetThatDiedIsCleared() {
         RecordingShip ship = new RecordingShip();
         ship.addGroup(false);
         RecordingShip enemy = new RecordingShip();
@@ -105,11 +128,10 @@ class CoopPilotFireCommandTest {
         ai.applyInput(inputWithTarget(0, 5));
         assertSame(enemy.proxy, ship.target);
 
-        // The hull leaves the authority's map (destroyed, retreated): the net id no longer resolves.
-        ai.setShipLookup(netId -> null);
+        enemy.dead = true; // the hull is still in the engine, but a wreck
         ai.applyInput(inputWithTarget(0, 5));
 
-        assertNull(ship.target, "a target that is not in this engine must not stay selected");
+        assertNull(ship.target, "a dead target must not stay selected");
     }
 
     @Test
@@ -138,6 +160,32 @@ class CoopPilotFireCommandTest {
 
         assertNull(ship.target, "nothing to set, nothing to clear");
         assertEquals(0, ship.setTargetCalls);
+    }
+
+    @Test
+    void aTargetTheHullsAIOverwroteIsPutBackOnAThrottle() {
+        RecordingShip ship = new RecordingShip();
+        ship.addGroup(false);
+        RecordingShip enemy = new RecordingShip();
+        RecordingShip somethingElse = new RecordingShip();
+        long[] now = {1_000L};
+        CoopRemotePilotShipAI ai = new CoopRemotePilotShipAI(
+                ship.proxy, SEAT, new CoopLiveCombatSession(), () -> now[0]);
+        ai.setShipLookup(netId -> netId == 5 ? enemy.proxy : null);
+
+        ai.applyInput(inputWithTarget(0, 5));
+        assertSame(enemy.proxy, ship.target);
+
+        // Vanilla's own weapon AI left a different target on the hull: the pilot's choice goes back,
+        // at most twice a second rather than every frame.
+        ship.target = somethingElse.proxy;
+        now[0] += 100L;
+        ai.applyInput(inputWithTarget(0, 5));
+        assertSame(somethingElse.proxy, ship.target, "a re-assert is throttled, not per frame");
+
+        now[0] += CoopRemotePilotShipAI.TARGET_REASSERT_MILLIS;
+        ai.applyInput(inputWithTarget(0, 5));
+        assertSame(enemy.proxy, ship.target, "and it does happen");
     }
 
     @Test
@@ -177,6 +225,7 @@ class CoopPilotFireCommandTest {
         final ShipAPI proxy;
         ShipAPI target;
         int setTargetCalls;
+        boolean dead;
 
         RecordingShip() {
             this.proxy = (ShipAPI) java.lang.reflect.Proxy.newProxyInstance(
@@ -223,9 +272,9 @@ class CoopPilotFireCommandTest {
                 case "getPhaseCloak":
                     return null;
                 case "isAlive":
-                    return true;
+                    return !dead;
                 case "isHulk":
-                    return false;
+                    return dead;
                 case "hashCode":
                     return System.identityHashCode(self);
                 case "equals":

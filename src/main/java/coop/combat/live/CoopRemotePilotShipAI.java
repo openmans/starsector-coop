@@ -393,12 +393,14 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
         }
         int wanted = CoopPilotTarget.normalise(rawNetId, shipNetId);
         ShipAPI desired = null;
+        boolean known = false;
         if (wanted > 0) {
             try {
                 desired = shipLookup.apply(wanted);
             } catch (RuntimeException | LinkageError ignored) {
                 desired = null;
             }
+            known = desired != null;
             if (desired != null) {
                 try {
                     if (desired == ship || !desired.isAlive() || desired.isHulk()) {
@@ -416,6 +418,7 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
             return; // a hull that cannot answer is not one to write a target into
         }
         int applied = desired == null ? CoopPilotTarget.NONE : wanted;
+        int previousApplied = appliedTargetNetId;
         // One line per real change of the applied target. A net id that does not resolve yet (a
         // spawn frame still in flight) is not a change of the pilot's choice: it is retried on the
         // next frame instead of being logged as "none" and then back.
@@ -430,15 +433,22 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
             CoopLog.info(CoopRemotePilotShipAI.class,
                     CoopPilotTarget.authorityLogLine(shipNetId, CoopPilotTarget.NONE));
         }
-        CoopPilotTarget.Apply action = CoopPilotTarget.decide(wanted, desired != null, current == desired);
+        CoopPilotTarget.Apply action = wanted > 0 && !known
+                // The net id is not in this engine yet (a spawn frame still in flight): the pilot's
+                // choice is not wrong, the hull just cannot hold it. Keep what it has and retry.
+                ? CoopPilotTarget.Apply.KEEP
+                : CoopPilotTarget.decide(wanted, desired != null, current == desired);
         if (action == CoopPilotTarget.Apply.KEEP) {
             return;
         }
         long now = clockMillis.getAsLong();
-        if (action == CoopPilotTarget.Apply.SET && current != null
+        // A change of the pilot's selection is written at once; only re-asserting a target the hull
+        // dropped (its own AI took it, a re-grouped hull cleared it) is throttled.
+        boolean selectionChanged = appliedTargetNetId != previousApplied;
+        if (action == CoopPilotTarget.Apply.SET && !selectionChanged && current != null
                 && lastTargetAssertAtMillis != 0L
                 && now - lastTargetAssertAtMillis < TARGET_REASSERT_MILLIS) {
-            return; // the hull is holding a different target (its own AI's): re-assert on the throttle
+            return;
         }
         lastTargetAssertAtMillis = now;
         try {

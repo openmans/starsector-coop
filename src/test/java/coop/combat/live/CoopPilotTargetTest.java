@@ -52,7 +52,8 @@ class CoopPilotTargetTest {
         assertEquals(CoopPilotTarget.Apply.CLEAR,
                 CoopPilotTarget.decide(0, false, false), "the pilot cleared a target the hull still holds");
         assertEquals(CoopPilotTarget.Apply.CLEAR,
-                CoopPilotTarget.decide(9, false, false), "a target that is not in this engine: clear it");
+                CoopPilotTarget.decide(9, false, false),
+                "a target that resolves to nothing usable (dead, a wreck): clear it");
         assertEquals(CoopPilotTarget.Apply.KEEP,
                 CoopPilotTarget.decide(9, false, true), "nothing to clear when the hull has no target");
     }
