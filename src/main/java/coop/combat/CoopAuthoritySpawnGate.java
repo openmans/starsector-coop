@@ -44,6 +44,18 @@ import java.util.Set;
  * with no member id at all (a test proxy, a mod's unbound hull) - there is nothing stable to key on,
  * and refusing those would break spawning outright.
  *
+ * <p><b>Every authority-side path goes through it</b>, because discovery is the only door to the
+ * wire: an ordinary joint battle, a PvP duel (the guest's side-1 hulls), an observer's fleet and the
+ * sandbox range all get their netIds there. The sandbox is covered by the same rule and needs no
+ * exception: {@code CoopSandboxAuthority} mints a fresh {@code sbx_N} member id for every hull it
+ * spawns (a clone and a rebuild included), so a second live ship of one member cannot occur there -
+ * and if it ever did, the refusal line with {@code source=sandbox} is exactly the report wanted.
+ *
+ * <p>What it deliberately does <em>not</em> do is police how many hulls of a <em>class</em> the
+ * battle has: a rebuilt mirror roster hands the same ships new member ids, and only
+ * {@link CoopMirrorDeployGuard}'s per-(owner, hull) count can see that. The two are complementary -
+ * the guard stops a re-deploy, this gate stops a second announcement.
+ *
  * <p>No engine class, no clock of its own, no I/O: the whole rule is unit-testable. See
  * {@code CoopAuthoritySpawnGateTest}.
  */

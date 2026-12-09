@@ -250,6 +250,8 @@ public final class CoopLiveCombatClient {
     /** Ghost culls this battle: proves in a log that vanished ships are removed, not just hidden. */
     private int removedShipCount;
     private int reportedRemovedShipCount;
+    /** Duplicate-hull refusals already reported, so the health tick says each one once. */
+    private int reportedDuplicateHulls;
     /** One line per battle when the piloted hull's arena lock is lifted (the 0.4.1 lock report). */
     private boolean unlockLogged;
 
@@ -559,6 +561,7 @@ public final class CoopLiveCombatClient {
         currentEngine = null;
         removedShipCount = 0;
         reportedRemovedShipCount = 0;
+        reportedDuplicateHulls = 0;
         inputCapture.reset();
         rmbClaimLogged = false;
         beamRenderer.clear();
@@ -744,6 +747,14 @@ public final class CoopLiveCombatClient {
         String failures = spawns.failureSummary();
         CoopLog.info(CoopLiveCombatClient.class, "Coop puppet arena: " + spawns.healthLine()
                 + (failures.isEmpty() ? "" : "; still missing: " + failures));
+        // The count alone cannot be acted on: name the hull, so the next report says which member of
+        // which fleet the authority announced twice instead of only how many times it did.
+        if (spawns.duplicateHulls() > reportedDuplicateHulls) {
+            reportedDuplicateHulls = spawns.duplicateHulls();
+            CoopLog.info(CoopLiveCombatClient.class, "Coop puppet arena: refused "
+                    + reportedDuplicateHulls + " duplicate hull frame(s) in total; last "
+                    + spawns.lastDuplicateHull());
+        }
     }
 
     /**
