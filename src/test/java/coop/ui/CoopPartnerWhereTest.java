@@ -9,11 +9,16 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * R8.2: the row that answers "where is my partner", in all four states a mirror fleet can be in.
+ * R8.2: the row that answers "where is my partner", in every state a mirror fleet can be in.
  *
  * <p>The interesting cases are the ones that are <em>not</em> a distance: a partner in another
- * system, a partner in hyperspace with this player, and no mirror at all. Each has to say what it
- * actually knows, because a number invented for one of them is a player flying the wrong way.
+ * system, a partner in a battle this player is not in, a partner in hyperspace, and no mirror at
+ * all. Each has to say what it actually knows, because a number invented for one of them is a player
+ * flying the wrong way.
+ *
+ * <p>And the row is never blank: "нет данных" read the same for a one-second-late snapshot, for a
+ * partner parked in a system this engine never mirrored, and for an economy stream that is down. The
+ * tests below pin the words that separate those three.
  */
 class CoopPartnerWhereTest {
 
@@ -34,6 +39,7 @@ class CoopPartnerWhereTest {
         assertEquals("Артур · Al Gebbar · 1 240 su", CoopPartnerWhere.format(where,
                 CoopHudState.SEPARATOR_DOT));
         assertTrue(where.hasDistance());
+        assertFalse(where.hasReason(), "a mirror that answered has nothing to explain");
     }
 
     @Test
@@ -64,21 +70,102 @@ class CoopPartnerWhereTest {
     }
 
     @Test
-    void noMirrorReadsAsNoData() {
+    void aBattleIsNamedRatherThanMeasured() {
+        CoopUiLang.setRussian(true);
+
+        CoopPartnerWhere where = CoopPartnerWhere.at("Артур", "Al Gebbar", true, false, 240f, true);
+
+        assertEquals("Артур · Al Gebbar · в бою", CoopPartnerWhere.format(where,
+                CoopHudState.SEPARATOR_DOT));
+        assertFalse(where.hasDistance(), "a fleet in a fight is not a distance worth drawing");
+        assertTrue(where.known());
+    }
+
+    @Test
+    void aBattleInEnglish() {
+        CoopPartnerWhere where = CoopPartnerWhere.at("Arthur", "Al Gebbar", true, false, 240f, true);
+
+        assertEquals("Arthur · Al Gebbar · in battle", CoopPartnerWhere.format(where,
+                CoopHudState.SEPARATOR_DOT));
+    }
+
+    @Test
+    void noMirrorNamesTheMissingSnapshotInsteadOfNoData() {
         CoopUiLang.setRussian(true);
 
         CoopPartnerWhere where = CoopPartnerWhere.noMirror("Артур");
 
-        assertEquals("Артур · нет данных", CoopPartnerWhere.format(where,
+        assertEquals("Артур · флот не синхронизирован", CoopPartnerWhere.format(where,
                 CoopHudState.SEPARATOR_DOT));
         assertFalse(where.known());
         assertFalse(where.hasDistance());
+        assertTrue(where.hasReason());
     }
 
     @Test
     void noMirrorInEnglish() {
-        assertEquals("Arthur · no data", CoopPartnerWhere.format(CoopPartnerWhere.noMirror("Arthur"),
+        assertEquals("Arthur · no fleet snapshot",
+                CoopPartnerWhere.format(CoopPartnerWhere.noMirror("Arthur"),
+                        CoopHudState.SEPARATOR_DOT));
+    }
+
+    @Test
+    void noMirrorInAnotherSystemStillNamesTheSystemAndTheReason() {
+        CoopUiLang.setRussian(true);
+
+        CoopPartnerWhere where = CoopPartnerWhere.unsynced("Банan", "Jangala", false, false,
+                CoopPartnerWhere.Missing.ECONOMY);
+
+        // The reported row: the partner is in another system, nothing reads his fleet, and the
+        // economy stream is down too - so the line says both, in the space one row has.
+        assertEquals("Банan · Jangala · экономика недоступна", CoopPartnerWhere.format(where,
                 CoopHudState.SEPARATOR_DOT));
+        assertFalse(where.hasDistance(), "no mirror, so no number to draw");
+        assertTrue(where.hasReason());
+    }
+
+    @Test
+    void noMirrorInAnotherSystemInEnglish() {
+        CoopPartnerWhere where = CoopPartnerWhere.unsynced("Banan", "Jangala", false, false,
+                CoopPartnerWhere.Missing.ECONOMY);
+
+        assertEquals("Banan · Jangala · economy unavailable", CoopPartnerWhere.format(where,
+                CoopHudState.SEPARATOR_DOT));
+    }
+
+    @Test
+    void aCurrentEconomySampleBlamesTheFleetSnapshotInstead() {
+        CoopUiLang.setRussian(true);
+
+        CoopPartnerWhere where = CoopPartnerWhere.unsynced("Артур", "Jangala", false, false,
+                CoopPartnerWhere.Missing.FLEET_SNAPSHOT);
+
+        assertEquals("Артур · Jangala · флот не синхронизирован", CoopPartnerWhere.format(where,
+                CoopHudState.SEPARATOR_DOT));
+    }
+
+    @Test
+    void noMirrorInHyperspaceSaysSoWithTheReason() {
+        CoopUiLang.setRussian(true);
+
+        CoopPartnerWhere where = CoopPartnerWhere.unsynced("Артур", "hyperspace", false, true,
+                CoopPartnerWhere.Missing.FLEET_SNAPSHOT);
+
+        assertEquals("Артур · гиперпространство · флот не синхронизирован",
+                CoopPartnerWhere.format(where, CoopHudState.SEPARATOR_DOT));
+    }
+
+    @Test
+    void aRowWithoutAMirrorCanNeverPrintABareNoData() {
+        // The record's own invariant: "!known" with no stated reason is the bare "no data" this row
+        // exists to remove, so the constructor refuses to build it.
+        CoopPartnerWhere where = new CoopPartnerWhere("Артур", false, false, false, "", 0f, false,
+                CoopPartnerWhere.Missing.NONE);
+
+        assertEquals(CoopPartnerWhere.Missing.FLEET_SNAPSHOT, where.missing());
+        String line = CoopPartnerWhere.format(where, CoopHudState.SEPARATOR_DOT);
+        assertFalse(line.contains("нет данных"), "the bare no-data line is gone: " + line);
+        assertFalse(line.contains("no data"), "the bare no-data line is gone: " + line);
     }
 
     @Test
@@ -96,14 +183,16 @@ class CoopPartnerWhereTest {
     void anUnknownNameFallsBackToTheWordPartner() {
         CoopUiLang.setRussian(true);
 
-        assertEquals("Напарник · нет данных", CoopPartnerWhere.format(CoopPartnerWhere.noMirror(""),
-                CoopHudState.SEPARATOR_DOT));
+        assertEquals("Напарник · флот не синхронизирован",
+                CoopPartnerWhere.format(CoopPartnerWhere.noMirror(""),
+                        CoopHudState.SEPARATOR_DOT));
     }
 
     @Test
     void anUnknownNameFallsBackToTheWordPartnerInEnglish() {
-        assertEquals("Partner · no data", CoopPartnerWhere.format(CoopPartnerWhere.noMirror(null),
-                CoopHudState.SEPARATOR_DOT));
+        assertEquals("Partner · no fleet snapshot",
+                CoopPartnerWhere.format(CoopPartnerWhere.noMirror(null),
+                        CoopHudState.SEPARATOR_DOT));
     }
 
     @Test
@@ -124,6 +213,17 @@ class CoopPartnerWhereTest {
                 CoopHudState.SEPARATOR_PIPE));
         assertEquals("Артур · Al Gebbar · 12 su", CoopPartnerWhere.format(where, null),
                 "a null separator is the middle dot, not a crash");
+    }
+
+    @Test
+    void theReasonFollowsTheSeparatorToo() {
+        CoopUiLang.setRussian(true);
+
+        CoopPartnerWhere where = CoopPartnerWhere.unsynced("Артур", "Jangala", false, false,
+                CoopPartnerWhere.Missing.ECONOMY);
+
+        assertEquals("Артур | Jangala | экономика недоступна", CoopPartnerWhere.format(where,
+                CoopHudState.SEPARATOR_PIPE));
     }
 
     @Test

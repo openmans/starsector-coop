@@ -326,8 +326,10 @@ Owns: every wire type, since the enum lives here.
   year, cargo fill) formatted into HUD lines, with the five-second staleness rule. Engine-free, so
   `CoopLinkHud` only places the lines.
 - `CoopPartnerWhere` - the "where is my partner" row (`Artur · Al Gebbar · 1 240 su`, or `another
-  system`, or `no data`), read from the partner's mirror fleet; engine-free formatter plus the record
-  the pump fills.
+  system`, or `in battle`), read from the partner's mirror fleet; with no mirror it names the system
+  the partner's last world fingerprint carried plus the snapshot that is missing
+  (`Banan · Jangala · economy unavailable`), never a bare `no data`. Engine-free formatter plus the
+  record the pump fills.
 - `CoopChatWindow` - R9: the chat **window** drawn in the HUD pass, 380x150. Collapsed it is not
   drawn at all (no title bar, no unread counter): F8 is the only entry point, and `close()` drops the
   rect so nothing of it stays clickable. Static state on purpose: the input listener, the HUD and the

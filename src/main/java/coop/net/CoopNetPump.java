@@ -919,6 +919,14 @@ public class CoopNetPump implements EveryFrameScript {
     /** Cached {@link #partnerWhere()}: the HUD asks ten times a second, the mirror is read once. */
     private coop.ui.CoopPartnerWhere partnerWhereCache;
     private long partnerWhereComputedAtMillis;
+    /**
+     * The partner's location as their last {@code WORLD_FINGERPRINT} named it, or "". The R8.2
+     * fallback for the case the mirror cannot answer: "where is my partner" must not go blank
+     * because this engine has no mirror standing in his system, and the fingerprint already carries
+     * that id every 30 s, so nothing new goes on the wire.
+     */
+    private String lastPartnerSystemId = "";
+
     /** The one-time F10 hint; a feature a player cannot discover is a feature they report as broken. */
     private boolean mapMarkHotkeyHintPosted;
 
@@ -2751,6 +2759,9 @@ public class CoopNetPump implements EveryFrameScript {
         }
         try {
             CoopMessages.WorldFingerprint received = CoopMessages.parseWorldFingerprint(message);
+            // R8.2: the only place another player's location reaches this engine without a mirror.
+            // Kept even when the digests agree, and cleared on a session edge (syncMarkSession).
+            notePartnerSystemId(received.systemId());
             CoopWorldSnapshot.Capture local = CoopWorldSnapshot.capture(sectorOrNull());
             if (local == null) {
                 return;
@@ -17153,9 +17164,9 @@ public class CoopNetPump implements EveryFrameScript {
      *
      * <p><b>No new traffic.</b> The mirror already stands in this engine - it is the same fleet the
      * {@code F9} cards and the arena seats are built from - so the row reads its containing location
-     * and position and sends nothing. That is also why the row has three answers rather than a
-     * guess: a mirror in this system gives a distance, a mirror in another system gives a system
-     * name, and no mirror at all gives "no data".
+     * and position and sends nothing. When there is no mirror to read it falls back to the location
+     * the partner's own {@code WORLD_FINGERPRINT} named, so the row still says where he is and which
+     * snapshot is missing instead of a bare "no data".
      *
      * <p><b>At most once a second.</b> The HUD ticks at 10 Hz, so the scan and the geometry are
      * cached for {@link #PARTNER_WHERE_REFRESH_MILLIS}: a row that changes every second is as live as
@@ -17452,7 +17463,7 @@ public class CoopNetPump implements EveryFrameScript {
         List<coop.ui.CoopOverlayModel.Row> partner = new java.util.ArrayList<>();
         coop.ui.CoopPartnerWhere where = partnerWhere();
         String whereText = where == null
-                ? CoopUiLang.tr("no data", "нет данных")
+                ? CoopUiLang.tr("no partner", "напарника нет")
                 : coop.ui.CoopPartnerWhere.format(where, null);
         partner.add(new coop.ui.CoopOverlayModel.Row("partner.where",
                 "Напарник: " + whereText, "Partner: " + whereText, where != null, false, ""));
@@ -17659,12 +17670,12 @@ public class CoopNetPump implements EveryFrameScript {
                 mirror = partnerMirrorElsewhere(partnerId);
             }
             if (mirror == null) {
-                return coop.ui.CoopPartnerWhere.noMirror(name);
+                return partnerWhereWithoutMirror(name);
             }
             com.fs.starfarer.api.campaign.LocationAPI theirLocation = mirror.getContainingLocation();
             coop.ui.CoopMapMark.Owner own = ownMapFrame();
             if (theirLocation == null || own == null) {
-                return coop.ui.CoopPartnerWhere.noMirror(name);
+                return partnerWhereWithoutMirror(name);
             }
             boolean same = !own.locationId().isEmpty()
                     && own.locationId().equals(theirLocation.getId());
@@ -17679,11 +17690,97 @@ public class CoopNetPump implements EveryFrameScript {
             }
             return coop.ui.CoopPartnerWhere.at(name,
                     theirLocation.getName() == null ? "" : theirLocation.getName(),
-                    same, theirLocation.isHyperspace(), distance);
+                    same, theirLocation.isHyperspace(), distance, mirrorInBattle(mirror));
         } catch (RuntimeException | LinkageError ex) {
-            return coop.ui.CoopPartnerWhere.noMirror(name);
+            return partnerWhereWithoutMirror(name);
         }
     }
+
+    /**
+     * The row for a partner this engine has no readable mirror for.
+     *
+     * <p><b>What it still knows.</b> The partner's last {@code WORLD_FINGERPRINT} carries the id of
+     * the location his own fleet stood in, so the row can name his system (or say he is in
+     * hyperspace) even when there is no mirror to read — the case that used to print a bare "нет
+     * данных". {@code CoopLocations.byId} resolves that id here, so a deep-space system's optional
+     * unique id resolves the same way the mirror's own location does.
+     *
+     * <p><b>What it says is missing.</b> The ally economy sample arrives every ~2 s, so a current one
+     * means the fleet snapshot is what is absent; a stale or absent one means the economy stream is
+     * too, and the row names that instead. Never both, never neither.
+     */
+    private coop.ui.CoopPartnerWhere partnerWhereWithoutMirror(String name) {
+        String systemName = "";
+        boolean same = false;
+        boolean hyperspace = false;
+        try {
+            com.fs.starfarer.api.campaign.LocationAPI named = partnerLocationFromFingerprint();
+            if (named != null) {
+                systemName = named.getName() == null ? "" : named.getName();
+                hyperspace = named.isHyperspace();
+                coop.ui.CoopMapMark.Owner own = ownMapFrame();
+                same = own != null && !own.locationId().isEmpty()
+                        && own.locationId().equals(named.getId());
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            // A location this engine cannot describe costs the system name, not the row.
+            systemName = "";
+            same = false;
+            hyperspace = false;
+        }
+        return coop.ui.CoopPartnerWhere.unsynced(name, systemName, same, hyperspace,
+                economySnapshotCurrent()
+                        ? coop.ui.CoopPartnerWhere.Missing.FLEET_SNAPSHOT
+                        : coop.ui.CoopPartnerWhere.Missing.ECONOMY);
+    }
+
+    /**
+     * The location the partner's last world fingerprint named, or null when none has arrived yet (the
+     * first sample is up to 30 s after the session goes playable) or this engine cannot resolve it.
+     */
+    private com.fs.starfarer.api.campaign.LocationAPI partnerLocationFromFingerprint() {
+        String id = lastPartnerSystemId;
+        if (id.isEmpty()) {
+            return null;
+        }
+        try {
+            SectorAPI sector = Global.getSector();
+            return sector == null ? null : coop.fleet.CoopLocations.byId(sector, id);
+        } catch (RuntimeException | LinkageError ex) {
+            return null;
+        }
+    }
+
+    /** True while the partner's ally-economy sample is current; it is sent every ~2 s. */
+    private boolean economySnapshotCurrent() {
+        coop.ui.CoopAllyEconomy sample = allyEconomy();
+        return sample != null && !sample.stale(clockMillis.getAsLong());
+    }
+
+    /**
+     * True when the mirror stands in a battle this player is not part of — the row then says "в бою"
+     * where a distance would describe a fleet that is not going anywhere. Same condition the panel's
+     * join row uses; read from the mirror, so it needs no traffic.
+     */
+    private boolean mirrorInBattle(CampaignFleetAPI mirror) {
+        try {
+            SectorAPI sector = Global.getSector();
+            CampaignFleetAPI player = sector == null ? null : sector.getPlayerFleet();
+            if (mirror == null || player == null) {
+                return false;
+            }
+            com.fs.starfarer.api.campaign.BattleAPI theirs = mirror.getBattle();
+            return theirs != null && theirs != player.getBattle();
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    /** Remembers the location the partner's world fingerprint named; blank clears it. */
+    private void notePartnerSystemId(String systemId) {
+        lastPartnerSystemId = systemId == null ? "" : systemId.trim();
+    }
+
 
     /** This side's own display name for a mark, guarded: a name lookup must not cost the press. */
     private String safeLocalDisplayName() {
@@ -18343,6 +18440,9 @@ public class CoopNetPump implements EveryFrameScript {
         partnerMarkReceivedAtMillis = 0L;
         partnerWhereCache = null;
         partnerWhereComputedAtMillis = 0L;
+        // The previous partner's last known system belongs to the previous session; carrying it over
+        // would name a system the new partner has never been in.
+        lastPartnerSystemId = "";
     }
 
     /** The marker key went down. Wrapped: a marker must never cost the frame it was pressed on. */
