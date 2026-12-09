@@ -230,10 +230,65 @@ class CoopSpawnLedgerTest {
                 "a netId from the previous arena is new again");
     }
 
+    @Test
+    void oneFleetMemberNeverBecomesTwoPuppets() {
+        // The client half of "one hull, one ship": the authority announcing the same hull under a
+        // second netId is a duplicate deployment, and building both is how a joiner ends up with a
+        // screen full of twins. The second frame is refused and counted.
+        CoopSpawnLedger ledger = new CoopSpawnLedger();
+        ShipSpawn first = spawn(1, 0, "mem-7", "hammerhead");
+        ShipSpawn twin = spawn(2, 0, "mem-7", "hammerhead");
+
+        assertEquals(CoopSpawnLedger.Decision.CREATE, ledger.accept(first, 1_000L));
+        ledger.markCreated(1, 1_000L);
+
+        assertEquals(CoopSpawnLedger.Decision.SKIP, ledger.accept(twin, 1_500L),
+                "the same fleet member under a new netId is a duplicate, not a new ship");
+        assertEquals(1, ledger.duplicateHulls());
+        assertEquals(1, ledger.received(), "and it is not counted as a received spawn");
+        assertEquals(1, ledger.created());
+        assertTrue(ledger.lastDuplicateHull().contains("member=mem-7"), ledger.lastDuplicateHull());
+        assertTrue(ledger.healthLine().contains("duplicateHulls=1"), ledger.healthLine());
+    }
+
+    @Test
+    void fightersAndModulesMayShareTheirParentsMemberId() {
+        // A wing and every station section carry the parent's member id by design; refusing them
+        // would empty the arena of fighters.
+        CoopSpawnLedger ledger = new CoopSpawnLedger();
+        assertEquals(CoopSpawnLedger.Decision.CREATE,
+                ledger.accept(spawn(1, 0, "mem-station", "battlestation"), 1_000L));
+        assertEquals(CoopSpawnLedger.Decision.CREATE,
+                ledger.accept(spawn(2, 0, "mem-station", "battlestation_gun", true, false), 1_000L),
+                "a fighter wing shares the parent hull's member id");
+        assertEquals(CoopSpawnLedger.Decision.CREATE,
+                ledger.accept(spawn(3, 0, "mem-station", "battlestation_gun", false, true), 1_000L),
+                "so does a station module");
+        assertEquals(0, ledger.duplicateHulls());
+    }
+
+    @Test
+    void anEmptyMemberIdIsNeverTreatedAsADuplicate() {
+        CoopSpawnLedger ledger = new CoopSpawnLedger();
+        assertEquals(CoopSpawnLedger.Decision.CREATE, ledger.accept(spawn(1, 0, "", "hound"), 1_000L));
+        assertEquals(CoopSpawnLedger.Decision.CREATE, ledger.accept(spawn(2, 0, "", "hound"), 1_000L),
+                "a hull the engine never bound to a member cannot be deduped by member");
+        assertEquals(0, ledger.duplicateHulls());
+    }
+
     private static ShipSpawn spawn(int netId, int owner) {
-        return new ShipSpawn(BATTLE, netId, owner, owner == 0 ? "guest-1" : "", "mem-" + netId,
-                "hound", "hound_Standard", "Hound " + netId, 10, 10,
+        return spawn(netId, owner, "mem-" + netId, "hound", false, false);
+    }
+
+    private static ShipSpawn spawn(int netId, int owner, String memberId, String hullId) {
+        return spawn(netId, owner, memberId, hullId, false, false);
+    }
+
+    private static ShipSpawn spawn(int netId, int owner, String memberId, String hullId,
+                                   boolean fighter, boolean module) {
+        return new ShipSpawn(BATTLE, netId, owner, owner == 0 ? "guest-1" : "", memberId,
+                hullId, hullId + "_Standard", "Hound " + netId, 10, 10,
                 List.of(), List.of(), List.of(), List.of(),
-                100f, 200f, 0f, 0f, 0f, 2_000f, 2_500f, 0.7f, false, false, 0);
+                100f, 200f, 0f, 0f, 0f, 2_000f, 2_500f, 0.7f, fighter, module, 0);
     }
 }

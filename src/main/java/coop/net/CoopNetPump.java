@@ -13190,6 +13190,17 @@ public class CoopNetPump implements EveryFrameScript {
                         null, coop.ui.CoopFeed.Severity.INFO);
                 return;
             }
+            // One invitation joins a battle once (0.5.2). A repeated reply for the same offer used
+            // to re-run the pull-in, and a mirror roster rebuilt in between hands every hull a new
+            // member id — which is how a guest's fleet ended up on the field twice.
+            if (!coop.combat.CoopBattleBridge.noteDeployOfferJoined(partnerId, offerId)) {
+                CoopLog.info(CoopNetPump.class, "Coop ALLY_JOIN_REPLY offer=" + offerId
+                        + " from " + describeAlly(partnerId)
+                        + ": this invitation already joined this battle; ignoring the repeat");
+                sendAllyJoinResult(partnerId, offerId,
+                        coop.combat.CoopAllyReinforceCoordinator.JoinOutcome.JOINED, "0");
+                return;
+            }
             // R7.0: a battle run by the 3D Sector mod has no vanilla ships to seat or stream.
             // Refuse before any mirror hull is pulled into it, and answer with its own outcome so
             // the guest's feed says what happened instead of blaming its fleet (JOIN_FAILED).
@@ -15639,6 +15650,17 @@ public class CoopNetPump implements EveryFrameScript {
                     : reply.partnerPlayerId();
             allyReinforce.consumeOutgoingOffer(partnerId, reply.offerId());
             if (!reply.choice().joinsBattle()) {
+                return;
+            }
+            // One invitation joins a battle once. A repeat reply for the same offer (a retransmit,
+            // or a prompt answered a second time while the first answer is still in flight) must not
+            // run the deployment again: the hulls are already on this side of the fight.
+            if (!coop.combat.CoopBattleBridge.noteDeployOfferJoined(partnerId, reply.offerId())) {
+                CoopLog.info(CoopNetPump.class, "Coop mid-battle ALLY_JOIN_REPLY offer="
+                        + reply.offerId() + " from " + describeAlly(partnerId)
+                        + ": this invitation already joined this battle; ignoring the repeat");
+                sendAllyJoinResult(partnerId, reply.offerId(),
+                        coop.combat.CoopAllyReinforceCoordinator.JoinOutcome.JOINED, "0");
                 return;
             }
             // R7.0: same fuse as the pre-battle path. A mid-battle join in a 3D battle would deploy

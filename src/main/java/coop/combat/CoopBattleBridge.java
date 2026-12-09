@@ -420,15 +420,45 @@ public final class CoopBattleBridge {
     /** Forgets every remote player's mirror membership; the battle is over. */
     public static void clearPartnerMirrorFleet() {
         partnerMirrorMemberIdsByPlayer = java.util.Map.of();
-        deployedMirrorMemberIds = java.util.Set.of();
-        skippedMirrorMemberIds = java.util.Set.of();
+        deployGuard.reset();
+        reportedDeployRefusals = java.util.Set.of();
+        joinedDeployOffers = java.util.Set.of();
         deployRequestsByPlayer = java.util.Map.of();
     }
 
     /** Forgets which mirror hulls this process has already spawned; a new battle deploys afresh. */
     public static void resetMirrorDeployLatch() {
-        deployedMirrorMemberIds = java.util.Set.of();
-        skippedMirrorMemberIds = java.util.Set.of();
+        deployGuard.reset();
+        reportedDeployRefusals = java.util.Set.of();
+        joinedDeployOffers = java.util.Set.of();
+    }
+
+    /**
+     * Records that this battle has already joined {@code playerId} off {@code offerId}.
+     *
+     * @return true the first time, false for a repeat of the same invitation. A second reply to one
+     *         invitation (a retransmit, or a prompt answered twice while the first is in flight) must
+     *         not restart the deployment: the fleet is already in the fight.
+     */
+    public static boolean noteDeployOfferJoined(String playerId, String offerId) {
+        String offer = offerId == null ? "" : offerId.trim();
+        if (offer.isEmpty()) {
+            // An offer id that cannot be told apart from any other is not evidence of a repeat.
+            return true;
+        }
+        String key = cleanPlayerId(playerId) + "|" + offer;
+        java.util.Set<String> next = new java.util.LinkedHashSet<>(joinedDeployOffers);
+        if (!next.add(key)) {
+            return false;
+        }
+        joinedDeployOffers = java.util.Collections.unmodifiableSet(next);
+        return true;
+    }
+
+    /** Whether this battle already joined {@code playerId} off {@code offerId}. */
+    public static boolean hasDeployOfferJoined(String playerId, String offerId) {
+        String offer = offerId == null ? "" : offerId.trim();
+        return !offer.isEmpty() && joinedDeployOffers.contains(cleanPlayerId(playerId) + "|" + offer);
     }
 
     /** Forgets one player's mirror membership, e.g. when that guest leaves the session mid-battle. */
@@ -627,23 +657,31 @@ public final class CoopBattleBridge {
     public static final int MAX_MIRROR_DEPLOY_PER_CALL = 10;
 
     /**
-     * Member ids this battle has already spawned into the engine, whoever asked. It is the second
-     * half of idempotency and the only half that survives an unreadable hull id: a hull the engine
-     * cannot name back to us (the exact shape that made a deployed mirror invisible) would otherwise
-     * look missing forever and be spawned again every second. A hull that died is in here too, which
-     * is deliberate — a dead mirror ship must not come back.
+     * What this battle has already spawned, and why it refuses the rest. It is the idempotency
+     * state, and it is deliberately <em>not</em> a set of member ids: a mirror roster is rebuilt
+     * from its snapshots ({@code CoopFleetMirror.rebuildRoster}) and every rebuild hands the same
+     * hull a brand new fleet member id, so an id-keyed latch (and the engine-side id check with it)
+     * went blind on every rebuild and spawned the whole fleet a second time. The guard keeps a
+     * per-owner, per-hull-id count that a rebuild cannot invalidate; see {@link CoopMirrorDeployGuard}.
+     *
+     * <p>A hull that died stays counted, which is deliberate — a dead mirror ship must not come
+     * back. Cleared when the battle ends, so the next fight deploys afresh.
      */
-    private static volatile java.util.Set<String> deployedMirrorMemberIds = java.util.Set.of();
+    private static final CoopMirrorDeployGuard deployGuard = new CoopMirrorDeployGuard();
 
     /**
-     * Mirror member ids this battle has deliberately left in the partner's campaign fleet, i.e.
-     * civilian hulls (freighters, tankers) when {@code coop.allyDeployShips=combat}. They are not
-     * spawned and never will be in this battle, so the deploy loop must not count them as work to
-     * do: without this latch every retry would walk the same freighter again and log about it.
-     * Cleared with {@link #deployedMirrorMemberIds} when the battle ends, so the next battle reads
-     * the option afresh.
+     * Refusals already reported, so the once-a-second retry logs a duplicate hull once instead of
+     * every second. Keyed {@code owner|member|reason}; cleared with the rest of the battle state.
      */
-    private static volatile java.util.Set<String> skippedMirrorMemberIds = java.util.Set.of();
+    private static volatile java.util.Set<String> reportedDeployRefusals = java.util.Set.of();
+
+    /**
+     * Invitations this battle has already answered with a join, keyed {@code player|offerId}. A
+     * repeated {@code ALLY_JOIN_REPLY} (a retransmit, or a second prompt answered while the first
+     * one is still in flight) must not restart a deployment: the fleet is already in the fight.
+     * Cleared with the mirror membership when the battle ends.
+     */
+    private static volatile java.util.Set<String> joinedDeployOffers = java.util.Set.of();
 
     /**
      * The id a {@link com.fs.starfarer.api.combat.ShipAPI} was spawned from.
@@ -709,8 +747,49 @@ public final class CoopBattleBridge {
     }
 
     /**
+     * Member ids of every hull this engine already holds: the {@code getShips()} list plus the
+     * deployed member copies of both sides.
+     *
+     * <p>Two sources on purpose. {@code engine.getShips()} is what the battle simulation carries
+     * right now; a side's {@code getDeployedCopyDFM()} is the fleet manager's own view of the same
+     * hulls and names some of them (a station section, a returning reinforcement) that the ship list
+     * does not. Asking both is what stops "the engine cannot name it back" from turning into a
+     * second copy of the hull.
+     */
+    public static java.util.Set<String> engineDeployedMemberIds(CombatEngineAPI engine) {
+        java.util.Set<String> ids = new LinkedHashSet<>(engineShipMemberIds(engine));
+        if (engine == null) {
+            return ids;
+        }
+        for (int side = 0; side <= 1; side++) {
+            try {
+                com.fs.starfarer.api.combat.CombatFleetManagerAPI fm = engine.getFleetManager(side);
+                if (fm == null || fm.getDeployedCopyDFM() == null) {
+                    continue;
+                }
+                for (com.fs.starfarer.api.combat.DeployedFleetMemberAPI dfm : fm.getDeployedCopyDFM()) {
+                    if (dfm == null) {
+                        continue;
+                    }
+                    String id = memberIdOf(dfm.getMember());
+                    if (!id.isEmpty()) {
+                        ids.add(id);
+                    }
+                }
+            } catch (RuntimeException | LinkageError ignored) {
+                // A fleet manager that cannot be read is not an error: getShips() already answered.
+            }
+        }
+        return ids;
+    }
+
+    /**
      * The mirror members of {@code playerId} that are NOT in the engine yet. Empty means the drop-in
      * is complete: every hull of that player's mirror fleet exists in this simulation.
+     *
+     * <p>A hull this battle already spawned or deliberately left at home is not "missing" either,
+     * even when the mirror hand it back under a new member id after a roster rebuild — otherwise the
+     * retry loop would chase those hulls for the rest of the fight.
      */
     public static java.util.Set<String> missingPartnerMirrorMemberIds(CombatEngineAPI engine,
                                                                      String playerId) {
@@ -719,7 +798,12 @@ public final class CoopBattleBridge {
             return java.util.Set.of();
         }
         java.util.Set<String> missing = new LinkedHashSet<>(mirror);
-        missing.removeAll(engineShipMemberIds(engine));
+        missing.removeAll(engineDeployedMemberIds(engine));
+        for (String memberId : mirror) {
+            if (deployGuard.hasSpawned(memberId) || deployGuard.isSkipped(memberId)) {
+                missing.remove(memberId);
+            }
+        }
         return missing;
     }
 
@@ -768,8 +852,16 @@ public final class CoopBattleBridge {
      * to deploy the fleet; it does not, and the fight then ran with the owner's ships only, the
      * authority found no {@code ownerPlayerId} hulls, {@code pilots} stayed empty and the guest was
      * left as a campaign observer. This is the mid-battle hot-deploy (which did work) lifted out of
-     * the pump, keyed by member id and made safe to call every second: a hull already in
-     * {@code engine.getShips()} is skipped, so the second call spawns nothing.
+     * the pump and made safe to call every second.
+     *
+     * <p><b>Idempotent on a key a mirror rebuild cannot invalidate.</b> A member id is not that key:
+     * {@code CoopFleetMirror.rebuildRoster} recreates every member of a mirror from its snapshot, so
+     * the same hull comes back under a new id while the engine still reports the old one — the exact
+     * pair that made a rebuilt roster look entirely missing and get spawned a second time. The
+     * decision therefore belongs to {@link CoopMirrorDeployGuard}, which refuses a hull when the
+     * engine already holds it, when this battle already spawned its member id, or when this battle
+     * already holds as many hulls of that type for that owner as the roster offers. Refusals are one
+     * INFO line each, {@code duplicate deploy refused member=… hull=… reason=…}.
      *
      * <p>How many hulls that is comes from the invitation: {@code WHOLE_FLEET} is every deployable
      * ship, {@code FLAGSHIP_ONLY} is the guest's flagship (its hull id, then the mirror's flagship
@@ -845,13 +937,14 @@ public final class CoopBattleBridge {
         for (FleetMemberAPI member : candidates.values()) {
             roster.add(CoopAllyDeployFilter.candidateOf(member));
         }
+        String ownerKey = cleanPlayerId(playerId);
         // A freighter or tanker is not work to do in COMBAT mode: latch it now so the retry loop
         // does not walk it every second, and count only the hulls the latch actually took.
         int civiliansLeft = 0;
         if (CoopAllyDeployFilter.keepsCivilianHulls(effectiveMode)) {
             for (CoopAllyDeployFilter.Candidate candidate : roster) {
                 if (!candidate.mothballed() && candidate.civilian()
-                        && markSkipped(candidate.memberId())) {
+                        && deployGuard.noteSkipped(ownerKey, roster, candidate.memberId())) {
                     civiliansLeft++;
                 }
             }
@@ -861,7 +954,13 @@ public final class CoopBattleBridge {
         if (selected.isEmpty()) {
             return 0;
         }
-        java.util.Set<String> present = engineShipMemberIds(engine);
+        java.util.Set<String> present = engineDeployedMemberIds(engine);
+        // The one-hull rule: a hull already in the engine, already spawned by this battle, or already
+        // represented under a fresh member id after a mirror rebuild is refused here, with a reason
+        // the log can print. This is the check that used to be a member-id set and went blind on
+        // every roster rebuild.
+        List<CoopMirrorDeployGuard.Decision> plan =
+                deployGuard.plan(ownerKey, roster, selected, present);
         int limit = Math.min(MAX_MIRROR_DEPLOY_PER_CALL,
                 CoopAllyDeployFilter.maxDeployCount(effectiveScope));
         int deployed = 0;
@@ -877,18 +976,16 @@ public final class CoopBattleBridge {
                 // default geometry
             }
             float spawnY = -(mapHeight * 0.42f);
-            for (String memberId : selected) {
+            for (CoopMirrorDeployGuard.Decision decision : plan) {
+                if (!decision.deploy()) {
+                    logDeployRefusalOnce(playerId, decision);
+                    continue;
+                }
                 if (deployed >= limit) {
                     break;
                 }
-                FleetMemberAPI member = candidates.get(memberId);
+                FleetMemberAPI member = candidates.get(decision.memberId());
                 if (member == null) {
-                    continue;
-                }
-                // Never spawn the same member twice in one battle, even if the engine cannot name
-                // the hull back to us on the next pass.
-                if (present.contains(memberId) || deployedMirrorMemberIds.contains(memberId)
-                        || skippedMirrorMemberIds.contains(memberId)) {
                     continue;
                 }
                 float spawnX = (deployed - 2) * 320f;
@@ -900,7 +997,7 @@ public final class CoopBattleBridge {
                     } catch (RuntimeException | LinkageError ignored) {
                         // ally-ness is cosmetic here; the ship is in the sim either way
                     }
-                    markDeployed(memberIdOf(member));
+                    deployGuard.noteSpawned(ownerKey, decision);
                     deployed++;
                 }
             }
@@ -919,13 +1016,14 @@ public final class CoopBattleBridge {
         if (effectiveScope == CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY) {
             String chosenId = selected.get(0);
             boolean chosenSettled = present.contains(chosenId)
-                    || deployedMirrorMemberIds.contains(chosenId)
-                    || skippedMirrorMemberIds.contains(chosenId);
+                    || deployGuard.hasSpawned(chosenId)
+                    || deployGuard.isSkipped(chosenId);
             if (chosenSettled) {
                 int heldBack = 0;
                 for (String eligibleId : CoopAllyDeployFilter.selectForDeploy(
                         roster, effectiveMode, CoopAllyDeployFilter.ShipScope.WHOLE_FLEET, "")) {
-                    if (!eligibleId.equals(chosenId) && markSkipped(eligibleId)) {
+                    if (!eligibleId.equals(chosenId)
+                            && deployGuard.noteSkipped(ownerKey, roster, eligibleId)) {
                         heldBack++;
                     }
                 }
@@ -951,34 +1049,30 @@ public final class CoopBattleBridge {
         return playerId == null || playerId.isBlank() ? "the partner" : "player=" + playerId;
     }
 
-    /** Remembers one spawned member id, copy-on-write so the set is never mutated in place. */
-    private static void markDeployed(String memberId) {
-        if (memberId == null || memberId.isBlank()) {
+    /**
+     * One INFO line per hull this battle refuses to deploy twice, and only once per hull: the
+     * deploy loop runs every second while anything looks missing, so an unlatched report would be a
+     * log storm. The shape is fixed for grep:
+     * {@code duplicate deploy refused member=… hull=… owner=… reason=…}.
+     */
+    private static void logDeployRefusalOnce(String playerId, CoopMirrorDeployGuard.Decision decision) {
+        if (decision == null) {
             return;
         }
-        java.util.Set<String> next = new LinkedHashSet<>(deployedMirrorMemberIds);
-        if (next.add(memberId)) {
-            deployedMirrorMemberIds = java.util.Collections.unmodifiableSet(next);
+        String key = cleanPlayerId(playerId) + "|" + decision.memberId() + "|"
+                + decision.refusal().logName();
+        java.util.Set<String> next = new LinkedHashSet<>(reportedDeployRefusals);
+        if (!next.add(key)) {
+            return;
         }
-    }
-
-    /**
-     * Remembers one mirror hull this battle is leaving in the campaign, copy-on-write like
-     * {@link #markDeployed(String)}.
-     *
-     * @return true when the hull was not latched before, i.e. this call is what put it out of the
-     *         deploy loop - the caller counts those to log the filter result exactly once per hull
-     */
-    private static boolean markSkipped(String memberId) {
-        if (memberId == null || memberId.isBlank()) {
-            return false;
-        }
-        java.util.Set<String> next = new LinkedHashSet<>(skippedMirrorMemberIds);
-        if (!next.add(memberId)) {
-            return false;
-        }
-        skippedMirrorMemberIds = java.util.Collections.unmodifiableSet(next);
-        return true;
+        reportedDeployRefusals = java.util.Collections.unmodifiableSet(next);
+        String ownerKey = cleanPlayerId(playerId);
+        CoopLog.info(CoopBattleBridge.class, "Coop live combat: duplicate deploy refused member="
+                + decision.memberId()
+                + " hull=" + (decision.hullId().isEmpty() ? "<unknown>" : decision.hullId())
+                + " owner=" + (ownerKey.isEmpty() ? "<1:1>" : ownerKey)
+                + " reason=" + decision.refusal().logName()
+                + " held=" + deployGuard.heldCount(ownerKey, decision.hullId()));
     }
 
     private static void collectReserveMembers(CombatEngineAPI engine, java.util.Set<String> wanted,
