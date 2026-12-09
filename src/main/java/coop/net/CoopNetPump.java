@@ -5453,6 +5453,10 @@ public class CoopNetPump implements EveryFrameScript {
 
     private boolean connectMenuKeyWasDown;
     private boolean dialogRejoinKeyWasDown;
+    /** R13: an explicit request is the only way the partner's dialog mirror may open. */
+    private boolean dialogSpectatorExplicit;
+    /** R13: the local player opened the trade window himself; a remote offer alone does not. */
+    private boolean tradeDialogConsented;
     /** R6.4: F9's edge state, and the once-per-session line that teaches the key. */
     private boolean partnerFleetKeyWasDown;
     private boolean partnerFleetHotkeyHintPosted;
@@ -9436,7 +9440,8 @@ public class CoopNetPump implements EveryFrameScript {
             // manual (KEY) kind; the bridge lever has always been exempt, as it was as a screen.
             boolean gated = source == CoopMessages.PauseSource.KEY && !pauseCoordinator.allowGuestPause();
             applied = !gated && pauseCoordinator.applyClusterPauseIntent(
-                    message.senderId(), paused, intentSeq, clusterKey);
+                    message.senderId(), paused, intentSeq, clusterKey,
+                    source == CoopMessages.PauseSource.KEY);
         } else {
             applied = source == CoopMessages.PauseSource.SCREEN
                     ? pauseCoordinator.applyGuestScreenPauseIntent(
@@ -13441,7 +13446,12 @@ public class CoopNetPump implements EveryFrameScript {
                     nativeWatchDialog = null;
                     openNative.close();
                 }
-                openTradeDialog(activeTradeSession, localId, remoteId);
+                // R13 (first live run): a partner's trade frame no longer throws the trade window
+                // onto this screen. It is a feed line ("предлагает обмен") until the local player
+                // opens it himself through the overlay/F-hotkey, which sets tradeDialogConsented.
+                if (tradeDialogConsented || tradeDialogs.isRequested()) {
+                    openTradeDialog(activeTradeSession, localId, remoteId);
+                }
             } else if (st == coop.trade.CoopTradeSession.State.COMMITTED && !tradeDialogs.isShown()) {
                 tradeDialogs.close();
                 coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
@@ -18736,6 +18746,8 @@ public class CoopNetPump implements EveryFrameScript {
         if (dialogSpectatorDialogs.isRequested()) {
             dialogSpectatorDialogs.close();
         }
+        // R13: this side asked for the trade, so the dialog may open here from now on.
+        tradeDialogConsented = true;
         openTradeDialog(activeTradeSession, localId, partnerId);
     }
 
@@ -18766,6 +18778,8 @@ public class CoopNetPump implements EveryFrameScript {
                 retiredTradeSessions.remove(0);
             }
         }
+        // R13: a finished trade takes the consent with it - the next offer is a feed line again.
+        tradeDialogConsented = false;
         tradeDialogs.close();
     }
 
@@ -19739,7 +19753,12 @@ public class CoopNetPump implements EveryFrameScript {
         if (!isGameplaySessionActive() || !service.isConnected() || reconnect.active()) {
             return false;
         }
-        return dialogSpectatorState.requestReopenDismissed();
+        boolean requested = dialogSpectatorState.requestReopenDismissed();
+        if (requested) {
+            // R13: opt in for exactly one mirror; the tick clears this after it opens one.
+            dialogSpectatorExplicit = true;
+        }
+        return requested;
     }
 
     private String currentLocalStarSystemId() {
@@ -19774,6 +19793,7 @@ public class CoopNetPump implements EveryFrameScript {
         }
         nativeWatchFallbackNotedFor = "";
         nativeWatchRefusedDialog = "";
+        dialogSpectatorExplicit = false;
     }
 
     private boolean dialogSpectatorMayRequest() {
@@ -19981,7 +20001,12 @@ public class CoopNetPump implements EveryFrameScript {
             }
 
             // 2. Spectator auto-pull (ONLY when both players are inside the exact same star system).
-            boolean canSpectateHere = dialogSpectatorState.shouldAutoOpenSpectator(localSystemId);
+            // R13 (first live run): the mirror never opens by itself. `shouldAutoOpenSpectator`
+            // used to pull the partner's dock/refit window onto this screen the moment he opened it,
+            // which read as "his station opened for me" - and paused me for a dialog I never asked
+            // for. Only an explicit request (F6 or the overlay's "Partner dialog") opts in.
+            boolean canSpectateHere = dialogSpectatorExplicit
+                    && dialogSpectatorState.shouldAutoOpenSpectator(localSystemId);
             if (dialogSpectatorDialogs.isRequested()) {
                 if (!dialogSpectatorMayRequest() || !canSpectateHere) {
                     dialogSpectatorDialogs.close();
@@ -20003,6 +20028,7 @@ public class CoopNetPump implements EveryFrameScript {
                         dialogSpectatorDialogs::close);
                 dialogSpectatorDialogs.request(plugin);
                 dialogSpectatorDialogs.tick();
+                dialogSpectatorExplicit = false;
             }
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopNetPump.class, "Coop dialog spectator tick failed", ex);

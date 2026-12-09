@@ -160,8 +160,10 @@ public final class CoopDialogSpectatorBridge {
      * ({@link CoreUITabId#FLEET} / {@link CoreUITabId#REFIT}) when no interaction dialog is open.
      */
     public static CapturedDialog capture(InteractionDialogAPI dialog, CoreUITabId activeCoreTab) {
-        boolean standaloneFleetView = (activeCoreTab == CoreUITabId.FLEET || activeCoreTab == CoreUITabId.REFIT);
-        if (dialog == null && !standaloneFleetView) {
+        // R13 (first live run): a core tab is a LOCAL view - fleet, refit and cargo are the player's
+        // own ships and fit, and they never leave this machine. Only a real interaction dialog with a
+        // world target is a thing the partner may be shown, and only on request.
+        if (dialog == null) {
             return null;
         }
         ensureHandles();
@@ -199,8 +201,7 @@ public final class CoopDialogSpectatorBridge {
                 } catch (Throwable ignored) {
                 }
             }
-            if (coreUI != null || coreTab == CoreUITabId.CARGO
-                    || coreTab == CoreUITabId.FLEET || coreTab == CoreUITabId.REFIT) {
+            if (coreUI != null) {
                 return captureCoreView(dialog, market, targetName, coreUI, coreTab, mouseX, mouseY, screenW, screenH);
             }
             if (dialog == null) {

@@ -780,4 +780,38 @@ class CoopSharedPauseCoordinatorTest {
         assertFalse(coordinator.effectivePaused(),
                 "a guest the session dropped cannot keep the world frozen");
     }
+
+    /**
+     * R13, first live bug: the guest's once-a-second screen heartbeat is a level meaning "no screen".
+     * It used to clear the guest's own explicit press about a second after it was applied, so the
+     * host saw a pause that vanished by itself. The heartbeat may only clear its own kind.
+     */
+    @Test
+    void aScreenHeartbeatDoesNotClearAnExplicitPress() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.setLocalClusterKey("place:corvus");
+
+        assertTrue(coordinator.applyClusterPauseIntent("guest-a", true, 1L, "place:corvus", true));
+        assertTrue(coordinator.pausedForCluster("place:corvus"));
+
+        // The heartbeat arrives a second later saying "I have no screen open". It must not lift it.
+        assertTrue(coordinator.applyClusterPauseIntent("guest-a", false, 2L, "place:corvus", false));
+        assertTrue(coordinator.pausedForCluster("place:corvus"));
+
+        // Only the press itself lifts it.
+        assertTrue(coordinator.applyClusterPauseIntent("guest-a", false, 3L, "place:corvus", true));
+        assertFalse(coordinator.pausedForCluster("place:corvus"));
+    }
+
+    /** The heartbeat still clears an intent of its own kind, so the bridge lever keeps working. */
+    @Test
+    void aScreenHeartbeatStillClearsItsOwnLevel() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.setLocalClusterKey("place:corvus");
+
+        assertTrue(coordinator.applyClusterPauseIntent("guest-a", true, 1L, "place:corvus", false));
+        assertTrue(coordinator.pausedForCluster("place:corvus"));
+        assertTrue(coordinator.applyClusterPauseIntent("guest-a", false, 2L, "place:corvus", false));
+        assertFalse(coordinator.pausedForCluster("place:corvus"));
+    }
 }

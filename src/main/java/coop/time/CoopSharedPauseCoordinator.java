@@ -1,7 +1,9 @@
 package coop.time;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Shared pause and fast-forward coordinator (Phases 11, 25, 27).
@@ -84,6 +86,13 @@ public final class CoopSharedPauseCoordinator {
     /** Per-sender explicit cluster pause intents, and the cluster each one was cast in. */
     private final Map<String, Boolean> clusterPauseIntents = new HashMap<>();
     private final Map<String, String> clusterPauseOrigins = new HashMap<>();
+    /**
+     * Senders whose cluster intent came from an <b>explicit press</b>, not from the once-a-second
+     * screen heartbeat. The heartbeat is a level that means "no screen", so it must never clear a
+     * press from the same sender - that was the first live-test bug of R13 (a guest's pause vanished
+     * within a second of being applied).
+     */
+    private final Set<String> clusterExplicitSenders = new HashSet<>();
     /** Who this coordinator speaks for, when that is known; only used to find "my own" latch. */
     private String localPlayerId;
     /**
@@ -313,6 +322,7 @@ public final class CoopSharedPauseCoordinator {
         guestScreenPlaces.remove(key);
         clusterPauseIntents.remove(key);
         clusterPauseOrigins.remove(key);
+        clusterExplicitSenders.remove(key);
         appliedGuestSeqs.remove(key);
     }
 
@@ -363,6 +373,7 @@ public final class CoopSharedPauseCoordinator {
         }
         clusterPauseIntents.keySet().removeIf(sender -> !normalized.equals(clusterPauseOrigins.get(sender)));
         clusterPauseOrigins.values().removeIf(origin -> !normalized.equals(origin));
+        clusterExplicitSenders.removeIf(sender -> !clusterPauseIntents.containsKey(sender));
         localClusterPauseLatch = false;
     }
 
@@ -400,13 +411,23 @@ public final class CoopSharedPauseCoordinator {
      */
     public synchronized boolean applyClusterPauseIntent(String senderId, boolean paused, long seq,
                                                         String clusterKey) {
-        if (clusterKey == null) {
+        return applyClusterPauseIntent(senderId, paused, seq, clusterKey, false);
+    }
+
+    /**
+     * The same intent, saying <b>where the pause came from</b>.
+     *
+     * <p>{@code explicit == true} is a press: it creates an intent that only another press can
+     * clear. {@code false} is the once-a-second screen heartbeat, a level that means "no screen right
+     * now" - it may clear an intent of its own kind, and must never clear a press, or the guest's
+     * pause disappears about a second after it was applied (the first live bug of R13).
+     */
+    public synchronized boolean applyClusterPauseIntent(String senderId, boolean paused, long seq,
+                                                        String clusterKey, boolean explicit) {
+        if (clusterKey == null || clusterKey.trim().isEmpty()) {
             return applyGuestScreenPauseIntent(senderId, paused, seq);
         }
         String origin = clusterKey.trim();
-        if (origin.isEmpty()) {
-            return applyGuestScreenPauseIntent(senderId, paused, seq);
-        }
         if (localClusterKey != null && !localClusterKey.equals(origin)) {
             return false;
         }
@@ -418,9 +439,13 @@ public final class CoopSharedPauseCoordinator {
         if (paused) {
             clusterPauseIntents.put(key, Boolean.TRUE);
             clusterPauseOrigins.put(key, origin);
-        } else {
+            if (explicit) {
+                clusterExplicitSenders.add(key);
+            }
+        } else if (explicit || !clusterExplicitSenders.contains(key)) {
             clusterPauseIntents.remove(key);
             clusterPauseOrigins.remove(key);
+            clusterExplicitSenders.remove(key);
         }
         return true;
     }
@@ -507,6 +532,7 @@ public final class CoopSharedPauseCoordinator {
         String key = normalizeSender(playerId);
         boolean hadIntent = clusterPauseIntents.remove(key) != null;
         clusterPauseOrigins.remove(key);
+        clusterExplicitSenders.remove(key);
         // A mixed-version peer may still be holding the old screen term; releasing the player must
         // release that too, or the departure fixes nothing on a link that still speaks R12.
         boolean hadScreen = guestScreenPauseIntents.containsKey(key);
@@ -563,6 +589,7 @@ public final class CoopSharedPauseCoordinator {
     public synchronized void forceClearClusterPauseIntents() {
         clusterPauseIntents.clear();
         clusterPauseOrigins.clear();
+        clusterExplicitSenders.clear();
     }
 
     /**
