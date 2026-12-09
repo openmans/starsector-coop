@@ -2,9 +2,11 @@ package coop.fleet;
 
 import com.fs.starfarer.api.campaign.BattleAPI;
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
+import com.fs.starfarer.api.campaign.rules.MemoryAPI;
 import com.fs.starfarer.api.fleet.FleetMemberAPI;
 import coop.combat.CoopAllyBattleJoin;
 import coop.combat.CoopAllyBattleOutcome;
+import coop.combat.CoopEngagementConsent;
 import coop.util.CoopLog;
 
 import java.util.ArrayDeque;
@@ -37,6 +39,12 @@ import java.util.Set;
  *
  * <p>Nothing here may abort a frame: every engine read is wrapped, and a read that fails leaves the
  * tracker in the state it was in rather than half a record.
+ *
+ * <p><b>Consent (R13 live defect, 0.6.5).</b> A mirror battle is only the owner's fight when the
+ * owner decided it. The fleet carries {@link CoopMirrorTags#ENGAGEMENT_CONSENT_FLAG}, written when the
+ * owner accepted an ally join and cleared when the battle ends; with no stamp the tracker reports
+ * nothing at all — no join, no freeze, no result — so a fight that vanilla resolves between two AI
+ * fleets can never cost a fleet whose owner never chose it. See {@link CoopEngagementConsent}.
  */
 final class CoopAllyBattleTracker {
 
@@ -56,6 +64,8 @@ final class CoopAllyBattleTracker {
     private List<String> preBattleRecoverableIds = List.of();
     private CoopAllyBattleJoin pendingJoin;
     private final Deque<CoopAllyBattleOutcome> pendingOutcomes = new ArrayDeque<>();
+    /** The battle this tracker has already reported as held for the owner's decision (log once). */
+    private Object heldBattle;
 
     /**
      * Polls the mirror's battle. Idempotent and safe to call more than once per frame: it acts only
@@ -81,11 +91,32 @@ final class CoopAllyBattleTracker {
             if (observedBattle != null) {
                 noteBattleEnded(mirror, ownerPlayerId, senderIdsByEngineId);
             }
+            heldBattle = null;
+            clearConsent(mirror);
             return;
         }
         if (battle == observedBattle) {
             return;
         }
+        // R13 live defect: an engagement the owner never decided on is not the owner's fight. The
+        // mirror carries a per-battle consent stamp written only by an explicit decision (the ally
+        // join the owner accepted); a standing toggle is not one. Reading a join or a result out of
+        // an undecided battle is how a fight resolved itself and cost a fleet whose owner was not
+        // even looking, so the tracker reports nothing at all and leaves the fleet to its owner's
+        // snapshots while CoopNpcThreatWatcher holds it in the battle.
+        if (CoopEngagementConsent.holdsFleetsEngaged(consent(mirror))) {
+            if (observedBattle != null) {
+                noteBattleEnded(mirror, ownerPlayerId, senderIdsByEngineId);
+            }
+            if (heldBattle != battle) {
+                heldBattle = battle;
+                CoopLog.info(CoopAllyBattleTracker.class, "Coop held an ally mirror engagement owner="
+                        + ownerPlayerId + " enemy='" + enemySummary(mirror, battle) + "': the owner"
+                        + " has not decided this fight, so no join and no result leave this side");
+            }
+            return;
+        }
+        heldBattle = null;
         if (observedBattle != null) {
             // A new battle object before this poll ever saw the old one go null: the engine can chain
             // an encounter straight into the next (a pursuit that catches its target, a second fleet
@@ -130,6 +161,35 @@ final class CoopAllyBattleTracker {
         preBattleRecoverableIds = List.of();
         pendingJoin = null;
         pendingOutcomes.clear();
+        heldBattle = null;
+    }
+
+    /**
+     * The owner's decision about the engagement this mirror is in, read off the fleet's per-battle
+     * consent stamp. Anything unreadable is {@link CoopEngagementConsent.Choice#PENDING} — held, never
+     * simulated — because the failure mode of guessing "consented" is a fight resolved behind the
+     * owner's back with their ships in it.
+     */
+    private static CoopEngagementConsent.Choice consent(CampaignFleetAPI mirror) {
+        try {
+            MemoryAPI memory = mirror.getMemoryWithoutUpdate();
+            return CoopEngagementConsent.observed(memory != null
+                    && memory.getBoolean(CoopMirrorTags.ENGAGEMENT_CONSENT_FLAG));
+        } catch (RuntimeException | LinkageError ignored) {
+            return CoopEngagementConsent.Choice.PENDING;
+        }
+    }
+
+    /** Consent is one battle long: the next engagement starts undecided again. */
+    private static void clearConsent(CampaignFleetAPI mirror) {
+        try {
+            MemoryAPI memory = mirror.getMemoryWithoutUpdate();
+            if (memory != null && memory.contains(CoopMirrorTags.ENGAGEMENT_CONSENT_FLAG)) {
+                memory.unset(CoopMirrorTags.ENGAGEMENT_CONSENT_FLAG);
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // A mirror that cannot answer for its memory cannot be holding a stale stamp either.
+        }
     }
 
     private void noteBattleJoined(CampaignFleetAPI mirror, BattleAPI battle, String ownerPlayerId,

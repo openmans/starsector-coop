@@ -121,12 +121,26 @@ class CoopAllyResyncBackstopTest {
                     case "equals" -> proxy == args[0];
                     default -> defaultValue(method.getReturnType());
                 });
+        // A consented fight: this suite is about the roster latch after a result the owner accepted.
+        com.fs.starfarer.api.campaign.rules.MemoryAPI memory =
+                (com.fs.starfarer.api.campaign.rules.MemoryAPI) Proxy.newProxyInstance(
+                com.fs.starfarer.api.campaign.rules.MemoryAPI.class.getClassLoader(),
+                new Class<?>[] {com.fs.starfarer.api.campaign.rules.MemoryAPI.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getBoolean", "contains" -> args != null
+                            && CoopMirrorTags.ENGAGEMENT_CONSENT_FLAG.equals(args[0]);
+                    case "toString" -> "Memory";
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == args[0];
+                    default -> defaultValue(method.getReturnType());
+                });
         return (CampaignFleetAPI) Proxy.newProxyInstance(
                 CampaignFleetAPI.class.getClassLoader(),
                 new Class<?>[] {CampaignFleetAPI.class},
                 (proxy, method, args) -> switch (method.getName()) {
                     case "getBattle" -> battle.get();
                     case "getFleetData" -> data;
+                    case "getMemoryWithoutUpdate" -> memory;
                     case "toString" -> "Mirror";
                     case "hashCode" -> System.identityHashCode(proxy);
                     case "equals" -> proxy == args[0];
