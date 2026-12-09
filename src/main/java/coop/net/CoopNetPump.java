@@ -8843,7 +8843,12 @@ public class CoopNetPump implements EveryFrameScript {
                 // it. The clock is put back by setPaused(effectivePaused) below, which is still the
                 // only writer.
                 boolean combatEdge = observed && pauseCoordinator.eitherInCombat();
-                if (!combatEdge) {
+                // R13 live test: a pause vanilla creates for OUR OWN interaction dialog (trade, dock,
+                // options) is local by definition - it must not freeze the partner. Only an explicit
+                // press is shared news.
+                boolean ownDialogEdge = observed && isBlockingDialogOrMenuOpen(
+                        Global.getSector() == null ? null : Global.getSector().getCampaignUI());
+                if (!combatEdge && !ownDialogEdge) {
                     pauseCoordinator.setHostPauseIntent(observed);
                 }
             }
@@ -9439,9 +9444,16 @@ public class CoopNetPump implements EveryFrameScript {
             // explicit press, and the heartbeat that repeats either. allowGuestPause still gates the
             // manual (KEY) kind; the bridge lever has always been exempt, as it was as a screen.
             boolean gated = source == CoopMessages.PauseSource.KEY && !pauseCoordinator.allowGuestPause();
-            applied = !gated && pauseCoordinator.applyClusterPauseIntent(
-                    message.senderId(), paused, intentSeq, clusterKey,
-                    source == CoopMessages.PauseSource.KEY);
+            boolean explicit = source == CoopMessages.PauseSource.KEY;
+            if (explicit && !paused) {
+                // R13 live test: "паузу должен снять любой". A press while the world is paused is a
+                // release of whatever is holding it, including the host's own intent.
+                pauseCoordinator.forceReleaseAllPauses();
+                applied = true;
+            } else {
+                applied = !gated && pauseCoordinator.applyClusterPauseIntent(
+                        message.senderId(), paused, intentSeq, clusterKey, explicit);
+            }
         } else {
             applied = source == CoopMessages.PauseSource.SCREEN
                     ? pauseCoordinator.applyGuestScreenPauseIntent(
@@ -13446,12 +13458,11 @@ public class CoopNetPump implements EveryFrameScript {
                     nativeWatchDialog = null;
                     openNative.close();
                 }
-                // R13 (first live run): a partner's trade frame no longer throws the trade window
-                // onto this screen. It is a feed line ("предлагает обмен") until the local player
-                // opens it himself through the overlay/F-hotkey, which sets tradeDialogConsented.
-                if (tradeDialogConsented || tradeDialogs.isRequested()) {
-                    openTradeDialog(activeTradeSession, localId, remoteId);
-                }
+                // R13 (second live run): a two-sided trade needs the window on both sides - the
+                // partner has to see the offer to answer it. What must NOT happen is the world
+                // freezing for the other player, and that is now handled where the pause is
+                // computed: our own dialog pause stays local.
+                openTradeDialog(activeTradeSession, localId, remoteId);
             } else if (st == coop.trade.CoopTradeSession.State.COMMITTED && !tradeDialogs.isShown()) {
                 tradeDialogs.close();
                 coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(

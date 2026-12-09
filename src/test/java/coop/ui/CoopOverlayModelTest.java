@@ -68,16 +68,19 @@ class CoopOverlayModelTest {
     // ---- geometry ------------------------------------------------------------------------------
 
     @Test
-    void theBottomButtonsStayBelowTheStatusRowsAtEveryResolution() {
+    void thePanelIsAnchoredToTheTopAndClearsTheStatusRowsAtEveryResolution() {
         for (float[] screen : SCREENS) {
             CoopOverlayModel.Layout layout = CoopOverlayModel.layoutFor(screen[0], screen[1]);
-            // The status rows start at y = 60 and grow UP, so anything on the footer must be <= 60.
-            assertTrue(layout.primary().top() <= CoopOverlayModel.STATUS_ROWS_Y + 0.01f,
-                    "primary top " + layout.primary().top() + " crosses the status rows at "
-                            + screen[0] + "x" + screen[1]);
-            assertTrue(layout.hint().top() <= CoopOverlayModel.STATUS_ROWS_Y + 0.01f,
-                    "footer hint crosses the status rows at " + screen[0] + "x" + screen[1]);
-            assertTrue(layout.primary().y() >= 0f, "the primary must stay on screen");
+            String at = " at " + screen[0] + "x" + screen[1];
+            // R13 live test: the panel used to sit on the bottom edge and covered the fleet status
+            // rows and the PING button. It is anchored to the top now, and its lower edge stays
+            // clear of the status strip (which starts at y = 60 and grows up).
+            assertTrue(layout.panel().y() >= CoopOverlayModel.STATUS_ROWS_Y + 0.01f,
+                    "panel bottom " + layout.panel().y() + " reaches the status rows" + at);
+            assertTrue(layout.panel().top() <= screen[1] + 0.01f, "panel must stay on screen" + at);
+            assertTrue(layout.panel().top() >= screen[1] * 0.5f,
+                    "the panel belongs in the upper half" + at);
+            assertTrue(layout.primary().y() >= 0f, "the primary must stay on screen" + at);
         }
     }
 
@@ -138,8 +141,13 @@ class CoopOverlayModelTest {
         assertTrue(layout.visibleListRows() < CoopOverlayModel.MAX_LIST_ROWS,
                 "a 400 px screen cannot hold seven rows");
         assertTrue(layout.visibleListRows() > 0, "but it must hold some");
-        assertTrue(layout.primary().top() <= CoopOverlayModel.STATUS_ROWS_Y + 0.01f,
-                "the footer is anchored, so shrinking never moves a button into the status strip");
+        // The panel is top-anchored since R13, so the footer rides inside it - what must never
+        // happen is the panel (footer included) reaching down into the campaign status strip.
+        assertTrue(layout.primary().y() >= CoopOverlayModel.STATUS_ROWS_Y, "");
+        assertTrue(layout.primary().top() <= layout.panel().top(),
+                "the footer stays inside the panel");
+        assertTrue(layout.panel().y() >= CoopOverlayModel.STATUS_ROWS_Y - 0.01f,
+                "shrinking never pushes the panel into the status strip");
     }
 
     // ---- hit testing ---------------------------------------------------------------------------
@@ -436,7 +444,7 @@ class CoopOverlayModelTest {
     void thePanelHugsTheActiveTabsRowsInsteadOfReservingEverySlot() {
         CoopOverlayModel model = openModel();
         model.layout(1920f, 1080f);
-        float defaultTop = model.layout().panel().top();
+        float defaultBottom = model.layout().panel().y();
 
         assertEquals(model.listRows(CoopOverlayModel.Tab.PARTNER).size(),
                 model.layout().visibleListRows(),
@@ -451,9 +459,11 @@ class CoopOverlayModelTest {
         model.setRows(CoopOverlayModel.Tab.PARTNER, longer);
 
         assertEquals(5, model.layout().visibleListRows(), "a live list grows the panel");
-        assertTrue(model.layout().panel().top() > defaultTop, "and the panel gets taller, not denser");
-        assertTrue(model.layout().primary().top() <= CoopOverlayModel.STATUS_ROWS_Y + 0.01f,
-                "growth goes upward from the fixed footer, never down into the status strip");
+        // Anchored to the top: the panel grows DOWNWARD, so its bottom edge is what moves.
+        assertTrue(model.layout().panel().y() < defaultBottom,
+                "and the panel gets taller, not denser");
+        assertTrue(model.layout().panel().y() >= CoopOverlayModel.STATUS_ROWS_Y + 0.01f,
+                "growth stops above the status strip, never inside it");
     }
 
     @Test

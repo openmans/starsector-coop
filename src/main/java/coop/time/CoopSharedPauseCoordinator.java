@@ -144,8 +144,8 @@ public final class CoopSharedPauseCoordinator {
      */
     public synchronized void onHostPauseKey() {
         if (observedPaused) {
-            hostPauseIntent = false;
-            guestKeyPauseIntents.clear();
+            // R13: a release is a release - it lifts the guest's hold too, not only the host's.
+            forceReleaseAllPauses();
         } else {
             hostPauseIntent = true;
         }
@@ -153,6 +153,29 @@ public final class CoopSharedPauseCoordinator {
 
     public synchronized boolean hostPauseIntent() {
         return hostPauseIntent;
+    }
+
+    /**
+     * R13 live test: "паузу должен снять любой, принудительно".
+     *
+     * <p>Clears every pause this coordinator holds: the host's own intent, every guest's manual and
+     * screen intent, every cluster intent and its latch. Seq watermarks are kept on purpose, so a
+     * frame already in flight from before the release cannot resurrect what was just dropped.
+     *
+     * <p>Called when a player presses pause while the world is already paused - a release wins over
+     * any hold, including one owned by the other side.
+     */
+    public synchronized void forceReleaseAllPauses() {
+        hostPauseIntent = false;
+        guestKeyPauseIntents.clear();
+        guestScreenPauseIntents.clear();
+        guestScreenReasons.clear();
+        guestScreenTargets.clear();
+        guestScreenPlaces.clear();
+        clusterPauseIntents.clear();
+        clusterPauseOrigins.clear();
+        clusterExplicitSenders.clear();
+        localClusterPauseLatch = false;
     }
 
     /** Single-guest compatibility overload. */

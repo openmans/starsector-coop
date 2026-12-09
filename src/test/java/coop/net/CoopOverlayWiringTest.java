@@ -105,10 +105,15 @@ class CoopOverlayWiringTest {
         InputEvent f4 = keyEvent(CoopOverlayHud.TOGGLE_KEY);
         InputEvent esc = keyEvent(Keyboard.KEY_ESCAPE);
         InputEvent worldKey = keyEvent(Keyboard.KEY_A);
-        // The panel is laid out at 1920x1080 by the model's constructor; its centre is not the world.
-        InputEvent panelClick = mouseClick(960, 40);
+        // The panel is laid out at 1920x1080 by the model's constructor and anchored to the TOP
+        // since R13, so the fixture reads the live panel instead of assuming a bottom-edge point.
+        coop.ui.CoopOverlayModel.Layout layout = CoopOverlayHud.model().layout();
+        int panelX = Math.round(layout.panel().x() + layout.panel().w() * 0.5f);
+        int panelY = Math.round(layout.panel().y() + layout.panel().h() * 0.5f);
+        InputEvent panelClick = mouseClick(panelX, panelY);
         InputEvent worldClick = mouseClick(100, 100);
-        assertTrue(CoopOverlayHud.model().isPointOnPanel(960f, 40f), "fixture: that point is on the panel");
+        assertTrue(CoopOverlayHud.model().isPointOnPanel(panelX, panelY),
+                "fixture: that point is on the panel");
 
         blocker.processCampaignInputPreCore(List.of(f4.proxy(), esc.proxy(), worldKey.proxy(),
                 panelClick.proxy(), worldClick.proxy()));

@@ -51,6 +51,8 @@ public final class CoopOverlayModel {
     public static final float SCREEN_MARGIN_X = 24f;
     /** Gap from the screen's bottom edge to the panel's bottom edge. */
     public static final float PANEL_BOTTOM = 8f;
+    /** R13 live test: the panel is anchored to the TOP edge, clear of the campaign's bottom strip. */
+    public static final float PANEL_TOP_MARGIN = 8f;
     /** Narrowest the panel may get on a small screen. */
     public static final float PANEL_MIN_WIDTH = 400f;
     /** Widest the panel ever gets: past this the map is more interesting than the list. */
@@ -716,14 +718,19 @@ public final class CoopOverlayModel {
 
         float aboveRows = PAD + TITLE_H + GAP_TITLE_TABS + TAB_H + GAP_TABS_ROWS
                 + GAP_ROWS_FOOTER + PRIMARY_H + PAD;
-        float roomForRows = Math.max(0f, screenHeight - PANEL_BOTTOM - aboveRows);
+        // Room is measured from the TOP margin down to just above the campaign's status strip: the
+        // panel is anchored up there now, and a short screen must lose row slots, not overlap the HUD.
+        float roomForRows = Math.max(0f, screenHeight - (STATUS_ROWS_Y + PANEL_TOP_MARGIN) - aboveRows);
         int wanted = Math.max(0, Math.min(MAX_LIST_ROWS, wantedListRows));
         int slots = (int) Math.floor((roomForRows + ROW_GAP) / (ROW_H + ROW_GAP));
         slots = Math.max(0, Math.min(wanted, slots));
         float rowsHeight = slots == 0 ? 0f : slots * ROW_H + (slots - 1) * ROW_GAP;
 
         float height = aboveRows + rowsHeight;
-        float panelY = PANEL_BOTTOM;
+        // R13 live test: the panel sat at the BOTTOM and covered the fleet status rows and the ping
+        // button. It is anchored to the TOP of the screen now, so the campaign's own bottom strip
+        // stays readable; the clamp keeps a very short screen from pushing it off the edge.
+        float panelY = Math.max(STATUS_ROWS_Y + PANEL_TOP_MARGIN, screenHeight - PANEL_TOP_MARGIN - height);
         float panelTop = panelY + height;
 
         float titleY = panelTop - PAD - TITLE_H;

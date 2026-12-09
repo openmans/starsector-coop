@@ -80,21 +80,25 @@ class CoopSharedPauseCoordinatorTest {
         assertFalse(coordinator.updateGuestScreenLevel(false)); // still closed -> no change
     }
 
+    /**
+     * R13 live test: «паузу должен снять любой, принудительно». A release is a release - it lifts the
+     * other side's hold too, including the bridge's screen-shaped lever, which since R13 is the only
+     * thing still travelling as a screen intent.
+     */
     @Test
-    void hostMayOverrideGuestKeyPauseButNotGuestScreenPause() {
+    void hostReleaseLiftsTheGuestsHoldIncludingTheBridgeLever() {
         CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
         coordinator.applyGuestKeyPauseIntent(true, 1L);
         coordinator.applyGuestScreenPauseIntent(true, 2L);
+        coordinator.applyClusterPauseIntent("guest-a", true, 3L, null, true);
         coordinator.setObservedPaused(true);
 
-        // Host taps pause while paused: clears its own intent + the guest's manual (key) pause...
         coordinator.onHostPauseKey();
 
         assertFalse(coordinator.hostPauseIntent());
         assertFalse(coordinator.guestKeyPauseIntent());
-        // ...but the guest's screen pause survives, so the world stays paused.
-        assertTrue(coordinator.guestScreenPauseIntent());
-        assertTrue(coordinator.effectivePaused());
+        assertFalse(coordinator.guestScreenPauseIntent());
+        assertFalse(coordinator.effectivePaused());
     }
 
     @Test
