@@ -8776,42 +8776,37 @@ public class CoopNetPump implements EveryFrameScript {
         if (!service.isConnected()) {
             return;
         }
-        // Screen pause: a level forwarded only when it changes (open/close of a blocking screen).
+        // R13: a screen is not a pause. An interaction dialog, the in-game menu and every core tab
+        // (trade, fleet, refit, cargo, intel, the campaign map, the coop panel) are local views of a
+        // world that keeps running; the partner's galaxy does not stop because one player is reading
+        // a market. What the old dialog term bought - trading against open-time market state - is
+        // the MARKET_TXN work's problem now, not this predicate's.
+        //
+        // The one client-side lever left is the bridge's explicit press (an agent script or the
+        // sandbox telling a guest without clock authority to hold the world). It still ships an
+        // intent, because "pause" has to mean something when a script asks for it - and it rides the
+        // same SCREEN frame because that is the frame the host's handler understands.
         try {
             SectorAPI sector = Global.getSector();
             CampaignUIAPI ui = sector == null ? null : sector.getCampaignUI();
-            // The coop views the player opens to WATCH or TALK do not pause the shared world: chat is
-            // a chat, and the intel page is a reading screen. Both are interaction dialogs, so they
-            // are subtracted from the menu term rather than added anywhere.
+            boolean anyCoreTab = ui != null && isCoreTabOpen(ui);
+            if (!anyCoreTab) {
+                // Phase 28 M2, the NEXT_SCREEN_TOGGLE boundary: a policy flip that arrived while a
+                // core tab was open takes effect here, before the next open and never underneath
+                // one. The option no longer decides a pause (R13), but the boundary machinery is
+                // still what delivers a flip, so it keeps running unchanged.
+                optionsPolicy.advanceBoundary(coop.config.CoopOptionsRegistry.PAUSE_ON_GUEST_SCREENS);
+            }
+            // The facts are still observed - the input blocker needs them, and the call site should
+            // not have to know that they no longer matter - and the predicate below is the single
+            // place that answers "may this screen stop the world?". R13's answer is no.
             boolean coopViewOpen = chatDialogs.isShown()
                     || CoopIntelPages.visibleNow(System.currentTimeMillis());
             boolean dialogOrMenu = ui != null && isBlockingDialogOrMenuOpen(ui) && !coopViewOpen;
-            // The campaign map is a core tab but not a pause: vanilla keeps time running behind it,
-            // and a guest glancing at the map should not stop the partner's galaxy.
             boolean coreTab = ui != null && isPauseWorthyCoreTabOpen(ui);
-            boolean anyCoreTab = ui != null && isCoreTabOpen(ui);
-            if (!anyCoreTab) {
-                // Phase 28 M2, the NEXT_SCREEN_TOGGLE boundary. No core tab is open, so a flip that
-                // arrived while one WAS open takes effect now - before the next open, and never
-                // underneath one. This is the whole of "a flip does not yank the pause out from
-                // under a screen the guest already has open".
-                //
-                // Core tabs only, not "nothing at all is open": the core tabs are the only thing
-                // this key governs. Waiting for an interaction dialog to close as well would park
-                // the boundary behind a docked-station conversation that can run for minutes, and
-                // that dialog pauses regardless of the option - so crossing the boundary underneath
-                // it changes nothing the player can see.
-                optionsPolicy.advanceBoundary(coop.config.CoopOptionsRegistry.PAUSE_ON_GUEST_SCREENS);
-            }
-            // The two hardwired intents are not negotiable: an interaction dialog pauses because the
-            // Phase 12 market model trades against open-time state (correctness, not comfort), and
-            // the in-game menu pauses because the player has left the game. Only the core tabs -
-            // map/fleet/character/refit/cargo/intel, all local-only views - are behind the policy.
-            // The bridge lever rides the same level as a screen (Phase 30). Without it the verb only
-            // flipped the coordinator's latch and this line recomputed it from the real UI on the
-            // very next frame, so a scripted "pause" on the guest was a no-op that reported success.
-            boolean screenOpen = bridgePauseIntent || dialogOrMenu || (coreTab && optionsPolicy.appliedBool(
-                    coop.config.CoopOptionsRegistry.PAUSE_ON_GUEST_SCREENS));
+            boolean screenLevel = coop.time.CoopPausePredicate.screenPauses(dialogOrMenu, coreTab,
+                    optionsPolicy.appliedBool(coop.config.CoopOptionsRegistry.PAUSE_ON_GUEST_SCREENS));
+            boolean screenOpen = screenLevel || coop.time.CoopPausePredicate.manualPauses(bridgePauseIntent);
             boolean changed = pauseCoordinator.updateGuestScreenLevel(screenOpen);
             // Phase 31: the level is repeated until the host has it, not only when it flips. One lost
             // "closed" used to leave the host paused forever with nothing on either screen to explain
@@ -8820,7 +8815,11 @@ public class CoopNetPump implements EveryFrameScript {
             // after ten seconds of silence, and this is what keeps a live guest from looking dead.
             long now = clockMillis.getAsLong();
             if (changed || pauseCoordinator.guestScreenIntentDue(now)) {
-                PauseExplanation why = describeGuestPause();
+                // A bridge press is an explicit one: naming a trade screen as its reason would be a
+                // lie about why the world stopped, so it says KEY and carries only the place.
+                PauseExplanation why = screenOpen && !screenLevel
+                        ? new PauseExplanation(CoopMessages.PauseReason.KEY, "", localPausePlace())
+                        : describeGuestPause();
                 pauseCoordinator.markGuestScreenLevelSent(now);
                 sendPauseIntent(CoopMessages.PauseSource.SCREEN, screenOpen, why.reason(), why.target(),
                         why.place());
