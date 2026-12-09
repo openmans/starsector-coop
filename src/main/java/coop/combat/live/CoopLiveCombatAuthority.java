@@ -15,6 +15,8 @@ import com.fs.starfarer.api.combat.ShipSystemAPI;
 import com.fs.starfarer.api.combat.ShipVariantAPI;
 import com.fs.starfarer.api.combat.WeaponAPI;
 import com.fs.starfarer.api.combat.WeaponGroupAPI;
+import com.fs.starfarer.api.combat.MutableShipStatsAPI;
+import com.fs.starfarer.api.combat.MutableStat;
 import com.fs.starfarer.api.fleet.FleetMemberAPI;
 import coop.combat.live.CoopCombatNetCodec.ArmorCell;
 import coop.combat.live.CoopCombatNetCodec.ArmorDelta;
@@ -30,7 +32,9 @@ import coop.combat.live.CoopCombatNetCodec.ProjectileSpawnBatch;
 import coop.combat.live.CoopCombatNetCodec.ShipSpawn;
 import coop.combat.live.CoopCombatNetCodec.ShipStateBatch;
 import coop.combat.live.CoopCombatNetCodec.ShipStateSample;
+import coop.combat.live.CoopCombatNetCodec.ShipTime;
 import coop.combat.live.CoopCombatNetCodec.SlotWeapon;
+import coop.combat.live.CoopCombatNetCodec.TimeFlow;
 import coop.pvp.CoopPvpMatch;
 import coop.pvp.CoopPvpResult;
 import coop.pvp.CoopPvpSetup;
@@ -318,7 +322,7 @@ public final class CoopLiveCombatAuthority {
             // 9. Throttled high-frequency UDP streams
             if (nowMillis >= nextStateAtMillis) {
                 nextStateAtMillis = nowMillis + STATE_INTERVAL_MILLIS;
-                streamShipStates(battleId, allShips, nowMillis);
+                streamShipStates(engine, battleId, allShips, nowMillis);
             }
             if (nowMillis >= nextArmorAtMillis) {
                 nextArmorAtMillis = nowMillis + ARMOR_INTERVAL_MILLIS;
@@ -1801,12 +1805,19 @@ public final class CoopLiveCombatAuthority {
         }
     }
 
-    private void streamShipStates(String battleId, List<ShipAPI> allShips, long nowMillis) {
+    private void streamShipStates(CombatEngineAPI engine, String battleId, List<ShipAPI> allShips,
+                                 long nowMillis) {
         if (allShips == null || allShips.isEmpty()) {
             return;
         }
         stateTickSeq++;
         List<ShipStateSample> samples = new ArrayList<>(allShips.size());
+        // Time flow travels with the same frame: the engine-wide multiplier once, and one entry per
+        // hull whose own clock is not 1.0 (a phase-anchor-like hullmod, a slow-motion system). The
+        // authority's engine is the only source of truth for both - see CoopTimeFlow for why the
+        // client applies a ratio rather than this absolute number.
+        List<ShipTime> shipTimes = new ArrayList<>();
+        float engineMult = safeEngineTimeMult(engine);
         Map<Integer, Integer> engineByOwner = new LinkedHashMap<>();
         Map<Integer, Integer> samplesByOwner = new LinkedHashMap<>();
         int withNetId = 0;
@@ -1822,6 +1833,10 @@ public final class CoopLiveCombatAuthority {
                 continue;
             }
             countOwner(samplesByOwner, safeOwner(ship));
+            float shipTimeMult = safeShipTimeMult(ship);
+            if (CoopTimeFlow.worthSending(shipTimeMult)) {
+                shipTimes.add(new ShipTime(netId, shipTimeMult));
+            }
             Vector2f loc = ship.getLocation();
             Vector2f vel = ship.getVelocity();
             FluxTrackerAPI flux = ship.getFluxTracker();
@@ -1891,7 +1906,8 @@ public final class CoopLiveCombatAuthority {
         }
 
         List<String> chunks = CoopCombatNetCodec.encodeShipStateChunks(
-                battleId, stateTickSeq, samples, CoopCombatNetCodec.DEFAULT_UDP_BODY_LIMIT);
+                battleId, stateTickSeq, samples, CoopCombatNetCodec.DEFAULT_UDP_BODY_LIMIT,
+                new TimeFlow(engineMult, shipTimes));
         for (String chunk : chunks) {
             transport.sendUdp(CoopMessages.Type.COMBAT_STATE, chunk, nowMillis);
         }
@@ -1903,12 +1919,49 @@ public final class CoopLiveCombatAuthority {
                     + allShips.size() + " withNetId=" + withNetId
                     + " byOwner=" + ownerLine(engineByOwner)
                     + " samples=" + samples.size() + " samplesByOwner=" + ownerLine(samplesByOwner)
-                    + " chunks=" + chunks.size() + " tick=" + stateTickSeq);
+                    + " chunks=" + chunks.size() + " tick=" + stateTickSeq
+                    + " engineTime=" + engineMult + " hullTime=" + shipTimes.size());
         }
     }
 
     private static void countOwner(Map<Integer, Integer> counts, int owner) {
         counts.merge(owner, 1, Integer::sum);
+    }
+
+    /**
+     * The battle's own time flow, straight from the authority's engine - the one place that knows
+     * whether a bullet-time effect, the sandbox's scene speed or fast time advance is in force.
+     * A stat that cannot be read is "no modifier", never a failed frame.
+     */
+    private static float safeEngineTimeMult(CombatEngineAPI engine) {
+        if (engine == null) {
+            return 1f;
+        }
+        try {
+            MutableStat stat = engine.getTimeMult();
+            return stat == null ? 1f : CoopTimeFlow.sanitise(stat.getModifiedValue());
+        } catch (RuntimeException | LinkageError ex) {
+            return 1f;
+        }
+    }
+
+    /**
+     * One hull's own clock: {@code MutableShipStatsAPI.getTimeMult()} after every hullmod and system
+     * the authority's engine has applied ({@code PhaseField}-likes, a phased phase cloak, modded
+     * slow-motion systems). Only the authority can answer this - the client's puppet has its own
+     * copies of those effects and would compute its own, different, number.
+     */
+    private static float safeShipTimeMult(ShipAPI ship) {
+        if (ship == null) {
+            return 1f;
+        }
+        try {
+            MutableShipStatsAPI stats = ship.getMutableStats();
+            MutableStat stat = stats == null ? null : stats.getTimeMult();
+            return stat == null ? 1f : CoopTimeFlow.sanitise(stat.getModifiedValue());
+        } catch (RuntimeException | LinkageError ex) {
+            return 1f;
+        }
     }
 
     /** {@code {0=own:12,1=enemy:9}} for the stream line. */

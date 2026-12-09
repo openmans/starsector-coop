@@ -206,10 +206,66 @@ public final class CoopCombatNetCodec {
         }
     }
 
-    public record ShipStateBatch(String battleId, int tickSeq, List<ShipStateSample> ships) {
+    /**
+     * One hull's own time flow: {@code MutableShipStatsAPI.getTimeMult()} as the authority's engine
+     * evaluates it (1.0 for almost every hull; a phase-anchor-like hullmod or a modded slow-motion
+     * system is what puts a value here). See {@link CoopTimeFlow} for how the client turns it into a
+     * stat modifier without counting its own copy of the same hullmod twice.
+     */
+    public record ShipTime(int netId, float mult) {
+    }
+
+    /**
+     * The battle's time flow for one frame: the engine-wide multiplier plus the per-hull ones that
+     * are not {@code 1}. It rides as a <b>trailing, optional</b> group on the {@code COMBAT_STATE}
+     * body - {@code <battleId>|<tickSeq>|<base64>|TF|<engineMult>|<perShipBase64>} - so a frame
+     * written by a pre-time-flow build has no group at all and decodes to a null {@code timeFlow},
+     * which is this codec's way of saying "that peer does not send time flow". The reverse direction
+     * is just as safe: an old decoder reads field 2 (the sample blob) and ignores the rest of the
+     * line, so a new authority streams to an old client unchanged.
+     *
+     * <p>The per-hull group is carried on the <em>first</em> chunk of a tick only. It is
+     * level-triggered state on a {@code ~26 Hz} stream, so losing one chunk costs one frame, while
+     * repeating it on every chunk of a 200-hull battle would spend real bytes of a 1.2 KB datagram
+     * budget on the same handful of numbers.
+     */
+    public record TimeFlow(float engineMult, List<ShipTime> ships) {
+        public TimeFlow {
+            engineMult = CoopTimeFlow.sanitise(engineMult);
+            ships = ships == null ? List.of() : List.copyOf(ships);
+        }
+
+        /** The value streamed for {@code netId}, or {@code 1} when the hull has no own time flow. */
+        public float multFor(int netId) {
+            for (ShipTime st : ships) {
+                if (st.netId() == netId) {
+                    return st.mult();
+                }
+            }
+            return 1f;
+        }
+    }
+
+    /**
+     * One state frame's worth of ships. {@code timeFlow} is null for a frame from a peer that does
+     * not stream time flow (and for every hand-built frame in tests); the three-argument constructor
+     * keeps that case as short as it always was.
+     */
+    public record ShipStateBatch(String battleId, int tickSeq, List<ShipStateSample> ships,
+                                 TimeFlow timeFlow) {
         public ShipStateBatch {
             battleId = safe(battleId);
             ships = ships == null ? List.of() : List.copyOf(ships);
+        }
+
+        /** A frame with no time flow: the pre-time-flow shape. */
+        public ShipStateBatch(String battleId, int tickSeq, List<ShipStateSample> ships) {
+            this(battleId, tickSeq, ships, null);
+        }
+
+        /** Whether the authority this frame came from streams time flow at all. */
+        public boolean hasTimeFlow() {
+            return timeFlow != null;
         }
     }
 
@@ -559,6 +615,16 @@ public final class CoopCombatNetCodec {
     public static List<String> encodeShipStateChunks(String battleId, int tickSeq,
                                                      List<ShipStateSample> samples,
                                                      int maxBodyChars) {
+        return encodeShipStateChunks(battleId, tickSeq, samples, maxBodyChars, null);
+    }
+
+    /**
+     * The same, carrying the frame's time flow as a trailing optional group on the first chunk (see
+     * {@link TimeFlow}). {@code timeFlow == null} produces exactly the pre-time-flow bytes.
+     */
+    public static List<String> encodeShipStateChunks(String battleId, int tickSeq,
+                                                     List<ShipStateSample> samples,
+                                                     int maxBodyChars, TimeFlow timeFlow) {
         if (samples == null || samples.isEmpty()) {
             return List.of();
         }
@@ -582,8 +648,85 @@ public final class CoopCombatNetCodec {
         if (!batch.isEmpty()) {
             out.add(prefix + encodeShipBatchBinary(batch, batchBytes));
         }
+        if (timeFlow != null && !out.isEmpty()) {
+            out.set(0, out.get(0) + encodeTimeFlowSuffix(timeFlow));
+        }
         return out;
     }
+
+    private static final String TIME_FLOW_TAG = "TF";
+
+    /** {@code |TF|<engineMult>|<perShipBase64>}; empty when the flow is exactly "no modifiers". */
+    private static String encodeTimeFlowSuffix(TimeFlow flow) {
+        return "|" + TIME_FLOW_TAG + "|"
+                + Float.toString(CoopTimeFlow.sanitise(flow.engineMult())) + "|"
+                + Base64.getEncoder().encodeToString(encodeShipTimes(flow.ships()));
+    }
+
+    /**
+     * {@code short count} then {@code int netId, short mult*1000} per hull. Only the hulls the
+     * authority found a non-default value for are in the list, so the block is empty for an
+     * ordinary battle.
+     */
+    static byte[] encodeShipTimes(List<ShipTime> ships) {
+        List<ShipTime> list = ships == null ? List.of() : ships;
+        ByteBuffer buf = ByteBuffer.allocate(2 + list.size() * 6).order(ByteOrder.LITTLE_ENDIAN);
+        buf.putShort((short) Math.min(Short.MAX_VALUE, list.size()));
+        int written = 0;
+        for (ShipTime st : list) {
+            if (written >= Short.MAX_VALUE) {
+                break;
+            }
+            buf.putInt(st.netId());
+            buf.putShort(CoopTimeFlow.encodeMult(st.mult()));
+            written++;
+        }
+        byte[] bytes = new byte[buf.position()];
+        buf.flip();
+        buf.get(bytes);
+        return bytes;
+    }
+
+    /** The inverse of {@link #encodeShipTimes}; a corrupt block yields an empty list, never an error. */
+    static List<ShipTime> decodeShipTimes(String base64) {
+        if (base64 == null || base64.isBlank()) {
+            return List.of();
+        }
+        try {
+            byte[] raw = Base64.getDecoder().decode(base64.trim());
+            if (raw.length < 2) {
+                return List.of();
+            }
+            ByteBuffer buf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
+            int count = buf.getShort() & 0xFFFF;
+            List<ShipTime> list = new ArrayList<>(Math.min(count, buf.remaining() / 6));
+            for (int i = 0; i < count && buf.remaining() >= 6; i++) {
+                int netId = buf.getInt();
+                list.add(new ShipTime(netId, CoopTimeFlow.decodeMult(buf.getShort())));
+            }
+            return list;
+        } catch (IllegalArgumentException ex) {
+            return List.of();
+        }
+    }
+
+    /**
+     * The trailing {@code |TF|<engine>|<perShip>} group of a state body, or null when the frame came
+     * from a peer that does not send time flow (or when the group is unreadable).
+     */
+    static TimeFlow decodeTimeFlowSuffix(List<String> fields) {
+        if (fields == null || fields.size() < 5 || !TIME_FLOW_TAG.equals(fields.get(3).trim())) {
+            return null;
+        }
+        float engine = parseFloat(fields.get(4), Float.NaN);
+        if (!Float.isFinite(engine)) {
+            return null;
+        }
+        // A damaged per-hull block still leaves the engine-wide value usable: the two travel in the
+        // same optional group but one of them being unreadable is not a reason to drop the other.
+        return new TimeFlow(engine, decodeShipTimes(fields.size() >= 6 ? fields.get(5) : null));
+    }
+
 
     private static final int SHIP_STATE_FIXED_BYTES = 56;
 
@@ -698,7 +841,7 @@ public final class CoopCombatNetCodec {
                         currFlux, hardFlux, overloadRem, flags, shieldFacing, shieldArc,
                         sysState, sysEffect, sysAmmo, sysCd, turrets, ammo, disabledMask, autofireMask));
             }
-            return new ShipStateBatch(battleId, tickSeq, list);
+            return new ShipStateBatch(battleId, tickSeq, list, decodeTimeFlowSuffix(f));
         } catch (IllegalArgumentException ex) {
             return null;
         }

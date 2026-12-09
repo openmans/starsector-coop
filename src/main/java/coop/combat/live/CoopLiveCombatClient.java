@@ -13,6 +13,7 @@ import com.fs.starfarer.api.combat.FluxTrackerAPI;
 import com.fs.starfarer.api.combat.MissileAIPlugin;
 import com.fs.starfarer.api.combat.MissileAPI;
 import com.fs.starfarer.api.combat.MutableShipStatsAPI;
+import com.fs.starfarer.api.combat.MutableStat;
 import com.fs.starfarer.api.combat.ShieldAPI;
 import com.fs.starfarer.api.combat.ShipAIConfig;
 import com.fs.starfarer.api.combat.ShipAIPlugin;
@@ -45,6 +46,7 @@ import coop.combat.live.CoopCombatNetCodec.ShipSpawn;
 import coop.combat.live.CoopCombatNetCodec.ShipStateBatch;
 import coop.combat.live.CoopCombatNetCodec.ShipStateSample;
 import coop.combat.live.CoopCombatNetCodec.SlotWeapon;
+import coop.combat.live.CoopCombatNetCodec.TimeFlow;
 import coop.pvp.CoopPvpResult;
 import coop.net.CoopMessages;
 import coop.ui.CoopUiLang;
@@ -73,6 +75,13 @@ public final class CoopLiveCombatClient {
 
     private static final long INPUT_INTERVAL_MILLIS = 16L; // ~60 Hz live input stream
     private static final String PUPPET_IMMUNITY_ID = "coop_live_puppet_immunity";
+    /**
+     * Stat keys for replicated time flow. Both are removed and re-written every state frame (see
+     * {@link CoopTimeFlow}), so the product is always the authority's number and never a sum of the
+     * two sides' own effects.
+     */
+    private static final String ENGINE_TIME_KEY = "coop_engine_time";
+    private static final String PUPPET_TIME_KEY = "coop_timeflow";
     private static final String HUD_STATUS_KEY = "coop_live_combat_status";
     /**
      * Floor for a projected hull's CR at instantiation. Vanilla's default deployment threshold is 10%
@@ -150,6 +159,8 @@ public final class CoopLiveCombatClient {
     private int lastStateTickSeq = -1;
     private int lastMissileTickSeq = -1;
     private int lastBeamTickSeq = -1;
+    /** The engine-wide time ratio this arena currently carries, for the log and for release. */
+    private float appliedEngineTimeRatio = 1f;
 
     private final Map<Integer, ShipAPI> shipsByNetId = new HashMap<>();
     private final Map<Integer, ShipInterpTarget> interpTargets = new HashMap<>();
@@ -500,6 +511,9 @@ public final class CoopLiveCombatClient {
     }
 
     public void resetState() {
+        // Before the engine reference goes away: a replicated global time flow must not outlive the
+        // arena it belongs to (a leftover coop_engine_time would slow the client's next battle).
+        releaseEngineTimeMult();
         arenaInitialized = false;
         pvpDoNotEndApplied = false;
         inputSuppressed = false;
@@ -1430,7 +1444,112 @@ public final class CoopLiveCombatClient {
         }
     }
 
+    /**
+     * Replicates the battle's global time flow (bullet time, a slow-motion hull system, the sandbox's
+     * scene speed, fast time advance) on this client's engine.
+     *
+     * <p>{@code engine.getTimeMult()} is a {@code MutableStat}, and this client's own engine may
+     * already carry multipliers of its own (the sandbox scene speed, any local effect), so the value
+     * written is a <em>ratio</em>, not the authority's absolute number: our key is removed, the
+     * engine's honest local value is read, and {@code authority / local} goes back under
+     * {@link #ENGINE_TIME_KEY}. The product then equals the authority's value whether or not the
+     * local engine had a modifier of its own - and applying it twice is impossible, because the write
+     * always starts by removing it. See {@link CoopTimeFlow}.
+     *
+     * <p>{@code flow == null} is a peer that does not stream time flow: the modifier is removed and
+     * the arena runs at the client's own speed, exactly as before this feature existed.
+     */
+    private void applyEngineTimeFlow(CombatEngineAPI engine, TimeFlow flow) {
+        if (engine == null) {
+            return;
+        }
+        float target = flow == null ? 1f : flow.engineMult();
+        try {
+            MutableStat stat = engine.getTimeMult();
+            if (stat == null) {
+                return;
+            }
+            stat.unmodifyMult(ENGINE_TIME_KEY);
+            float local = stat.getModifiedValue();
+            float ratio = CoopTimeFlow.ratioFor(target, local);
+            if (Float.isNaN(ratio)) {
+                return;
+            }
+            if (ratio != 1f) {
+                stat.modifyMult(ENGINE_TIME_KEY, ratio);
+            }
+            if (Math.abs(ratio - appliedEngineTimeRatio) > 0.001f) {
+                appliedEngineTimeRatio = ratio;
+                CoopLog.info(CoopLiveCombatClient.class, "Coop battle time flow: the authority"
+                        + " runs the battle at x" + target + " (this engine's own value x" + local
+                        + "), so this arena is multiplied by " + ratio
+                        + (ratio == 1f ? " - no modifier needed" : ""));
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // A stat the engine refuses to touch is a cosmetic mismatch, never a failed frame.
+        }
+    }
+
+    /**
+     * Replicates one hull's own time flow ({@code MutableShipStatsAPI.getTimeMult()}): a phase ship
+     * whose cloak slows its clock, a {@code PhaseField}-like hullmod, a modded slow-motion system.
+     *
+     * <p>Same ratio rule as {@link #applyEngineTimeFlow}: remove our key, read what the puppet's own
+     * hullmods computed (which can legitimately differ from the authority's copy - different flux,
+     * different system state), and write the ratio that makes the product the authority's number.
+     * Without this, a phased hull's own effects, shield unfold and engine flames run on the client's
+     * clock while the authority's run on the hull's slowed one.
+     */
+    private void applyPuppetTimeFlow(ShipAPI ship, float authorityMult) {
+        try {
+            MutableShipStatsAPI stats = ship.getMutableStats();
+            MutableStat stat = stats == null ? null : stats.getTimeMult();
+            if (stat == null) {
+                return;
+            }
+            stat.unmodifyMult(PUPPET_TIME_KEY);
+            float local = stat.getModifiedValue();
+            float ratio = CoopTimeFlow.ratioFor(authorityMult, local);
+            if (Float.isNaN(ratio)) {
+                return;
+            }
+            if (ratio != 1f) {
+                stat.modifyMult(PUPPET_TIME_KEY, ratio);
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // A hull that refuses the stat keeps its own clock; its position still comes from the
+            // stream, so nothing about the fight depends on this write.
+        }
+    }
+
+    /**
+     * Takes the replicated global time flow back off the engine: on battle exit, on {@code COMBAT_END}
+     * and whenever the authority stops sending it. A leftover {@code coop_engine_time} would slow (or
+     * speed) whatever the client does next, which is the one way a cosmetic mismatch could outlive
+     * the arena.
+     */
+    private void releaseEngineTimeMult() {
+        CombatEngineAPI engine = currentEngine;
+        appliedEngineTimeRatio = 1f;
+        if (engine == null) {
+            return;
+        }
+        try {
+            MutableStat stat = engine.getTimeMult();
+            if (stat != null) {
+                stat.unmodifyMult(ENGINE_TIME_KEY);
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // The engine is going away; nothing to restore.
+        }
+    }
+
     private void applyShipStates(ShipStateBatch batch, long nowMillis) {
+        // Time flow first: it is one value for the whole frame, and every hull below is presented in
+        // the authority's clock. A batch from a peer that does not stream time flow hands over null,
+        // which means "remove our modifier and go back to the engine's own value".
+        applyEngineTimeFlow(currentEngine, batch.timeFlow());
+        TimeFlow flow = batch.timeFlow();
         for (ShipStateSample s : batch.ships()) {
             ShipAPI ship = shipsByNetId.get(s.netId());
             if (ship == null) {
@@ -1442,6 +1561,10 @@ public final class CoopLiveCombatClient {
                 spawns.noteSampleForUnknown(s.netId());
                 continue;
             }
+            // Per-hull clock: a phased hull, a phase-anchor hullmod, a modded slow-motion system. The
+            // absolute number is the authority's; the modifier written here is the ratio that makes
+            // this puppet's own (possibly different) value agree with it.
+            applyPuppetTimeFlow(ship, flow == null ? 1f : flow.multFor(s.netId()));
             spawns.noteStateApplied(teamByNetId.getOrDefault(s.netId(), 0));
             int flags = s.flags();
             // Backstop for COMBAT_EVENTs that never arrive: the authority already streams these flags
@@ -1537,13 +1660,11 @@ public final class CoopLiveCombatClient {
             // layer, but the cloak itself sat at effect level 0 and drew nothing. Drive it from the
             // phase flag so the phase visual matches the authority's copy.
             ShipSystemAPI phaseCloak = ship.getPhaseCloak();
-            if (phaseCloak != null && phaseCloak != sys) {
+            if (CoopPhasePresentation.cloakIsSeparateSystem(phaseCloak != null, phaseCloak == sys)) {
                 boolean phased = (flags & CoopCombatNetCodec.FLAG_PHASED) != 0;
                 try {
-                    phaseCloak.forceState(phased
-                                    ? ShipSystemAPI.SystemState.ACTIVE
-                                    : ShipSystemAPI.SystemState.IDLE,
-                            phased ? 1f : 0f);
+                    phaseCloak.forceState(CoopPhasePresentation.stateFor(phased),
+                            CoopPhasePresentation.effectFor(phased));
                 } catch (RuntimeException ignored) {
                     // A cloak that refuses the write is still on the right layer via setPhased.
                 }
@@ -1796,10 +1917,16 @@ public final class CoopLiveCombatClient {
     private List<CoopProjectileImpact.Blocker> blockersForOwner(int owner) {
         List<CoopProjectileImpact.Blocker> blockers = new ArrayList<>();
         for (ShipAPI ship : shipsByNetId.values()) {
-            if (ship == null || ship.getOwner() == owner || !ship.isAlive() || ship.isHulk()) {
+            if (ship == null) {
                 continue;
             }
             try {
+                // A phased hull is invisible to a projectile: the authority's engine reports no
+                // impact there, so the client must not stop the visual on it either.
+                if (!CoopProjectileImpact.blocksShots(owner, ship.getOwner(), ship.isAlive(),
+                        ship.isHulk(), ship.isPhased())) {
+                    continue;
+                }
                 ShieldAPI shield = ship.getShield();
                 if (shield != null && shield.getType() != ShieldAPI.ShieldType.NONE
                         && shield.isOn() && shield.getActiveArc() > 0f) {
