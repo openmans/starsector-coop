@@ -818,4 +818,22 @@ class CoopSharedPauseCoordinatorTest {
         assertTrue(coordinator.applyClusterPauseIntent("guest-a", false, 2L, "place:corvus", false));
         assertFalse(coordinator.pausedForCluster("place:corvus"));
     }
+
+    /**
+     * R13 parity (live test): the host's own press is a cluster press. Host in hyperspace, guest in a
+     * system - the host's pause must not reach the guest, and vice versa.
+     */
+    @Test
+    void theHostsPressIsScopedToItsCluster() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.setLocalClusterKey("hyper:a");
+        coordinator.onHostPauseKey();
+        assertTrue(coordinator.effectivePaused());
+
+        coordinator.setLocalClusterKey("place:corvus");
+        assertFalse(coordinator.effectivePaused());
+
+        coordinator.setLocalClusterKey("hyper:a");
+        assertTrue(coordinator.effectivePaused());
+    }
 }

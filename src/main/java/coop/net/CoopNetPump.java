@@ -8842,15 +8842,15 @@ public class CoopNetPump implements EveryFrameScript {
                 // pause" - it would re-freeze the world the same frame the coordinator stopped doing
                 // it. The clock is put back by setPaused(effectivePaused) below, which is still the
                 // only writer.
-                boolean combatEdge = observed && pauseCoordinator.eitherInCombat();
-                // R13 live test: a pause vanilla creates for OUR OWN interaction dialog (trade, dock,
-                // options) is local by definition - it must not freeze the partner. Only an explicit
-                // press is shared news.
-                boolean ownDialogEdge = observed && isBlockingDialogOrMenuOpen(
-                        Global.getSector() == null ? null : Global.getSector().getCampaignUI());
-                if (!combatEdge && !ownDialogEdge) {
-                    pauseCoordinator.setHostPauseIntent(observed);
-                }
+                // R13 parity (second live run): an OBSERVED pause is never shared news at all.
+                // Vanilla pauses the local campaign for its own reasons - a core tab (fleet, refit,
+                // cargo), an interaction dialog, a warning - and promoting that into hostPauseIntent
+                // froze the partner for a screen he could not see. The earlier combat/dialog guards
+                // were patches on the same mistake: they enumerated reasons instead of trusting the
+                // only authoritative source, which is CoopHostPauseInputListener's explicit press.
+                // The engine is driven by setPaused(effectivePaused) below, which also lifts the
+                // local vanilla pause on the next frame - so a screen no longer stops even its own
+                // world for long.
             }
             pauseCoordinator.setAllowGuestPause(optionsPolicy.appliedBool(
                     coop.config.CoopOptionsRegistry.ALLOW_GUEST_PAUSE));

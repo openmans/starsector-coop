@@ -133,6 +133,29 @@ public final class CoopSharedPauseCoordinator {
         return allowGuestPause;
     }
 
+    /**
+     * R13 parity (live test): the host's own press is a <b>cluster</b> press, not a world-wide one.
+     * A host sitting in hyperspace must not freeze a guest who is in a system, and vice versa.
+     * {@code null} means "no scoping" (pre-R13 callers and tests).
+     */
+    private String hostPauseCluster;
+
+    public synchronized void setHostPauseIntent(boolean paused, String clusterKey) {
+        hostPauseIntent = paused;
+        hostPauseCluster = paused ? clusterKey : null;
+    }
+
+    /** Whether the host's own press belongs to the cluster this client is in right now. */
+    private boolean hostPauseHoldsHere() {
+        if (!hostPauseIntent) {
+            return false;
+        }
+        if (hostPauseCluster == null || localClusterKey == null) {
+            return true;
+        }
+        return hostPauseCluster.equals(localClusterKey);
+    }
+
     public synchronized void setHostPauseIntent(boolean paused) {
         hostPauseIntent = paused;
     }
@@ -148,6 +171,9 @@ public final class CoopSharedPauseCoordinator {
             forceReleaseAllPauses();
         } else {
             hostPauseIntent = true;
+            // Stamped with the cluster the host was in when he pressed, so a press in hyperspace
+            // does not freeze a guest who is in a system (R13 parity).
+            hostPauseCluster = localClusterKey;
         }
     }
 
@@ -167,6 +193,7 @@ public final class CoopSharedPauseCoordinator {
      */
     public synchronized void forceReleaseAllPauses() {
         hostPauseIntent = false;
+        hostPauseCluster = null;
         guestKeyPauseIntents.clear();
         guestScreenPauseIntents.clear();
         guestScreenReasons.clear();
@@ -693,7 +720,7 @@ public final class CoopSharedPauseCoordinator {
      * or the reconnect hold.
      */
     public synchronized boolean effectivePaused() {
-        return hostPauseIntent
+        return hostPauseHoldsHere()
                 || (allowGuestPause && !guestKeyPauseIntents.isEmpty())
                 || !guestScreenPauseIntents.isEmpty()
                 || !clusterPauseIntents.isEmpty()
