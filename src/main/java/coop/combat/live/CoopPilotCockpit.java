@@ -67,6 +67,22 @@ public final class CoopPilotCockpit {
         };
     }
 
+    /**
+     * Whether one input frame owes a fire command.
+     *
+     * <p>One trigger, one command. The 0.5.2 client set {@code CMD_FIRE} and {@code CMD_USE_SELECTED}
+     * on the same frame and this side issued both, and vanilla maps <em>both</em> onto
+     * {@code Ship.fire(true, mouseTarget, amount)} — whose body is a single
+     * {@code selected.advance(fire, target, amount)} ({@code starfarer_obf.jar}, {@code Ship.fire} at
+     * offset 0). Two commands per frame therefore ran the same weapon group's {@code advance} twice
+     * with the same dt, so every weapon's cooldown fell at double speed: the pilot's guns fired at
+     * ~2x the vanilla rate while nothing about the ship looked wrong. The bits are aliases now, and
+     * an older client that still sends both is collapsed here rather than trusted.
+     */
+    static boolean firesThisFrame(boolean fireBit, boolean useSelectedBit) {
+        return fireBit || useSelectedBit;
+    }
+
     /** What the HUD calls a pilot's hull when the seat names one that has not streamed in yet. */
     static String noShipLabel() {
         return CoopUiLang.tr("ship not here yet", "корабль ещё не пришёл");

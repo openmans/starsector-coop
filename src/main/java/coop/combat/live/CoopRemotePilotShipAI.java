@@ -13,6 +13,7 @@ import coop.util.CoopLog;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.function.IntFunction;
 import java.util.function.LongSupplier;
 
 /**
@@ -67,6 +68,12 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
     static final long GROUP_REASSERT_MILLIS = 500L;
     /** The trigger's autofire override: see {@link CoopManualFireOverride}. */
     private final CoopManualFireOverride manualFire = new CoopManualFireOverride();
+    /**
+     * How a net id becomes an engine hull on the authority ({@code CoopLiveCombatAuthority::shipOfNetId}).
+     * Null means "this AI cannot resolve puppets" — the unit fixtures — and then the pilot's target
+     * is not written, which is exactly the pre-target behaviour.
+     */
+    private IntFunction<ShipAPI> shipLookup;
     private long attachedAtMillis;
     private boolean fallbackTriggered;
     /** One-shot: the hull has been handed to vanilla AI after a long silence. */
@@ -93,8 +100,24 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
     /** Wall clock of the last resume from a pause; the timeout counts from here, not from the pause. */
     private long resumeAnchorMillis;
 
+    /** The last target net id this AI wrote to the hull, so a change is one log line. */
+    private int appliedTargetNetId;
+    /** When the desired target was last re-asserted on a hull that had lost it. */
+    private long lastTargetAssertAtMillis;
+    /** How often a target the hull dropped (destroyed, re-grouped) is written back. */
+    static final long TARGET_REASSERT_MILLIS = 500L;
+
     public int shipNetId() {
         return shipNetId;
+    }
+
+    /**
+     * Wires the authority's net-id map in. Called once, right after the AI is attached to a hull;
+     * without it the pilot's target is simply not replicated (the mod's own unit fixtures run that
+     * way), while everything else on this path keeps working.
+     */
+    public void setShipLookup(IntFunction<ShipAPI> lookup) {
+        this.shipLookup = lookup;
     }
 
     /** The client whose input stream this AI follows; null for the pre-R5 partner slot. */
@@ -336,12 +359,92 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
         // ... and last the group the trigger gave back, so a stale mask cannot beat the restore.
         applyTurnOn(groups, step);
 
-        // Primary fire
-        if ((mask & CoopCombatNetCodec.CMD_FIRE) != 0) {
+        // Primary fire. ONE command per frame: CMD_FIRE and CMD_USE_SELECTED are aliases, and
+        // issuing both ran `Ship.fire()` (whose whole body is `selected.advance(...)`) twice with
+        // the same dt - every weapon's cooldown fell at double speed, so the pilot's guns fired at
+        // ~2x the vanilla rate. See CoopPilotCockpit.firesThisFrame. The group argument is ignored
+        // by the engine; the selected group is what fires, and the block above keeps it right.
+        if (CoopPilotCockpit.firesThisFrame((mask & CoopCombatNetCodec.CMD_FIRE) != 0,
+                (mask & CoopCombatNetCodec.CMD_USE_SELECTED) != 0)) {
             ship.giveCommand(ShipCommand.FIRE, ship.getMouseTarget(), Math.max(0, triggerGroup));
         }
-        if ((mask & CoopCombatNetCodec.CMD_USE_SELECTED) != 0) {
-            ship.giveCommand(ShipCommand.USE_SELECTED_GROUP, ship.getMouseTarget(), 0);
+
+        // The hull's target: vanilla picked it on the client (SHIP_TARGET_SHIP), this side just
+        // writes the same selection onto the hull it actually flies. See CoopPilotTarget.
+        applyTarget(input.targetNetId());
+    }
+
+    /**
+     * Writes the pilot's target onto this hull: set it, clear it, or leave it alone.
+     *
+     * <p>The target has to be re-asserted rather than written once — vanilla's own
+     * {@code WeaponGroup.advanceAuto} swaps the ship's target per weapon AI and restores it after, so
+     * a hull that lost its selection (the target died, the hull re-grouped) would silently drop the
+     * pilot's choice. The re-assert is throttled, because writing it every frame is pointless work
+     * on a hull that already agrees.
+     *
+     * <p>Level-triggered state on a 60 Hz stream: a lost packet costs one frame, and a target that
+     * does not resolve (a spawn frame still in flight, or a hull that is already gone) is cleared —
+     * which is vanilla's own "the target died" behaviour.
+     */
+    private void applyTarget(int rawNetId) {
+        if (shipLookup == null) {
+            return;
+        }
+        int wanted = CoopPilotTarget.normalise(rawNetId, shipNetId);
+        ShipAPI desired = null;
+        if (wanted > 0) {
+            try {
+                desired = shipLookup.apply(wanted);
+            } catch (RuntimeException | LinkageError ignored) {
+                desired = null;
+            }
+            if (desired != null) {
+                try {
+                    if (desired == ship || !desired.isAlive() || desired.isHulk()) {
+                        desired = null;
+                    }
+                } catch (RuntimeException | LinkageError ignored) {
+                    desired = null;
+                }
+            }
+        }
+        ShipAPI current;
+        try {
+            current = ship.getShipTarget();
+        } catch (RuntimeException | LinkageError ignored) {
+            return; // a hull that cannot answer is not one to write a target into
+        }
+        int applied = desired == null ? CoopPilotTarget.NONE : wanted;
+        // One line per real change of the applied target. A net id that does not resolve yet (a
+        // spawn frame still in flight) is not a change of the pilot's choice: it is retried on the
+        // next frame instead of being logged as "none" and then back.
+        if (applied != CoopPilotTarget.NONE) {
+            if (CoopPilotTarget.isChange(appliedTargetNetId, applied)) {
+                appliedTargetNetId = applied;
+                CoopLog.info(CoopRemotePilotShipAI.class,
+                        CoopPilotTarget.authorityLogLine(shipNetId, applied));
+            }
+        } else if (wanted == CoopPilotTarget.NONE && appliedTargetNetId != CoopPilotTarget.NONE) {
+            appliedTargetNetId = CoopPilotTarget.NONE;
+            CoopLog.info(CoopRemotePilotShipAI.class,
+                    CoopPilotTarget.authorityLogLine(shipNetId, CoopPilotTarget.NONE));
+        }
+        CoopPilotTarget.Apply action = CoopPilotTarget.decide(wanted, desired != null, current == desired);
+        if (action == CoopPilotTarget.Apply.KEEP) {
+            return;
+        }
+        long now = clockMillis.getAsLong();
+        if (action == CoopPilotTarget.Apply.SET && current != null
+                && now - lastTargetAssertAtMillis < TARGET_REASSERT_MILLIS) {
+            return; // the hull is holding a different target (its own AI's): re-assert on the throttle
+        }
+        lastTargetAssertAtMillis = now;
+        try {
+            ship.setShipTarget(desired);
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopRemotePilotShipAI.class,
+                    "Coop remote pilot could not set a target on ship netId=" + shipNetId, ex);
         }
     }
 

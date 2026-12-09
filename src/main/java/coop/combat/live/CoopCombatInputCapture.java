@@ -14,6 +14,7 @@ import org.lwjgl.input.Keyboard;
 import org.lwjgl.input.Mouse;
 
 import java.util.List;
+import java.util.function.ToIntFunction;
 
 /**
  * Captures real-time local piloting inputs on the joining partner's combat client (LWJGL keyboard,
@@ -67,6 +68,18 @@ public final class CoopCombatInputCapture {
     public record CaptureResult(PilotInput input, int shipSwitchDelta, boolean pauseTogglePressed) {
     }
 
+    /**
+     * How a target hull is turned into a net id: the client's own map, injected by
+     * {@code CoopLiveCombatClient}. Null means "this capture cannot resolve puppets" (test fixtures,
+     * a capture built before the arena exists) and therefore never sends a target.
+     */
+    private ToIntFunction<ShipAPI> targetNetIdLookup;
+    /** The hull object the pilot had selected last frame, so the lookup runs only on a change. */
+    private ShipAPI lastTargetHull;
+    /** The net id last put in a packet, and the one last written to the log. */
+    private int lastTargetNetId;
+    private int loggedTargetNetId;
+
     /** One line a second at most: a click is a player action, not a frame event. */
     private static final long SHIELD_CLICK_LOG_INTERVAL_MILLIS = 1_000L;
     /** Same throttle for the switch key: a held key is not a stream of requests. */
@@ -117,6 +130,9 @@ public final class CoopCombatInputCapture {
         selectedGroup = 0;
         autofireMask = 0;
         autofireInitialized = false;
+        lastTargetHull = null;
+        lastTargetNetId = 0;
+        loggedTargetNetId = 0;
         pendingGroupPress = -1;
         pendingAutofireToggleMask = 0;
         lastObservedAutofireMask = -1;
@@ -142,6 +158,10 @@ public final class CoopCombatInputCapture {
     public void resetForShipSwitch(ShipAPI newShip) {
         selectedGroup = 0;
         autofireInitialized = false;
+        // A new hull starts with vanilla's own target, not with the previous hull's.
+        lastTargetHull = null;
+        lastTargetNetId = 0;
+        loggedTargetNetId = 0;
         pendingGroupPress = -1;
         pendingAutofireToggleMask = 0;
         lastObservedAutofireMask = -1;
@@ -357,7 +377,14 @@ public final class CoopCombatInputCapture {
                 mask |= CoopCombatNetCodec.CMD_STRAFE_RIGHT;
             }
             if (safeMouseDown(0)) {
-                mask |= CoopCombatNetCodec.CMD_FIRE | CoopCombatNetCodec.CMD_USE_SELECTED;
+                // ONE fire command per frame, not two. The old mask set CMD_FIRE and
+                // CMD_USE_SELECTED together and the authority issued both, and vanilla's
+                // `Ship.advance` maps BOTH onto `fire(true, mouseTarget, amount)`, whose whole body is
+                // `selected.advance(...)` (starfarer_obf.jar, Ship.fire at offset 0). Two commands per
+                // frame therefore advance the same weapon group twice with the same dt: every
+                // weapon's cooldown falls twice as fast and the pilot's guns fire at ~2x the vanilla
+                // rate. CMD_USE_SELECTED stays on the wire as an alias the authority collapses.
+                mask |= CoopCombatNetCodec.CMD_FIRE;
             }
             if (safeKeyDown(Keyboard.KEY_F)) {
                 mask |= CoopCombatNetCodec.CMD_USE_SYSTEM;
@@ -430,10 +457,82 @@ public final class CoopCombatInputCapture {
             logSwitchPress(switchKey, switchDelta, shipNetId, switchSource, nowMillis);
         }
 
+        int targetNetId = resolveTargetNetId(pilotedShip, shipNetId, inCommandUi);
+
         inputSeq++;
         PilotInput input = new PilotInput(battleId, inputSeq, shipNetId, mask,
-                worldX, worldY, selectedGroup, autofireMask);
+                worldX, worldY, selectedGroup, autofireMask, targetNetId);
         return new CaptureResult(input, switchDelta, pausePressed);
+    }
+
+    /**
+     * The hull a capture turns a target into a net id with. {@code CoopLiveCombatClient} injects its
+     * puppet map; without it (fixtures, an arena with no stream yet) the patch simply carries
+     * "no target", which an older authority reads exactly as before this feature existed.
+     */
+    public void setTargetNetIdLookup(ToIntFunction<ShipAPI> lookup) {
+        this.targetNetIdLookup = lookup;
+    }
+
+    /**
+     * Vanilla's own answer, read off the hull the pilot flies.
+     *
+     * <p>The target is <b>not</b> captured from an event: {@code SHIP_TARGET_SHIP} is a binding
+     * {@code CombatState.processInput} handles itself, consumes, and applies through
+     * {@code playerShip.setShipTarget(...)} (see {@link CoopPilotTarget}). The hull's state after
+     * vanilla's pass is therefore the press, exactly like the weapon groups above — and reading it
+     * is also what keeps the mod out of the shield's way: RMB stays the shield key and never selects
+     * a target, because in this build it is a different action entirely.
+     *
+     * <p>While the level cannot be observed (the command UI is up, the hull is a wreck, no lookup is
+     * wired) the last value is kept instead of clearing the partner's target behind his back.
+     */
+    private int resolveTargetNetId(ShipAPI pilotedShip, int seatNetId, boolean inCommandUi) {
+        if (targetNetIdLookup == null || pilotedShip == null) {
+            return lastTargetNetId;
+        }
+        boolean observable = !inCommandUi;
+        try {
+            observable = observable && pilotedShip.isAlive() && !pilotedShip.isHulk();
+        } catch (RuntimeException | LinkageError ignored) {
+            observable = false;
+        }
+        if (!observable) {
+            return lastTargetNetId;
+        }
+        ShipAPI target;
+        try {
+            target = pilotedShip.getShipTarget();
+        } catch (RuntimeException | LinkageError ignored) {
+            return lastTargetNetId; // a hull that cannot answer keeps what the pilot had before
+        }
+        if (target != lastTargetHull) {
+            int resolved = 0;
+            if (target != null) {
+                try {
+                    resolved = targetNetIdLookup.applyAsInt(target);
+                } catch (RuntimeException | LinkageError ignored) {
+                    resolved = 0;
+                }
+            }
+            lastTargetHull = target;
+            lastTargetNetId = CoopPilotTarget.normalise(resolved, seatNetId);
+        }
+        if (CoopPilotTarget.isChange(loggedTargetNetId, lastTargetNetId)) {
+            loggedTargetNetId = lastTargetNetId;
+            CoopLog.info(CoopCombatInputCapture.class,
+                    CoopPilotTarget.clientLogLine(seatNetId, lastTargetNetId, hullIdOf(pilotedShip)));
+        }
+        return lastTargetNetId;
+    }
+
+    /** The hull id for the target log line; a hull that refuses keeps "?". */
+    private static String hullIdOf(ShipAPI ship) {
+        try {
+            return ship.getHullSpec() == null ? "?" : ship.getHullSpec().getHullId();
+        } catch (RuntimeException | LinkageError ignored) {
+            return "?";
+        }
     }
 
     /**

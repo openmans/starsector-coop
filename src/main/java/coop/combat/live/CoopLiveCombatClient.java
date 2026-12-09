@@ -162,6 +162,10 @@ public final class CoopLiveCombatClient {
     /** The engine-wide time ratio this arena currently carries, for the log and for release. */
     private float appliedEngineTimeRatio = 1f;
 
+    /** Shots this client's own hull put into its engine, and the authority's shots it received. */
+    private final CoopFireRateProbe localFireProbe = new CoopFireRateProbe();
+    private int authorityShotsThisWindow;
+
     private final Map<Integer, ShipAPI> shipsByNetId = new HashMap<>();
     private final Map<Integer, ShipInterpTarget> interpTargets = new HashMap<>();
 
@@ -263,6 +267,22 @@ public final class CoopLiveCombatClient {
         this.transport = Objects.requireNonNull(transport, "transport");
         this.localDisplayName = localDisplayName == null || localDisplayName.isBlank()
                 ? "Partner" : localDisplayName.trim();
+        // The pilot's target is replicated as a net id: the capture reads vanilla's own selection off
+        // the flown hull and this map is what turns the hull back into an id.
+        this.inputCapture.setTargetNetIdLookup(this::netIdOfPuppet);
+    }
+
+    /** The net id of a hull in this arena, or 0 when it is not one of the puppets. */
+    private int netIdOfPuppet(ShipAPI ship) {
+        if (ship == null) {
+            return 0;
+        }
+        for (Map.Entry<Integer, ShipAPI> e : shipsByNetId.entrySet()) {
+            if (e.getValue() == ship) {
+                return e.getKey() == null ? 0 : e.getKey();
+            }
+        }
+        return 0;
     }
 
     /**
@@ -403,6 +423,16 @@ public final class CoopLiveCombatClient {
                 notePilotSeatApplied(engine, piloted);
             }
             suppressLocalAutonomy();
+            // Fire-rate diagnosis: the shots this arena's engine produced for the hull the player
+            // flies. A streamed shot arrives with zero damage and is skipped, so a non-zero count
+            // here means the local hull fired on its own — the double fire a report would see.
+            if (piloted != null) {
+                try {
+                    localFireProbe.sample(engine.getProjectiles(), piloted, true);
+                } catch (RuntimeException | LinkageError ignored) {
+                    // A projectile list that cannot be read is one missing sample, not a bad frame.
+                }
+            }
 
             // 9. Capture live piloting input and send over UDP (~60 Hz). An observer sends none:
             // its fleet is flown by the AI on the authority's side, and its arena is a camera.
@@ -435,9 +465,12 @@ public final class CoopLiveCombatClient {
                     nextInputAtMillis = nowMillis + INPUT_INTERVAL_MILLIS;
                     PilotInput packet = cap.input();
                     if (inputSuppressed) {
-                        // No commands, no fire: the panel owns the keys this frame.
+                        // No commands, no fire: the panel owns the keys this frame. The target is not
+                        // a key - it is the selection the pilot already made - so it rides along
+                        // instead of being cleared behind his back.
                         packet = new PilotInput(packet.battleId(), packet.seq() + 1,
-                                packet.shipNetId(), 0, packet.mouseX(), packet.mouseY(), 0, 0);
+                                packet.shipNetId(), 0, packet.mouseX(), packet.mouseY(), 0, 0,
+                                packet.targetNetId());
                     }
                     transport.sendUdp(CoopMessages.Type.COMBAT_INPUT,
                             CoopCombatNetCodec.encodeInput(packet), nowMillis);
@@ -681,6 +714,7 @@ public final class CoopLiveCombatClient {
         int streamed = shipsByNetId.size();
         noteRemovedShips(streamed);
         noteSpawnLedger();
+        noteFireRate(engine);
         reapStalePuppets(engine, nowMillis);
         if (arenaStartedAtMillis > 0 && nowMillis - arenaStartedAtMillis < STATE_STALL_MILLIS * 2) {
             return; // the first states cannot have arrived yet; do not cry wolf on frame one
@@ -741,6 +775,41 @@ public final class CoopLiveCombatClient {
         String failures = spawns.failureSummary();
         CoopLog.info(CoopLiveCombatClient.class, "Coop puppet arena: " + spawns.healthLine()
                 + (failures.isEmpty() ? "" : "; still missing: " + failures));
+    }
+
+    /**
+     * The fire-rate line, once per health tick: the shots this hull actually put into this engine,
+     * the authority's shots this arena received, and the two clocks that could speed a cooldown up.
+     * One grep answers "is the local hull also firing" ({@code shotsLocal}) and "is this arena's
+     * clock the authority's" ({@code weaponTimeMult}/{@code engineTimeMult}).
+     */
+    private void noteFireRate(CombatEngineAPI engine) {
+        int seat = session.pilotedShipNetId();
+        int shotsLocal = localFireProbe.drain();
+        int shotsAuthority = authorityShotsThisWindow;
+        authorityShotsThisWindow = 0;
+        if (seat <= 0) {
+            return;
+        }
+        float weaponMult = 1f;
+        ShipAPI hull = shipsByNetId.get(seat);
+        try {
+            if (hull != null && hull.getMutableStats() != null && hull.getMutableStats().getTimeMult() != null) {
+                weaponMult = hull.getMutableStats().getTimeMult().getModifiedValue();
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            weaponMult = 1f;
+        }
+        float engineMult = 1f;
+        try {
+            if (engine != null && engine.getTimeMult() != null) {
+                engineMult = engine.getTimeMult().getModifiedValue();
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            engineMult = 1f;
+        }
+        CoopLog.info(CoopLiveCombatClient.class,
+                CoopFireRateProbe.line(seat, shotsLocal, shotsAuthority, weaponMult, engineMult));
     }
 
     /**
@@ -1773,6 +1842,10 @@ public final class CoopLiveCombatClient {
         for (ProjectileSpawn ps : batch.spawns()) {
             if (projectilesById.containsKey(ps.projId()) || ps.weaponId().isEmpty()) {
                 continue;
+            }
+            if (ps.sourceShipNetId() == session.pilotedShipNetId() && ps.sourceShipNetId() > 0) {
+                // The authority's shots for the seat: the real fire rate, for CoopFireRateProbe.line.
+                authorityShotsThisWindow++;
             }
             try {
                 ShipAPI src = shipsByNetId.get(ps.sourceShipNetId());

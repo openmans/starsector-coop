@@ -174,6 +174,15 @@ public final class CoopLiveCombatAuthority {
     /** One live pilot seat per client. A 1:1 battle has exactly one, the partner's. */
     private final Map<String, PilotSeat> seatsByPlayer = new LinkedHashMap<>();
     /**
+     * Shots per hull net id, counted where the authority already walks every projectile (a new
+     * {@code TrackedProj} is a new shot), so the fire-rate line costs no extra scan. See
+     * {@link CoopFireRateProbe}.
+     */
+    private final Map<Integer, Integer> shotsByNetId = new HashMap<>();
+    private static final long FIRE_RATE_LOG_INTERVAL_MILLIS = 5_000L;
+    private long nextFireRateLogAtMillis;
+
+    /**
      * R5 PvP: the duel's end-condition state machine, one per arena. Created on the first pvp frame
      * and cleared with the rest of the per-battle state, so a re-armed arena starts a fresh clock.
      */
@@ -1127,6 +1136,8 @@ public final class CoopLiveCombatAuthority {
             }
         }
         CoopRemotePilotShipAI ai = new CoopRemotePilotShipAI(ship, netId, id, session, clockMillis);
+        // The pilot's target arrives as a net id: this is the map that turns it back into a hull.
+        ai.setShipLookup(this::shipOfNetId);
         seatsByPlayer.put(id, new PilotSeat(id, ship, netId, ai));
         lastSeatNetIdByPlayer.put(id, netId);
         if (!id.isEmpty()) {
@@ -1739,6 +1750,10 @@ public final class CoopLiveCombatAuthority {
                     Vector2f loc = p.getLocation();
                     Vector2f vel = p.getVelocity();
                     int srcNetId = p.getSource() == null ? 0 : shipToNetId.getOrDefault(p.getSource(), 0);
+                    if (srcNetId > 0) {
+                        // A new projectile is a shot: the same walk that streams spawns counts them.
+                        shotsByNetId.merge(srcNetId, 1, Integer::sum);
+                    }
                     String weaponId = p.getWeapon() != null && p.getWeapon().getId() != null
                             ? p.getWeapon().getId()
                             : (p.getProjectileSpecId() != null ? p.getProjectileSpecId() : "");
@@ -1803,6 +1818,38 @@ public final class CoopLiveCombatAuthority {
             transport.sendTcp(CoopMessages.Type.COMBAT_PROJ_HIT,
                     CoopCombatNetCodec.encodeProjHits(new ProjectileHitBatch(battleId, hits)));
         }
+        noteFireRate(engine, clockMillis.getAsLong());
+    }
+
+    /**
+     * The authority's half of the fire-rate line: the real shots each seated hull fired since the last
+     * tick, next to the two clocks that could make a client's cooldowns run faster than vanilla's.
+     * {@code shotsLocal=-1} says "this side has no local copy to answer for" - the client's own
+     * {@code shotsLocal} is the number that must stay 0.
+     */
+    private void noteFireRate(CombatEngineAPI engine, long nowMillis) {
+        if (nowMillis < nextFireRateLogAtMillis) {
+            return;
+        }
+        nextFireRateLogAtMillis = nowMillis + FIRE_RATE_LOG_INTERVAL_MILLIS;
+        Set<Integer> hulls = new LinkedHashSet<>();
+        for (PilotSeat seat : seatsByPlayer.values()) {
+            if (seat.netId > 0) {
+                hulls.add(seat.netId);
+            }
+        }
+        hulls.addAll(shotsByNetId.keySet());
+        if (hulls.isEmpty()) {
+            return;
+        }
+        float engineMult = safeEngineTimeMult(engine);
+        for (int netId : hulls) {
+            int shots = shotsByNetId.getOrDefault(netId, 0);
+            CoopLog.info(CoopLiveCombatAuthority.class,
+                    CoopFireRateProbe.line(netId, -1, shots, safeShipTimeMult(netIdToShip.get(netId)),
+                            engineMult));
+        }
+        shotsByNetId.clear();
     }
 
     private void streamShipStates(CombatEngineAPI engine, String battleId, List<ShipAPI> allShips,

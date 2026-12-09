@@ -185,10 +185,29 @@ public final class CoopCombatNetCodec {
         }
     }
 
+    /**
+     * One frame of the pilot's input.
+     *
+     * <p>{@code targetNetId} is the ship the pilot selected with vanilla's own target action
+     * ({@code SHIP_TARGET_SHIP}), as a net id, {@code 0} meaning "no target". It is a
+     * <em>trailing</em> field of the binary body: a frame from a pre-target build is 24 bytes and
+     * decodes to {@code 0} ("the peer does not choose targets"), and an old decoder ignores the
+     * four bytes it does not know. See {@link CoopPilotTarget} for why the target travels as the
+     * engine's own result instead of as a click.
+     */
     public record PilotInput(String battleId, int seq, int shipNetId, int commandMask,
-                             float mouseX, float mouseY, int selectedGroup, int autofireMask) {
+                             float mouseX, float mouseY, int selectedGroup, int autofireMask,
+                             int targetNetId) {
+
+        /** The 0.5.2 shape, so every older caller and fixture stays a compile-time no-op. */
+        public PilotInput(String battleId, int seq, int shipNetId, int commandMask,
+                          float mouseX, float mouseY, int selectedGroup, int autofireMask) {
+            this(battleId, seq, shipNetId, commandMask, mouseX, mouseY, selectedGroup, autofireMask, 0);
+        }
+
         public PilotInput {
             battleId = safe(battleId);
+            targetNetId = CoopPilotTarget.normalise(targetNetId, shipNetId);
         }
     }
 
@@ -563,7 +582,10 @@ public final class CoopCombatNetCodec {
     // ---- COMBAT_INPUT (compact binary + Base64, ~44 chars) --------------------------------------
 
     public static String encodeInput(PilotInput in) {
-        ByteBuffer buf = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN);
+        // 23 bytes of the 0.5.2 body, one pad byte, then the trailing target net id: 28 total. The
+        // pad keeps the id four-byte aligned, so an older decoder reads the same first 23 bytes it
+        // always did and simply never looks at the tail.
+        ByteBuffer buf = ByteBuffer.allocate(28).order(ByteOrder.LITTLE_ENDIAN);
         buf.putInt(in.seq());
         buf.putInt(in.shipNetId());
         buf.putInt(in.commandMask());
@@ -572,6 +594,7 @@ public final class CoopCombatNetCodec {
         buf.put((byte) (in.selectedGroup() & 0xFF));
         buf.putShort((short) (in.autofireMask() & 0xFFFF));
         buf.put((byte) 0);
+        buf.putInt(in.targetNetId());
         return CoopDelimited.field(in.battleId()) + "|"
                 + Base64.getEncoder().encodeToString(buf.array());
     }
@@ -600,7 +623,10 @@ public final class CoopCombatNetCodec {
                 group = -1;
             }
             int autoMask = buf.getShort() & 0xFFFF;
-            return new PilotInput(f.get(0), seq, shipNetId, mask, mx, my, group, autoMask);
+            // The target net id is a trailing optional field: a 24-byte frame from a pre-target
+            // build ends here and means "this peer does not choose targets".
+            int targetNetId = raw.length >= 28 ? buf.getInt(24) : 0;
+            return new PilotInput(f.get(0), seq, shipNetId, mask, mx, my, group, autoMask, targetNetId);
         } catch (IllegalArgumentException ex) {
             return null;
         }
