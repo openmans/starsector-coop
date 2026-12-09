@@ -10,6 +10,7 @@ import java.util.Base64;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -60,16 +61,127 @@ class CoopPilotTargetTest {
 
     @Test
     void theTwoLogLinesAreTheGrepsTheNextReportStartsWith() {
-        assertEquals("Coop pilot target: netId=1 -> target=5 hull=apogee from=click",
-                CoopPilotTarget.clientLogLine(1, 5, "apogee"));
-        assertEquals("Coop pilot target: netId=1 -> target=none hull=apogee from=click",
-                CoopPilotTarget.clientLogLine(1, 0, "apogee"));
-        assertEquals("Coop pilot target: netId=1 -> target=5 hull=? from=click",
-                CoopPilotTarget.clientLogLine(1, 5, null));
+        assertEquals("Coop target: seat netId=1 under=5 hull=apogee vanilla=5 wrote=5 reason=ok",
+                CoopPilotTarget.clientLogLine(1, 5, "apogee", 5, 5, CoopPilotTarget.Reason.OK));
+        assertEquals("Coop target: seat netId=1 under=none hull=apogee vanilla=none wrote=none"
+                        + " reason=ok",
+                CoopPilotTarget.clientLogLine(1, 0, "apogee", 0, 0, CoopPilotTarget.Reason.OK));
+        assertEquals("Coop target: seat netId=1 under=4 hull=? vanilla=none wrote=4"
+                        + " reason=refused-targetable",
+                CoopPilotTarget.clientLogLine(1, 4, null, 0, 4,
+                        CoopPilotTarget.Reason.REFUSED_TARGETABLE));
         assertEquals("Coop pilot target applied netId=1 target=5",
                 CoopPilotTarget.authorityLogLine(1, 5));
         assertEquals("Coop pilot target applied netId=1 target=none",
                 CoopPilotTarget.authorityLogLine(1, 0));
+        assertEquals("Coop pilot target refused netId=1 target=7 reason=null",
+                CoopPilotTarget.refusalLogLine(1, 7, "null"));
+        assertEquals("Coop pilot target refused netId=1 target=7 reason=not-targetable",
+                CoopPilotTarget.refusalLogLine(1, 7, "not-targetable"));
+    }
+
+    @Test
+    void anySideIsATargetTheRuleNeverAsksWhoseHullItIs() {
+        // The 0.5.4 report was "only my own summoned hulls". The rule has no owner argument at all:
+        // an own hull, an enemy, a neutral (owner 100) and an ally are the same case here, and the
+        // only things that can refuse one are "no net id" and "already a wreck".
+        assertTrue(CoopPilotTarget.canTakeAsTarget(true, true, false), "any live hull the arena names");
+        assertFalse(CoopPilotTarget.canTakeAsTarget(false, true, false), "a hull with no net id cannot travel");
+        assertFalse(CoopPilotTarget.canTakeAsTarget(true, false, false), "a dead hull is not a target");
+        assertFalse(CoopPilotTarget.canTakeAsTarget(true, true, true), "a wreck is not a target");
+
+        // Selecting an enemy, an own hull and a neutral id is the same call and the same answer.
+        for (int id : new int[]{2, 4, 9}) {
+            CoopPilotTarget.Choice c = CoopPilotTarget.choose(CoopPilotTarget.Seen.NONE, 0,
+                    true, id, 1, 0);
+            assertEquals(id, c.netId(), "hull " + id + " is taken whatever side it is on");
+            assertEquals(CoopPilotTarget.Reason.REFUSED_TARGETABLE, c.reason(),
+                    "vanilla refused it, so the mod writes it itself");
+            assertTrue(c.writeLocalTarget());
+        }
+    }
+
+    @Test
+    void theCursorBoxIsVanillaSOwnRadiusPlusSlack() {
+        assertTrue(CoopPilotTarget.cursorHits(0f, 50f));
+        assertTrue(CoopPilotTarget.cursorHits(170f, 50f), "radius + 120 is vanilla's own tolerance");
+        assertFalse(CoopPilotTarget.cursorHits(171f, 50f));
+        assertTrue(CoopPilotTarget.cursorHits(120f, 0f), "a zero-radius hull still has the slack");
+        assertFalse(CoopPilotTarget.cursorHits(121f, 0f));
+    }
+
+    @Test
+    void vanillaSAnswerTravelsUnchanged() {
+        CoopPilotTarget.Choice c = CoopPilotTarget.choose(CoopPilotTarget.Seen.KNOWN, 4,
+                true, 4, 1, 0);
+        assertEquals(4, c.netId());
+        assertEquals(CoopPilotTarget.Reason.OK, c.reason());
+        assertFalse(c.writeLocalTarget(), "vanilla already wrote it: the mod must not write twice");
+
+        // The same key on the hull that is already selected is vanilla's toggle-off.
+        CoopPilotTarget.Choice off = CoopPilotTarget.choose(CoopPilotTarget.Seen.NONE, 0,
+                true, 4, 1, 4);
+        assertEquals(0, off.netId(), "the second press clears the target");
+        assertFalse(off.writeLocalTarget());
+
+        // Its own hull is never a target.
+        assertEquals(0, CoopPilotTarget.choose(CoopPilotTarget.Seen.KNOWN, 1, false, 0, 1, 0).netId());
+    }
+
+    @Test
+    void aRefusedHullIsTakenByTheMod() {
+        CoopPilotTarget.Choice c = CoopPilotTarget.choose(CoopPilotTarget.Seen.NONE, 0,
+                true, 4, 1, 0);
+        assertEquals(4, c.netId(), "vanilla refused the hull under the cursor, the mod takes it");
+        assertEquals(CoopPilotTarget.Reason.REFUSED_TARGETABLE, c.reason());
+        assertTrue(c.writeLocalTarget(), "and writes it on the flown hull so the reticle shows");
+    }
+
+    @Test
+    void aHullTheArenaCannotNameIsNeverClearedBehindThePilotSBack() {
+        CoopPilotTarget.Choice c = CoopPilotTarget.choose(CoopPilotTarget.Seen.UNKNOWN, 0,
+                false, 0, 1, 4);
+        assertEquals(4, c.netId(), "the last selection is kept");
+        assertEquals(CoopPilotTarget.Reason.LOOKUP_MISS, c.reason());
+        assertFalse(c.writeLocalTarget());
+    }
+
+    @Test
+    void aPressThatMovesNothingSaysSoOnce() {
+        CoopPilotTarget.Choice nothing = CoopPilotTarget.choose(CoopPilotTarget.Seen.NONE, 0,
+                true, 0, 1, 0);
+        assertEquals(0, nothing.netId());
+        assertEquals(CoopPilotTarget.Reason.NO_CHANGE, nothing.reason());
+
+        CoopPilotTarget.Choice again = CoopPilotTarget.choose(CoopPilotTarget.Seen.KNOWN, 4,
+                true, 4, 1, 4);
+        assertEquals(CoopPilotTarget.Reason.NO_CHANGE, again.reason());
+
+        // A frame with no press and nothing changed is not a log line either.
+        assertEquals(CoopPilotTarget.Reason.NO_CHANGE,
+                CoopPilotTarget.choose(CoopPilotTarget.Seen.NONE, 0, false, 0, 1, 0).reason());
+    }
+
+    @Test
+    void aTargetThatDiedIsClearedExactlyOnce() {
+        // Vanilla clears its own field when the target is destroyed; a frame without a press and a
+        // value that moved is still a change, which is what writes the one line.
+        CoopPilotTarget.Choice c = CoopPilotTarget.choose(CoopPilotTarget.Seen.NONE, 0,
+                false, 0, 1, 4);
+        assertEquals(0, c.netId());
+        assertEquals(CoopPilotTarget.Reason.OK, c.reason());
+        assertTrue(CoopPilotTarget.isChange(4, c.netId()), "the clear is a change");
+    }
+
+    @Test
+    void theAuthoritySaysWhyItCouldNotUseASelection() {
+        assertEquals("null", CoopPilotTarget.refusalReason(false, false, false),
+                "the stream has not delivered that hull yet: retried, never read as a clear");
+        assertEquals("dead", CoopPilotTarget.refusalReason(true, false, false));
+        assertEquals("not-targetable", CoopPilotTarget.refusalReason(true, true, true),
+                "a wreck is alive enough for the engine but is not a target");
+        assertNull(CoopPilotTarget.refusalReason(true, true, false),
+                "a live hull is targetable on this side even where vanilla's UI vetoes it");
     }
 
     @Test

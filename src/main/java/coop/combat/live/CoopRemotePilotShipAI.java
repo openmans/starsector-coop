@@ -74,6 +74,12 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
      * is not written, which is exactly the pre-target behaviour.
      */
     private IntFunction<ShipAPI> shipLookup;
+    /**
+     * The last refused selection this hull reported, so a 60 Hz stream says why once instead of
+     * sixty times a second. {@code Integer.MIN_VALUE} means "nothing refused yet".
+     */
+    private int lastRefusedTargetNetId = Integer.MIN_VALUE;
+    private String lastRefusedReason;
     private long attachedAtMillis;
     private boolean fallbackTriggered;
     /** One-shot: the hull has been handed to vanilla AI after a long silence. */
@@ -388,12 +394,17 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
      * which is vanilla's own "the target died" behaviour.
      */
     private void applyTarget(int rawNetId) {
+        int wanted = CoopPilotTarget.normalise(rawNetId, shipNetId);
         if (shipLookup == null) {
+            // No map at all: the pilot's choice cannot be resolved on this side. One line per
+            // selection, so the log says why nothing happened instead of staying silent.
+            noteTargetRefusal(wanted, wanted > 0 ? "unknown" : null);
             return;
         }
-        int wanted = CoopPilotTarget.normalise(rawNetId, shipNetId);
         ShipAPI desired = null;
         boolean known = false;
+        boolean alive = true;
+        boolean hulk = false;
         if (wanted > 0) {
             try {
                 desired = shipLookup.apply(wanted);
@@ -403,10 +414,15 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
             known = desired != null;
             if (desired != null) {
                 try {
-                    if (desired == ship || !desired.isAlive() || desired.isHulk()) {
-                        desired = null;
-                    }
+                    alive = desired.isAlive();
+                    hulk = desired.isHulk();
                 } catch (RuntimeException | LinkageError ignored) {
+                    alive = false;
+                }
+                // A live hull is a target even where vanilla's own UI would refuse it: the mod's
+                // cursor pick exists to aim at exactly those (a modded hull, a piece), and this side
+                // only drops what cannot be aimed at at all.
+                if (desired == ship || !alive || hulk) {
                     desired = null;
                 }
             }
@@ -417,6 +433,11 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
         } catch (RuntimeException | LinkageError ignored) {
             return; // a hull that cannot answer is not one to write a target into
         }
+        // Why the pilot's selection did not land, in the same words the client uses. An id the
+        // engine has not spawned yet is "null" (retried, never treated as a clear), a wreck or an
+        // untargetable hull is "not-targetable", a ship that is gone is "dead".
+        noteTargetRefusal(wanted, desired == null
+                ? CoopPilotTarget.refusalReason(known, alive, hulk) : null);
         int applied = desired == null ? CoopPilotTarget.NONE : wanted;
         int previousApplied = appliedTargetNetId;
         // One line per real change of the applied target. A net id that does not resolve yet (a
@@ -457,6 +478,28 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
             CoopLog.warn(CoopRemotePilotShipAI.class,
                     "Coop remote pilot could not set a target on ship netId=" + shipNetId, ex);
         }
+    }
+
+    /**
+     * Says once why the pilot's selection could not be applied, and once when it can again.
+     *
+     * <p>A refusal is level-triggered state on a 60 Hz stream, so the line is written on a change of
+     * the refused target or of its reason — never every frame. {@code reason == null} means "this
+     * selection is fine", which only clears the latch.
+     */
+    private void noteTargetRefusal(int wantedNetId, String reason) {
+        if (reason == null) {
+            lastRefusedTargetNetId = Integer.MIN_VALUE;
+            lastRefusedReason = null;
+            return;
+        }
+        if (wantedNetId == lastRefusedTargetNetId && reason.equals(lastRefusedReason)) {
+            return;
+        }
+        lastRefusedTargetNetId = wantedNetId;
+        lastRefusedReason = reason;
+        CoopLog.info(CoopRemotePilotShipAI.class,
+                CoopPilotTarget.refusalLogLine(shipNetId, wantedNetId, reason));
     }
 
     /** Gives the trigger's group its autofire back (if it had any) and forgets the trigger. */

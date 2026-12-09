@@ -81,6 +81,25 @@ public final class CoopLiveCombatClient {
     private static final long INPUT_INTERVAL_MILLIS = 16L; // ~60 Hz live input stream
     private static final String PUPPET_IMMUNITY_ID = "coop_live_puppet_immunity";
     /**
+     * The hull damage multiplier a projected hull gets instead of a clean zero.
+     *
+     * <p>Zero immunity is not free: {@code Ship.isHullDamageable()} is literally
+     * {@code getHullDamageTakenMult().getModifiedValue() > 0f} ({@code starfarer_obf.jar},
+     * {@code Ship.isHullDamageable} at offset 0), and {@code Ship.isTargetable()} opens with
+     * "not hull-damageable → not targetable" (offset 15). Every puppet was therefore untargetable in
+     * vanilla: the pilot's target key press was dropped by {@code CombatState.processInput} (offsets
+     * 3532-3541) before it ever reached {@code setShipTarget}, which is the 0.5.4 report ("only my
+     * own summoned ships can be picked") and the reason the 0.5.3 log holds 66 weapon-group lines and
+     * not one target line.
+     *
+     * <p>A hair of hull damage keeps the hull targetable while staying invisible in play: armour,
+     * shield and EMP taken multipliers are still exactly zero, so nothing reaches the hull through
+     * them, and the hull's hit points are re-written from the authority's stream on every state
+     * sample ({@code applyShipStates}) — a local chip cannot accumulate. Deaths still come from the
+     * stream plus {@link #applyPuppetDeathOnce}, which lifts this key before it deals its damage.
+     */
+    static final float PUPPET_HULL_DAMAGE_EPSILON = 1e-5f;
+    /**
      * Stat keys for replicated time flow. Both are removed and re-written every state frame (see
      * {@link CoopTimeFlow}), so the product is always the authority's number and never a sum of the
      * two sides' own effects.
@@ -296,6 +315,55 @@ public final class CoopLiveCombatClient {
         // The pilot's target is replicated as a net id: the capture reads vanilla's own selection off
         // the flown hull and this map is what turns the hull back into an id.
         this.inputCapture.setTargetNetIdLookup(this::netIdOfPuppet);
+        // ... and when vanilla refuses the hull the pilot pointed at (a wreck, a piece, a modded
+        // hull that reports itself untargetable) the mod picks the hull itself, out of the same map.
+        this.inputCapture.setCursorHullLookup(this::hullUnderCursor);
+    }
+
+    /**
+     * The hull under a world-space point, for the pilot's own target pick: the nearest live puppet
+     * whose cursor box holds the point, or null.
+     *
+     * <p>This is vanilla's rule without vanilla's veto — {@code CombatState.processInput} takes the
+     * ship under the cursor inside its collision radius plus 120 units and then refuses it when
+     * {@code isTargetable()} says no. Here the veto is {@link CoopPilotTarget#canTakeAsTarget}: any
+     * live hull the arena can name, whatever side it is on — own, enemy, neutral or ally — which is
+     * exactly what the 0.5.4 report asked for ("only my own summoned ships" was the bug, not the
+     * rule).
+     */
+    private ShipAPI hullUnderCursor(float worldX, float worldY) {
+        ShipAPI best = null;
+        float bestDistance = Float.MAX_VALUE;
+        for (Map.Entry<Integer, ShipAPI> e : shipsByNetId.entrySet()) {
+            ShipAPI ship = e.getValue();
+            if (ship == null) {
+                continue;
+            }
+            try {
+                Integer netId = e.getKey();
+                if (!CoopPilotTarget.canTakeAsTarget(netId != null && netId > 0,
+                        ship.isAlive(), ship.isHulk())) {
+                    continue;
+                }
+                Vector2f loc = ship.getLocation();
+                if (loc == null) {
+                    continue;
+                }
+                float dx = loc.x - worldX;
+                float dy = loc.y - worldY;
+                float distance = (float) Math.sqrt(dx * dx + dy * dy);
+                if (!CoopPilotTarget.cursorHits(distance, ship.getCollisionRadius())) {
+                    continue;
+                }
+                if (distance < bestDistance) {
+                    bestDistance = distance;
+                    best = ship;
+                }
+            } catch (RuntimeException | LinkageError ignored) {
+                // A hull that cannot answer the cursor is not the one under it.
+            }
+        }
+        return best;
     }
 
     /** The net id of a hull in this arena, or 0 when it is not one of the puppets. */
@@ -1806,7 +1874,11 @@ public final class CoopLiveCombatClient {
 
         MutableShipStatsAPI stats = ship.getMutableStats();
         if (stats != null) {
-            stats.getHullDamageTakenMult().modifyMult(PUPPET_IMMUNITY_ID, 0f);
+            // NOT exactly 0f for the hull: see PUPPET_HULL_DAMAGE_EPSILON. A clean zero makes
+            // Ship.isTargetable() false, and then vanilla's target key refuses every hull in the
+            // arena - the pilot's own, the enemies' and the neutrals' alike.
+            stats.getHullDamageTakenMult().modifyMult(PUPPET_IMMUNITY_ID,
+                    PUPPET_HULL_DAMAGE_EPSILON);
             stats.getArmorDamageTakenMult().modifyMult(PUPPET_IMMUNITY_ID, 0f);
             stats.getShieldDamageTakenMult().modifyMult(PUPPET_IMMUNITY_ID, 0f);
             stats.getEmpDamageTakenMult().modifyMult(PUPPET_IMMUNITY_ID, 0f);
