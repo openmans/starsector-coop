@@ -1,6 +1,33 @@
 # Changelog
 
-## Не выпущено — арена живого боя больше не становится вторым боем
+## 0.5.2 — живой бой без двойного флота; фазовые корабли и time flow
+
+### Развёрнутый флот больше не разворачивается второй раз
+
+**«Вступил в бой всеми кораблями — и могу вызвать весь флот ещё раз».** Ключом идемпотентности
+деплоя был id зеркального члена флота, а он не переживает пересборку зеркала:
+`CoopFleetMirror.refreshRosterIfChanged` → `rebuildRoster` создаёт каждый корпус заново через
+`Global.getFactory().createFleetMember`, и тот же самый корабль возвращается с НОВЫМ id, тогда как
+движок по-прежнему рапортует СТАРЫЙ. Обе половины проверки (`deployedMirrorMemberIds` по старому id и
+`engineShipMemberIds` по движковому) слепли одновременно, каждый корпус пересобранного ростера выглядел
+отсутствующим, и флот спавнился заново; каждый спавн — новый `ShipAPI`, а netId на авторитете
+привязан к объекту, поэтому вторая копия уезжала как новый `COMBAT_SPAWN` и гость строил второй puppet.
+
+**Правило «один корпус — один корабль в этом бою» теперь в чистом классе `CoopMirrorDeployGuard`:**
+латч по member id, усыновление корпусов, развёрнутых другим путём, и счётчик по паре (owner, hullId),
+который пересборка зеркала не обнуляет; присутствие читается и из `getShips()`, и из
+`getDeployedCopyDFM()` обоих флот-менеджеров. Сверху закрыты два пособника: повторный `ALLY_JOIN_REPLY`
+больше не запускает деплой второй раз (латч «одно приглашение — один бой», ключ player+offerId), а
+клиентский `CoopSpawnLedger` отказывает второму netId для уже известного члена флота (истребители и
+модули станций исключены).
+
+**Диагностика:** одна INFO-строка на отказ — `Coop live combat: duplicate deploy refused member=…
+hull=… owner=… reason=present|already-spawned|hull-count-met|skipped held=…` (по одному разу на
+корпус+причину, чтобы ежесекундный ретрай не залил лог), повтор приглашения —
+`this invitation already joined this battle; ignoring the repeat`, в здоровье арены к счётчику
+`duplicates=` добавлен `duplicateHulls=`.
+
+### Арена живого боя больше не становится вторым боем
 
 **Вступая в бой всеми кораблями, игрок мог «вызвать весь флот ещё раз».** Клиентская арена живого
 боя — это настоящий кампанийный бой (`createEmptyFleet` + `ui.startBattle`), и от кампанийной половины
@@ -33,10 +60,7 @@ battle was still up (role->NONE); remaining arena frames must not be classified 
 battleId=... reason=...`, плюс `fromArena= ctxOtherFleetId= engineIsInCampaign=` в `Coop BATTLE_BEGIN
 sent` и `fromArena=` в `Coop BATTLE_END sent`.
 
-Тесты: 6169, 0 падений, 1 пропуск (+17 новых: `CoopArenaGuardTest` 9, `CoopArenaMarkerTest` +5,
-`CoopBattleBridgeTest` +3).
-
-## Не выпущено — phase-корабли и time flow в живом бою
+### Фазовые корабли и time flow в живом бою
 
 **Фазовый корпус на клиенте останавливал снаряды.** Предсказание попадания
 (`blockersForOwner`) считало твёрдой любую живую чужую посудину, включая `isPhased()`. Но фазовый
@@ -85,8 +109,10 @@ sent` и `fromArena=` в `Coop BATTLE_END sent`.
 `PhaseCloakStats` (`setExtraAlphaMult` из форсированного effect level), отдельной записи не добавляли,
 чтобы не спорить со скриптом.
 
-Тесты: 6132, 0 падений, 1 пропуск (+30 новых: `CoopTimeFlowTest` 11, `CoopCombatStateTimeFlowTest` 11,
-`CoopPhasePresentationTest` 6, плюс правила `blocksShots` в `CoopProjectileImpactTest`).
+Тесты: 6169, 0 падений, 1 известный пропуск (`CoopPortMapperLiveSpikeTest` — живой шпик без фикстуры).
+Из них +67 новых: `CoopMirrorDeployGuardTest` 14, `CoopTimeFlowTest` 11, `CoopCombatStateTimeFlowTest` 11,
+`CoopArenaGuardTest` 9, `CoopPhasePresentationTest` 6, `CoopArenaMarkerTest` +5, `CoopBattleBridgeTest` +3,
+плюс правила `blocksShots` в `CoopProjectileImpactTest` и дедуп-кейсы в `CoopSpawnLedgerTest`.
 
 ## 0.5.1 — враги на клиенте снова враги
 
