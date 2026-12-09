@@ -395,6 +395,40 @@ public final class CoopMarketSync {
         stockByShop.clear();
     }
 
+    /**
+     * R13: correct one listing from the host's verdict on a transaction.
+     *
+     * <p>The guest applies its own purchase optimistically, so its copy of the shelf is a guess
+     * until {@code MARKET_TXN_RESULT} lands. When the host accepted the line but priced it
+     * differently, or reports a different remainder (a second trader took a unit in the same tick),
+     * the authority's numbers are the ones both engines must agree on. A listing the authority says
+     * is empty is removed rather than kept at quantity 0, which is how the shelf reads everywhere
+     * else in this class.
+     *
+     * <p>Refusals do <b>not</b> come through here: nothing moved on the authority's shelf, so the
+     * guest's model is already right and its rollback is a local-cargo matter.
+     */
+    public synchronized void reconcile(String marketId, String submarketId, ItemKind kind,
+                                      String itemId, int remaining, float unitPrice) {
+        ShopKey shopKey = new ShopKey(marketId, submarketId);
+        Map<String, StockItem> stock = stockByShop.get(shopKey);
+        if (stock == null) {
+            return;
+        }
+        String key = Objects.requireNonNull(kind, "kind").name() + ":"
+                + requireText(itemId, "itemId");
+        StockItem existing = stock.get(key);
+        if (existing == null) {
+            return;
+        }
+        if (remaining <= 0) {
+            stock.remove(key);
+            return;
+        }
+        stock.put(key, new StockItem(kind, existing.itemId(), remaining,
+                unitPrice > 0f ? unitPrice : existing.unitPrice(), existing.detail()));
+    }
+
     // ---- Hire detection (Phase 12c gap 2d) ------------------------------------------------------
 
     /** Split of a market's previously-applied hireable pool into "was hired" and "still there". */

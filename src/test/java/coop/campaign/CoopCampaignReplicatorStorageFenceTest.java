@@ -209,8 +209,15 @@ class CoopCampaignReplicatorStorageFenceTest {
         FakeCargo storage = new FakeCargo(Map.of("supplies", 400));
         FakeMarket market = new FakeMarket("jangala", openMarket, storage);
         Global.setSector(market.sector());
+        // R13: the host arbitrates against its canonical model, so the locker has to be in it - in
+        // play the MARKET_OPEN snapshot puts it there before the trade screen opens. A withdrawal of
+        // something the model does not hold is refused as UNKNOWN_ITEM and never reaches the cargo.
+        CoopCampaignReplicator host = hostReplicator();
+        host.marketSync().applySnapshot("jangala", Submarkets.SUBMARKET_STORAGE,
+                List.of(new CoopMarketSync.StockItem(CoopMarketSync.ItemKind.COMMODITY, "supplies",
+                        400, 0f)));
 
-        hostReplicator().handle(CoopMessages.marketTxn("session-a", 7L, 5000L, "jangala",
+        host.handle(CoopMessages.marketTxn("session-a", 7L, 5000L, "jangala",
                 Submarkets.SUBMARKET_STORAGE, "COMMODITY", "supplies", 60, 0f, "guest-player"));
 
         assertEquals(340, storage.commodities.get("supplies"));

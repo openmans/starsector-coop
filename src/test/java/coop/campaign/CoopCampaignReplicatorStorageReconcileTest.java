@@ -288,8 +288,12 @@ class CoopCampaignReplicatorStorageReconcileTest {
         assertEquals(1, market.storage().mothballed.size(),
                 "one id must never name two hulls: a withdrawal removes the first match and the"
                         + " twin would sit in the locker forever");
+        // R13: the duplicate is now caught a layer earlier - the canonical model holds the listing a
+        // sell created, so applyTransactionChecked refuses the second line as DUPLICATE_UNIQUE before
+        // the cargo roster is touched. Either message proves the line was named and refused.
         assertTrue(appender.messages().stream()
-                        .anyMatch(m -> m.contains("c_guest-player_8f9a") && m.contains("duplicate add")),
+                        .anyMatch(m -> m.contains("c_guest-player_8f9a")
+                                && m.toUpperCase(java.util.Locale.ROOT).contains("DUPLICATE")),
                 "and it says so: " + appender.messages());
     }
 
