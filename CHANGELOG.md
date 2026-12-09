@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — reinforcement
+## 0.5.4 — подкрепление через авторитет и цель берётся на любой корпус
 
 ### Подкрепление в живом бою стало сетевой операцией
 
@@ -34,7 +34,7 @@
 авторитет на кадре discovery — `Coop reinforcement applied member=… hull=… netId=… source=reinforce`,
 а спавн-аудит получил бакет `reinforce=` (и в `bySource`, и в `refusedBySource`).
 
-Тесты: 6235, 0 падений, 1 известный пропуск. Новых +22: `CoopReinforcementTest` (17 — выбор hull,
+Тесты: см. сводку в конце раздела. Новых +22: `CoopReinforcementTest` (17 — выбор hull,
 резолв по hull id после rebuild, латч против дубликатов, лимит 10, отказы, кодирование) и 5 кейсов в
 `CoopBattleBridgeMirrorDeployTest` (реальное снятие латча и спавн, повтор = already-present, rebuild,
 отказы, лимит). `CoopMessageTypePolicyTest` пиннит новый тип в обеих таблицах.
@@ -43,6 +43,38 @@
 `fm.spawnFleetMember` принимает member из резервов зеркала посреди боя на реальном движке; что
 клиент получает `COMMAND`/seat-путь для второго корпуса так же, как для первого; что F5 не
 перехватывается ванильными контролами в конкретной сборке RC9.
+
+### Цель берётся на любой корпус: собственная защита puppet-ов её и глушила
+
+**«Выбирать могу только свои призванные корабли, ни врагов, ни жёлтых».** Причина оказалась в защите
+кукол: `configurePuppetShip` ставил КАЖДОМУ puppet-у `getHullDamageTakenMult().modifyMult(..., 0f)`. В
+движке `Ship.isHullDamageable()` — это буквально `hullDamageTakenMult > 0`, а `Ship.isTargetable()`
+начинается с `if (!isHullDamageable()) return false`; `CombatState.processInput` для `SHIP_TARGET_SHIP`
+берёт корпус под курсором и молча отбрасывает его на `!isTargetable()`. То есть в ванили не было
+targetable **ни одного** корпуса арены — ни врага, ни нейтрала, поэтому и строка `Coop pilot target` в
+логе не появлялась ни разу.
+
+- Множитель урона по корпусу puppet-а стал `1e-5` (`PUPPET_HULL_DAMAGE_EPSILON`): ваниль снова берёт
+  цель, а видимого урона кукла не получает — hp всё равно перезаписывается из потока каждый сэмпл,
+  смерть идёт через `applyPuppetDeathOnce` (ключ снимается перед нанесением урона). Жёсткость, щит и
+  EMP остались ровно `0f`.
+- **Фолбэк без ванильного вето:** если корпус под курсором есть в карте арены, а ваниль промолчала,
+  мод сам ставит цель на пилотируемый корпус и шлёт netId (`CoopPilotTarget.choose`,
+  `hullUnderCursor` с боксом `radius + 120`). Повторное нажатие на уже выбранный корпус снимает цель —
+  как в ванили. Отказ только раненому/мёртвому/без netId.
+- **Диагностика:** `Coop target: seat netId=… under=… hull=… vanilla=… wrote=… reason=no-change|lookup-miss|refused-targetable|ok`
+  одной строкой на нажатие/смену и `Coop pilot target refused netId=… target=… reason=null|dead|not-targetable|unknown`
+  на авторитете.
+
+**Что осталось честно сказать:** нейтральный корпус (owner 100, «жёлтый») клиент по-прежнему сводит к
+своей стороне (`owner == 1 ? 1 : 0`), поэтому он рисуется зелёным. Целиться в него теперь можно, а
+цвет и сторона — отдельная задача (нужна третья сторона у всей арены). Песочница ставит такой же
+нулевой множитель через `keepInvulnerable` — там ловушка та же и не тронута.
+
+Тесты: 6243, 0 падений, 1 известный пропуск. Новых +30: `CoopReinforcementTest` (17),
+`CoopPilotTargetTest` (+8: враг/нейтрал/свой одинаково, фолбэк при отказе ванили, снятие цели повторным
+нажатием, lookup-miss, мёртвая цель, курсорный бокс), плюс кейсы в `CoopBattleBridgeMirrorDeployTest`,
+`CoopAuthoritySpawnGateTest` и `CoopMessageTypePolicyTest`.
 
 ## 0.5.3 — цель пилота, честный темп огня и один спавн на корпус
 
