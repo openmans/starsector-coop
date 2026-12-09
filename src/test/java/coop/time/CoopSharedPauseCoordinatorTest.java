@@ -10,23 +10,44 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class CoopSharedPauseCoordinatorTest {
 
     @Test
-    void effectivePausedIsOrOfHostGuestKeyGuestScreenAndCombatIntents() {
+    void effectivePausedIsOrOfHostGuestKeyGuestScreenAndClusterIntents() {
         for (int mask = 0; mask < 16; mask++) {
             boolean host = (mask & 1) != 0;
             boolean key = (mask & 2) != 0;
             boolean screen = (mask & 4) != 0;
-            boolean combat = (mask & 8) != 0;
+            boolean cluster = (mask & 8) != 0;
 
             CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
             coordinator.setHostPauseIntent(host);
             // Distinct, increasing seqs so both guest intents are applied (last-writer-wins debounce).
             coordinator.applyGuestKeyPauseIntent(key, 1L);
             coordinator.applyGuestScreenPauseIntent(screen, 2L);
-            coordinator.setEitherInCombat(combat);
+            if (cluster) {
+                coordinator.applyClusterPauseIntent("guest-b", true, 3L, "core:jangala");
+            }
 
-            boolean expected = host || key || screen || combat;
+            boolean expected = host || key || screen || cluster;
             assertEquals(expected, coordinator.effectivePaused(),
-                    "host=" + host + " key=" + key + " screen=" + screen + " combat=" + combat);
+                    "host=" + host + " key=" + key + " screen=" + screen + " cluster=" + cluster);
+        }
+    }
+
+    /**
+     * R13 invariant 2: a fight is not an ask. The world keeps ticking while anybody is in combat -
+     * for both values of {@code coop.liveWorldInCombat}, which is why the option is now only stored.
+     */
+    @Test
+    void combatNeverPausesTheWorldWhateverLiveWorldInCombatSays() {
+        for (boolean liveWorldInCombat : new boolean[]{true, false}) {
+            CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+            coordinator.setLiveWorldInCombat(liveWorldInCombat);
+            coordinator.setEitherInCombat(true);
+
+            assertTrue(coordinator.eitherInCombat(), "the fact is still tracked");
+            assertFalse(coordinator.effectivePaused(),
+                    "combat must not stop the world, liveWorldInCombat=" + liveWorldInCombat);
+            assertFalse(coordinator.effectiveFastForward(),
+                    "and fast-forward stays refused while a player fights");
         }
     }
 
@@ -185,6 +206,38 @@ class CoopSharedPauseCoordinatorTest {
         assertEquals(11L, CoopMessages.requiredPayloadLong(decoded, "intentSeq"));
     }
 
+    /**
+     * R13 wire shape: the cluster key is a TAIL optional field, so a frame without one is
+     * byte-for-byte what the pre-R13 protocol sent - which is exactly what an older peer keeps
+     * receiving from a newer build that has nothing to stamp.
+     */
+    @Test
+    void theClusterKeyIsAnOptionalTailFieldOnPauseIntent() {
+        CoopMessages.Message plain = CoopMessages.pauseIntent("session-z", 4L, 7000L,
+                CoopMessages.PauseSource.KEY, true, 11L,
+                CoopMessages.PauseReason.KEY, "", "system:corvus");
+        CoopMessages.Message stamped = CoopMessages.pauseIntent("session-z", 4L, 7000L,
+                CoopMessages.PauseSource.KEY, true, 11L,
+                CoopMessages.PauseReason.KEY, "", "system:corvus", "place:corvus");
+
+        assertFalse(CoopMessages.encode(plain).contains("clusterKey"),
+                "an unstamped intent must not grow a field: " + CoopMessages.encode(plain));
+        assertEquals("", CoopMessages.payload(plain).optionalString("clusterKey", ""));
+
+        assertEquals("place:corvus", CoopMessages.payload(
+                CoopMessages.decode(CoopMessages.encode(stamped))).optionalString("clusterKey", ""));
+        assertTrue(CoopMessages.encode(stamped).contains("clusterKey"),
+                "the key is in the body: " + CoopMessages.encode(stamped));
+        assertTrue(CoopMessages.encode(stamped).indexOf("clusterKey")
+                        > CoopMessages.encode(stamped).indexOf("where"),
+                "and it is appended after the R8.5 location field: " + CoopMessages.encode(stamped));
+
+        // A blank key is the same as none at all: what a client with no sector produces.
+        assertEquals(CoopMessages.encode(plain), CoopMessages.encode(CoopMessages.pauseIntent(
+                "session-z", 4L, 7000L, CoopMessages.PauseSource.KEY, true, 11L,
+                CoopMessages.PauseReason.KEY, "", "system:corvus", "  ")));
+    }
+
     // ---- Phase 20.2 reconnect hold ----------------------------------------------------------------
 
     @Test
@@ -221,7 +274,7 @@ class CoopSharedPauseCoordinatorTest {
     // ---- Phase 25: allowGuestPause + global any-player pause & fast-forward toggle ----------------
 
     @Test
-    void allowGuestPauseFalseIgnoresGuestKeyPauseButKeepsScreenCombatAndReconnectPauses() {
+    void allowGuestPauseFalseIgnoresGuestKeyPauseButKeepsScreenClusterAndReconnectPauses() {
         CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
         coordinator.setAllowGuestPause(false);
 
@@ -232,10 +285,11 @@ class CoopSharedPauseCoordinatorTest {
         assertTrue(coordinator.effectivePaused(), "screen pause is never gated by allowGuestPause");
 
         coordinator.applyGuestScreenPauseIntent(false, 3L);
-        coordinator.setEitherInCombat(true);
-        assertTrue(coordinator.effectivePaused(), "combat pause is never gated");
+        // The policy gate for an R13 press lives in the pump, which knows whether the frame was a
+        // manual press (gated) or the bridge lever (exempt); at this level a cluster intent applies.
+        coordinator.applyClusterPauseIntent("guest-1", true, 4L, "core:jangala");
+        assertTrue(coordinator.effectivePaused(), "a cluster press is always applied by the host");
 
-        coordinator.setEitherInCombat(false);
         coordinator.setReconnectHold(true);
         assertTrue(coordinator.effectivePaused(), "reconnect hold is never gated");
     }
@@ -309,15 +363,14 @@ class CoopSharedPauseCoordinatorTest {
     }
 
     @Test
-    void liveWorldInCombatKeepsWorldUnpausedAndDisablesFastForward() {
+    void fastForwardIsRefusedDuringCombatAndComesBackAfterIt() {
         CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
-        coordinator.setLiveWorldInCombat(true);
         assertTrue(coordinator.applyGuestFastForwardIntent("guest-1", true, 1L));
         assertTrue(coordinator.effectiveFastForward());
 
         coordinator.setEitherInCombat(true);
         assertFalse(coordinator.effectivePaused(),
-                "Bannerlord-style live combat mode must not pause the campaign world");
+                "R13: combat no longer pauses the campaign world");
         assertFalse(coordinator.effectiveFastForward(),
                 "fast-forward must be blocked while any player is in combat");
 

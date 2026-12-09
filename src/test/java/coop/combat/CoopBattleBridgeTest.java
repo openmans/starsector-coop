@@ -65,7 +65,7 @@ class CoopBattleBridgeTest {
     // ---- combat pause intent, both directions ----------------------------------------------------
 
     @Test
-    void hostFightingAssertsTheCombatPauseImmediately() {
+    void hostFightingAssertsTheCombatFactImmediatelyButDoesNotPauseTheWorld() {
         Fixture fixture = Fixture.host();
 
         fixture.bridge.onCombatFrame(fixture.engine(List.of()), 1000L);
@@ -73,7 +73,9 @@ class CoopBattleBridgeTest {
         // Asserted inside beginLocalBattle, not on the next pump frame: the host pump is about to
         // stop advancing for the whole battle, so a deferred assert might never run.
         assertTrue(fixture.pause.eitherInCombat());
-        assertTrue(fixture.pause.effectivePaused());
+        // R13: the fight is a fact the bridge publishes, not a pause. The world keeps ticking at 1x.
+        assertFalse(fixture.pause.effectivePaused(),
+                "R13: a battle does not stop the shared campaign world");
         assertEquals(CoopMessages.Type.BATTLE_BEGIN, fixture.service.sent.get(0).type());
     }
 

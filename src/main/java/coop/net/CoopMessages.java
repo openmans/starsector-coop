@@ -1182,6 +1182,26 @@ public final class CoopMessages {
     public static Message pauseIntent(String sessionId, long seq, long sentAtMillis,
                                       PauseSource source, boolean paused, long intentSeq,
                                       PauseReason reason, String target, String where) {
+        return pauseIntent(sessionId, seq, sentAtMillis, source, paused, intentSeq, reason, target,
+                where, null);
+    }
+
+    /**
+     * R13: the same intent stamped with the cluster it was cast in, as the tail field
+     * {@code clusterKey}.
+     *
+     * <p>The key is opaque on the wire: the sender's cluster (the battle, the location, the
+     * hyperspace cell) and the receiver's are compared as strings, and an intent cast in a cluster
+     * the receiver is not in is refused rather than stored. A blank key appends nothing, so a frame
+     * from a caller with no cluster - and every frame of an older peer - is byte-for-byte the
+     * pre-R13 shape, which is what keeps the global behaviour intact for them.
+     *
+     * @param clusterKey the sender's cluster key, or null/blank to send the global pre-R13 intent
+     */
+    public static Message pauseIntent(String sessionId, long seq, long sentAtMillis,
+                                      PauseSource source, boolean paused, long intentSeq,
+                                      PauseReason reason, String target, String where,
+                                      String clusterKey) {
         Objects.requireNonNull(source, "source");
         StringBuilder body = new StringBuilder(96);
         body.append("{\"source\":\"").append(source.name()).append("\",")
@@ -1198,6 +1218,11 @@ public final class CoopMessages {
         String place = where == null ? "" : where.trim();
         if (!place.isEmpty()) {
             body.append(",\"where\":\"").append(escapeJson(place)).append('"');
+        }
+        // R13: the cluster, appended last so every pre-R13 frame keeps its exact bytes.
+        String cluster = clusterKey == null ? "" : clusterKey.trim();
+        if (!cluster.isEmpty()) {
+            body.append(",\"clusterKey\":\"").append(escapeJson(cluster)).append('"');
         }
         body.append('}');
         return new Message(Type.PAUSE_INTENT, requireText(sessionId, "sessionId"), seq, sentAtMillis,

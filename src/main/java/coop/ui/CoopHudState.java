@@ -118,7 +118,14 @@ public record CoopHudState(String roleBadge,
     public static final String HOLDER_GUEST = "guest";
     /** Raw holder token: the guest has a blocking screen open. */
     public static final String HOLDER_GUEST_SCREEN = "guest screen";
-    /** Raw holder token: either player is in combat. */
+    /**
+     * R13 raw holder token: the guest's explicit pause, stamped with the cluster both players are in
+     * and therefore applying to this world. Distinct from {@link #HOLDER_GUEST} (the pre-R13 global
+     * key intent) because the two behave differently for the player reading the line: one freezes the
+     * world for everybody, the other freezes the cluster they share.
+     */
+    public static final String HOLDER_GUEST_CLUSTER = "guest cluster";
+    /** Raw holder token: either player is in combat. R13: no longer a holder; see the class notes. */
     public static final String HOLDER_COMBAT = "combat";
     /**
      * Raw holder token: the Phase 20.2 grace window is holding the world while a dropped partner is
@@ -164,6 +171,7 @@ public record CoopHudState(String roleBadge,
      *   <tr><td>host</td><td>you</td><td>host</td></tr>
      *   <tr><td>guest</td><td>guest</td><td>you</td></tr>
      *   <tr><td>guest screen</td><td>guest's screen</td><td>your screen</td></tr>
+     *   <tr><td>guest cluster</td><td>guest's cluster pause</td><td>your cluster pause</td></tr>
      *   <tr><td>combat</td><td>combat</td><td>combat</td></tr>
      * </table>
      *
@@ -187,6 +195,7 @@ public record CoopHudState(String roleBadge,
                 case HOLDER_HOST -> "you";
                 case HOLDER_GUEST -> "guest";
                 case HOLDER_GUEST_SCREEN -> "guest's screen";
+                case HOLDER_GUEST_CLUSTER -> "guest's cluster pause";
                 default -> raw;
             };
         }
@@ -194,10 +203,30 @@ public record CoopHudState(String roleBadge,
             return switch (raw) {
                 case HOLDER_GUEST -> "you";
                 case HOLDER_GUEST_SCREEN -> "your screen";
+                case HOLDER_GUEST_CLUSTER -> "your cluster pause";
                 default -> raw;
             };
         }
         return raw;
+    }
+
+    /**
+     * The holder wording for an R13 cluster pause, naming <em>who</em> froze the cluster.
+     *
+     * <p>The raw token alone cannot carry a name: {@link #HOLDER_GUEST_CLUSTER} says that the other
+     * player asked for the pause, not which of several guests did. The pump knows the id and the
+     * roster knows the name, so it comes in here and the wording - the local/remote split included -
+     * stays in one place where it can be asserted without a sector.
+     *
+     * @param ownerName   the partner's display name, or null/blank when the roster has none
+     * @param localRole   the role of the client doing the reading
+     */
+    public static String clusterHolder(String ownerName, CoopConnectionRole localRole) {
+        String name = ownerName == null ? "" : ownerName.trim();
+        if (localRole == CoopConnectionRole.GUEST) {
+            return "you (cluster pause)";
+        }
+        return name.isEmpty() ? "guest (cluster pause)" : "guest " + name + " (cluster pause)";
     }
 
     /** Preferred separator: U+00B7 MIDDLE DOT, used when the loaded font actually has that glyph. */
