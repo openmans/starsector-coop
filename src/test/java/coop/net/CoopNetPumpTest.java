@@ -847,7 +847,12 @@ class CoopNetPumpTest {
     }
 
     @Test
-    void guestBlocksWorldInteractionWhileHostClaimIsActive() {
+    /**
+     * R13 parity (second live run): a partner's claim is a status line, not a lock. It used to stop
+     * the local dialog from opening and freeze world input, and a claim has no expiry - one dropped
+     * release left the other player with a dock dialog he could not use.
+     */
+    void guestIsInformedOfTheHostsClaimButNotLockedByIt() {
         RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
         CoopSessionState session = activeGuestSession();
         RecordingCampaignUi ui = new RecordingCampaignUi(null);
@@ -861,9 +866,10 @@ class CoopNetPumpTest {
         pump.advance(0f);
         pump.advance(0f);
 
-        assertEquals(2, ui.disallowInteractionCount);
+        assertEquals(0, ui.disallowInteractionCount);
         assertEquals(List.of("Remote player is interacting: Jangala"), ui.messages);
-        assertEquals(List.of(true, true), timeLock.interactionBlocks);
+        // Never blocked: both players interact with the world independently.
+        assertFalse(timeLock.interactionBlocks.contains(Boolean.TRUE));
 
         service.inbound.add(CoopMessages.interactionRelease(
                 "session-a", 9L, 1300L, "market-1", "host-player"));

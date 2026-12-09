@@ -1141,6 +1141,15 @@ public class CoopNetPump implements EveryFrameScript {
     private long lightPreclaimTouchedAt;
     private long lightPreclaimNextSendAt;
     private String lastBlockedEntityName;
+    /**
+     * R13 live test (empty dock dialog): when a {@code hasOptions() == false} dialog is on screen the
+     * player is in a window with nothing to press. We cannot always tell why vanilla built it that
+     * way, so after this grace the dialog is closed and the incident is logged - a softlock is worse
+     * than a closed window.
+     */
+    private static final long EMPTY_DIALOG_GRACE_MILLIS = 1_500L;
+    private long emptyDialogSinceMillis;
+    private int emptyDialogIdentity;
     /** Phase 30 bridge lever: a guest-side screen-level pause intent asserted by the agent bridge. */
     private boolean bridgePauseIntent;
     /**
@@ -12595,6 +12604,7 @@ public class CoopNetPump implements EveryFrameScript {
             detectLocalInteraction(sector);
             applyLocalBlocking(sector);
             pollClaimWait();
+            guardAgainstAnEmptyDialog(clockMillis.getAsLong());
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopNetPump.class, "Failed to sync coop interaction gate", ex);
         }
@@ -12926,19 +12936,75 @@ public class CoopNetPump implements EveryFrameScript {
         log("outbound", release);
     }
 
+    /**
+     * R13 live test: a dock dialog with an empty option panel ("Ваши действия" and nothing under it).
+     *
+     * <p>Reported live: opening trade at a station produced a window with no options at all, and the
+     * only way out was to force-quit. Whatever built that window - a rule that failed, a fleet mirror
+     * vanilla cannot talk to, or a claim from a build that locked interactions - the player must never
+     * be left in it. After {@link #EMPTY_DIALOG_GRACE_MILLIS} the dialog is dismissed as a cancel and
+     * one line says so, so the next report can be matched to a log entry instead of a screenshot.
+     */
+    private void guardAgainstAnEmptyDialog(long nowMillis) {
+        try {
+            SectorAPI sector = Global.getSector();
+            CampaignUIAPI ui = sector == null ? null : sector.getCampaignUI();
+            InteractionDialogAPI dialog = ui == null ? null : ui.getCurrentInteractionDialog();
+            if (dialog == null || dialog.getOptionPanel() == null
+                    || dialog.getOptionPanel().hasOptions()) {
+                emptyDialogSinceMillis = 0L;
+                emptyDialogIdentity = 0;
+                return;
+            }
+            int identity = System.identityHashCode(dialog);
+            if (emptyDialogSinceMillis == 0L || identity != emptyDialogIdentity) {
+                emptyDialogSinceMillis = nowMillis;
+                emptyDialogIdentity = identity;
+                return;
+            }
+            if (nowMillis - emptyDialogSinceMillis < EMPTY_DIALOG_GRACE_MILLIS) {
+                return;
+            }
+            String target = "";
+            try {
+                com.fs.starfarer.api.campaign.SectorEntityToken t = dialog.getInteractionTarget();
+                if (t != null && t.getName() != null) {
+                    target = t.getName().trim();
+                }
+            } catch (RuntimeException ignored) {
+                // A dying dialog can refuse every read; the dismissal below is what matters.
+            }
+            CoopLog.warn(CoopNetPump.class, "Coop closed an interaction dialog with no options"
+                    + " target=\"" + target + "\" after " + EMPTY_DIALOG_GRACE_MILLIS + " ms");
+            coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                    "The window had no actions - closed it. Reopen if it happens again.",
+                    "Окно было без действий — закрыл. Если повторится, открой заново."),
+                    null, coop.ui.CoopFeed.Severity.IMPORTANT);
+            emptyDialogSinceMillis = 0L;
+            emptyDialogIdentity = 0;
+            dialog.dismissAsCancel();
+        } catch (RuntimeException | LinkageError ex) {
+            emptyDialogSinceMillis = 0L;
+            emptyDialogIdentity = 0;
+        }
+    }
+
     private void applyLocalBlocking(SectorAPI sector) {
         String localPlayerId = sessionState.localPlayerId();
         CoopInteractionClaim blocking = localPlayerId == null
                 ? null
                 : interactionGate.blockingClaimFor(localPlayerId);
+        // R13 parity (second live run): a partner's interaction is NEWS, not a lock.
+        //
+        // The claim used to stop the local dialog from opening (`setDisallowPlayerInteractionsForOneFrame`)
+        // and lock the guest's world input, and a claim has no expiry: one dropped release or one
+        // dock left behind meant the other player could not open that station at all - the player saw
+        // the dock dialog with an empty option panel and no way to recover. Interactions are
+        // independent by decision (see R13 "паритет"), so the claim now only feeds a status line and
+        // the market/trade paths keep their own correctness (MARKET_TXN verdicts, the snapshot gate).
         if (blocking != null) {
             CampaignUIAPI ui = sector.getCampaignUI();
-            if (ui != null) {
-                // Engine-level guard: stop a new interaction dialog from opening this frame.
-                ui.setDisallowPlayerInteractionsForOneFrame();
-            }
-            // Guest-only input lock (consume world input except camera). No-op on host.
-            timeLock.setInteractionBlocked(true);
+            timeLock.setInteractionBlocked(false);
             if (!blocking.entityName().equals(lastBlockedEntityName)) {
                 if (ui != null) {
                     ui.addMessage("Remote player is interacting: " + blocking.entityName());
