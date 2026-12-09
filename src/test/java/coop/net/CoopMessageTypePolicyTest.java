@@ -83,6 +83,7 @@ class CoopMessageTypePolicyTest {
             CoopMessages.Type.TRADE_SYNC, CoopMessages.Type.CHAT_MSG,
             CoopMessages.Type.ALLY_JOIN_OFFER, CoopMessages.Type.ALLY_JOIN_REPLY,
             CoopMessages.Type.ALLY_JOIN_RESULT,
+            CoopMessages.Type.COMBAT_REINFORCE,
             CoopMessages.Type.PVP_INVITE,
             CoopMessages.Type.SANDBOX_INVITE, CoopMessages.Type.SANDBOX_OP,
             CoopMessages.Type.DIALOG_SYNC, CoopMessages.Type.DIALOG_VOTE,
@@ -184,6 +185,9 @@ class CoopMessageTypePolicyTest {
             // The one report that a contact mission ended; a lost frame leaves the partner's
             // mirror claiming a finished job is still running.
             CoopMessages.Type.CONTACT_MISSION,
+            // R12: one press, one request. A lost reinforcement is a key that did nothing, and the
+            // grant latch on the authority absorbs a replay of the same hull.
+            CoopMessages.Type.COMBAT_REINFORCE,
             CoopMessages.Type.SESSION_LOAD);
 
     // ---- table: CoopNetPump.allowedDuringReconnectGrace(Type) --------------------------------
@@ -266,6 +270,10 @@ class CoopMessageTypePolicyTest {
             // R8.8: a request written a frame before the socket died asks for a state the resume
             // rebroadcasts anyway; honouring it costs one duplicate send.
             CoopMessages.Type.CANONICAL_REQUEST,
+            // R12: a reinforcement names a hull that exists in the campaign fleet before and after
+            // the drop; the authority answers again (a battle that ended in the gap is refused with
+            // no-battle, which the client says out loud).
+            CoopMessages.Type.COMBAT_REINFORCE,
             CoopMessages.Type.SESSION_LOAD);
 
     // ---- table: CoopNetPump.isTerminalRejectType(Type) ---------------------------------------

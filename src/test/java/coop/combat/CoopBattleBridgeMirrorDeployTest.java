@@ -459,7 +459,7 @@ class CoopBattleBridgeMirrorDeployTest {
         assertEquals(0, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a",
                 CoopAuthoritySpawnGate.Source.HOTDEPLOY));
         String audit = gate.auditLine();
-        assertTrue(audit.contains("refusedBySource={deploy=0 hotdeploy=1 session=0 resync=0 sandbox=0}"),
+        assertTrue(audit.contains("refusedBySource={deploy=0 hotdeploy=1 session=0 resync=0 reinforce=0 sandbox=0}"),
                 audit);
     }
 
@@ -481,6 +481,125 @@ class CoopBattleBridgeMirrorDeployTest {
         assertTrue(CoopBattleBridge.noteDeployOfferJoined("guest-a", ""),
                 "an unnamed offer is never evidence of a repeat");
         assertFalse(CoopBattleBridge.hasDeployOfferJoined("guest-a", ""));
+    }
+
+    // ---- R12: reinforcement of a one-ship join ---------------------------------------------------
+
+    @Test
+    void reinforcementDeploysTheHullTheOneShipScopeLatchedAway() {
+        noteMirror("guest-a", "w-1", "w-2", "w-3");
+        reserves.add(member("w-1"));
+        reserves.add(member("w-2"));
+        reserves.add(member("w-3"));
+
+        CombatEngineAPI engine = engine();
+
+        assertEquals(1, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a",
+                        CoopAllyDeployFilter.Mode.COMBAT,
+                        CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY, "w-1"));
+        assertEquals(List.of("w-1"), spawnedMemberIds);
+
+        CoopReinforcement.Result first = CoopBattleBridge.reinforcePartnerMirrorMember(
+                engine, "battle-1", "guest-a", "w-2", "");
+        assertTrue(first.granted(), "the player asked for w-2: it must not stay latched at home");
+        assertEquals(CoopReinforcement.State.GRANTED, first.state());
+        assertEquals(List.of("w-1", "w-2"), spawnedMemberIds);
+
+        CoopReinforcement.Result repeat = CoopBattleBridge.reinforcePartnerMirrorMember(
+                engine, "battle-1", "guest-a", "w-2", "");
+        assertEquals(CoopReinforcement.State.ALREADY_PRESENT, repeat.state(),
+                "one hull, one ship: a second request spawns nothing");
+        assertEquals(List.of("w-1", "w-2"), spawnedMemberIds);
+
+        assertEquals(0, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a",
+                        CoopAllyDeployFilter.Mode.COMBAT,
+                        CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY, "w-1"),
+                "the retry neither re-spawns w-2 nor promotes w-3");
+        assertEquals(List.of("w-1", "w-2"), spawnedMemberIds);
+    }
+
+    @Test
+    void reinforcementResolvesARebuiltRosterByHullId() {
+        // Every mirror rebuild hands the same hulls new member ids; a request written before it
+        // names an id this roster does not hold, and the hull id is what still finds the ship.
+        CoopBattleBridge.notePartnerMirrorFleet("guest-a", fleet("guest-a",
+                List.of(memberOfHull("m-1", "hammerhead"), memberOfHull("m-2", "enforcer"))));
+        reserves.add(memberOfHull("m-1", "hammerhead"));
+        reserves.add(memberOfHull("m-2", "enforcer"));
+
+        CombatEngineAPI engine = engine();
+
+        assertEquals(1, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a",
+                CoopAllyDeployFilter.Mode.COMBAT,
+                CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY, "m-1"));
+
+        CoopReinforcement.Result result = CoopBattleBridge.reinforcePartnerMirrorMember(
+                engine, "battle-1", "guest-a", "pre-rebuild-id", "enforcer");
+
+        assertTrue(result.granted());
+        assertEquals("m-2", result.memberId(), "the resolved member is what the caller logs and streams");
+        assertEquals(List.of("m-1", "m-2"), spawnedMemberIds);
+    }
+
+    @Test
+    void reinforcementRefusesHullsThatAreNotTheMirrorsToSend() {
+        noteMirror("guest-a", "w-1", "freighter-1", "mothballed-1");
+        reserves.add(member("w-1"));
+        reserves.add(member("freighter-1", true));
+        reserves.add(member("mothballed-1", false, true));
+
+        CombatEngineAPI engine = engine();
+
+        assertEquals(CoopReinforcement.Reason.UNKNOWN_MEMBER,
+                CoopBattleBridge.reinforcePartnerMirrorMember(engine, "battle-1", "guest-a",
+                        "ghost", "ghost-hull").reason(),
+                "a member the mirror never had is refused by name");
+        assertEquals(CoopReinforcement.Reason.CIVILIAN,
+                CoopBattleBridge.reinforcePartnerMirrorMember(engine, "battle-1", "guest-a",
+                        "freighter-1", "mule").reason(),
+                "a freighter stays home under the default mode");
+        assertEquals(CoopReinforcement.Reason.MOTHBALLED,
+                CoopBattleBridge.reinforcePartnerMirrorMember(engine, "battle-1", "guest-a",
+                        "mothballed-1", "atlas").reason());
+        assertTrue(spawnedMemberIds.isEmpty(), "a refusal spawns nothing");
+    }
+
+    @Test
+    void reinforcementOfAnUnrecordedMirrorOrWithoutAnEngineIsRefused() {
+        assertEquals(CoopReinforcement.Reason.NOT_IN_MIRROR,
+                CoopBattleBridge.reinforcePartnerMirrorMember(engine(), "battle-1", "guest-a",
+                        "m-1", "hammerhead").reason(),
+                "no mirror recorded for this player: nothing can be resolved");
+
+        noteMirror("guest-a", "m-1");
+        reserves.add(member("m-1"));
+        assertEquals(CoopReinforcement.Reason.NO_BATTLE,
+                CoopBattleBridge.reinforcePartnerMirrorMember(null, "battle-1", "guest-a",
+                        "m-1", "hammerhead").reason());
+    }
+
+    @Test
+    void reinforcementStopsAtThePerBattleCap() {
+        List<String> ids = new ArrayList<>();
+        for (int i = 0; i < CoopBattleBridge.MAX_MIRROR_DEPLOY_PER_CALL + 2; i++) {
+            ids.add("w-" + i);
+            reserves.add(member("w-" + i));
+        }
+        noteMirror("guest-a", ids.toArray(new String[0]));
+        CombatEngineAPI engine = engine();
+        assertEquals(1, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a",
+                CoopAllyDeployFilter.Mode.COMBAT,
+                CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY, "w-0"));
+
+        for (int i = 1; i <= CoopReinforcement.MAX_PER_BATTLE; i++) {
+            assertTrue(CoopBattleBridge.reinforcePartnerMirrorMember(engine, "battle-1", "guest-a",
+                    "w-" + i, "").granted(), "hull " + i + " fits the cap");
+        }
+        CoopReinforcement.Result over = CoopBattleBridge.reinforcePartnerMirrorMember(
+                engine, "battle-1", "guest-a", "w-11", "");
+        assertEquals(CoopReinforcement.State.REFUSED, over.state());
+        assertEquals(CoopReinforcement.Reason.LIMIT_REACHED, over.reason());
+        assertEquals(1 + CoopReinforcement.MAX_PER_BATTLE, spawnedMemberIds.size());
     }
 
     // ---- fixtures -------------------------------------------------------------------------------

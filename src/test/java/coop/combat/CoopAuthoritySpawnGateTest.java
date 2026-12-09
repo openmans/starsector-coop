@@ -136,9 +136,9 @@ class CoopAuthoritySpawnGateTest {
         assertTrue(line.startsWith("Coop authority spawn audit: spawned=4"), line);
         assertTrue(line.contains("uniqueMembers=4"), line);
         assertTrue(line.contains("live=4"), line);
-        assertTrue(line.contains("bySource={deploy=1 hotdeploy=1 session=0 resync=1 sandbox=1}"), line);
+        assertTrue(line.contains("bySource={deploy=1 hotdeploy=1 session=0 resync=1 reinforce=0 sandbox=1}"), line);
         assertTrue(line.contains("refused=1"), line);
-        assertTrue(line.contains("refusedBySource={deploy=1 hotdeploy=0 session=0 resync=0 sandbox=0}"),
+        assertTrue(line.contains("refusedBySource={deploy=1 hotdeploy=0 session=0 resync=0 reinforce=0 sandbox=0}"),
                 line);
     }
 
