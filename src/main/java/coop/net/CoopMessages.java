@@ -458,9 +458,11 @@ public final class CoopMessages {
          */
         SANDBOX_INVITE,
         SANDBOX_OP,
-        /** Speaking player (Host or Guest) &rarr; partner(s): live BG3-style dialog mirror & cursor snapshot. */
-        DIALOG_SYNC,
-        /** Spectating partner &rarr; speaking player: BG3-style option vote recommendation. */
+        /**
+         * R10: the colony-governance request/answer pair ({@code GOV1|...}), which needs a control
+         * channel that is worthless once stale - exactly what this one is. See
+         * {@link coop.colony.CoopColonyWire}.
+         */
         DIALOG_VOTE,
         /** Live combat authority &rarr; joining partner: battle arena metadata & start trigger. */
         COMBAT_INIT,
@@ -681,7 +683,7 @@ public final class CoopMessages {
                   // of replaying a pre-drop invitation onto a resumed socket.
                   PVP_INVITE,
                   SANDBOX_INVITE, SANDBOX_OP,
-                  DIALOG_SYNC, DIALOG_VOTE,
+                  DIALOG_VOTE,
                   COMBAT_INIT, COMBAT_SPAWN, COMBAT_STATE, COMBAT_INPUT, COMBAT_ARMOR_DELTA,
                   COMBAT_PROJ_SPAWN, COMBAT_PROJ_HIT, COMBAT_MISSILE_STATE, COMBAT_BEAMS, COMBAT_EVENT,
                   PLAYER_SAVE_SYNC,
@@ -3511,10 +3513,6 @@ public final class CoopMessages {
     /** R11: one {@code SBXOP1|...} command or {@code SBXS1|...} state snapshot. */
     public static Message sandboxOp(String sessionId, long seq, long sentAtMillis, String body) {
         return bodyMessage(Type.SANDBOX_OP, sessionId, seq, sentAtMillis, body);
-    }
-
-    public static Message dialogSync(String sessionId, long seq, long sentAtMillis, String body) {
-        return bodyMessage(Type.DIALOG_SYNC, sessionId, seq, sentAtMillis, body);
     }
 
     public static Message dialogVote(String sessionId, long seq, long sentAtMillis, String body) {

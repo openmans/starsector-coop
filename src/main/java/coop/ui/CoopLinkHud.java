@@ -42,42 +42,24 @@ import java.util.List;
  */
 public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignInputListener {
 
-    /** Hotkey to reopen a minimized/closed partner dialog spectator window. */
-    public static final int REJOIN_DIALOG_KEY = Keyboard.KEY_F6;
-
     /**
      * R8.1: mark a spot for the partner. Chosen because it is the only free function key left on a
-     * stock install - F6 is the spectator rejoin above, F7 host/join, F8 chat, F9 the partner's
-     * fleet cards and F11 the log marker - and it is asserted in {@code CoopSessionHelp} so a
-     * future key cannot be claimed twice.
+     * stock install - F7 host/join, F8 chat, F9 the partner's fleet cards and F11 the log marker -
+     * and it is asserted in {@code CoopSessionHelp} so a future key cannot be claimed twice.
      */
     public static final int MAP_MARK_KEY = Keyboard.KEY_F10;
 
-    /** Bounding box of the clickable top-center "Rejoin dialog" HUD pill in UI coordinates. */
+    /** Bounding box of a clickable top-center HUD pill, in UI coordinates. */
     public record PillRect(float x, float y, float w, float h) {
         public boolean contains(float mx, float my) {
             return mx >= x && mx <= x + w && my >= y && my <= y + h;
         }
     }
 
-    /** Currently rendered clickable rejoin pill (null whenever hidden or a dialog/menu is open). */
-    private static volatile PillRect activeRejoinPillRect;
-
     /**
-     * R13: the standing "Бой · партнёр · место [Вступить]" pill. Its own rect, because it is a
-     * different decision from the rejoin pill and both may be on screen at once - the click must
-     * land on the one under the cursor.
+     * R13: the standing "Бой · партнёр · место [Вступить]" pill.
      */
     private static volatile PillRect activeBattleJoinPillRect;
-
-    public static boolean hasActiveRejoinPill() {
-        return activeRejoinPillRect != null;
-    }
-
-    public static boolean isPointInRejoinPill(float x, float y) {
-        PillRect rect = activeRejoinPillRect;
-        return rect != null && rect.contains(x, y);
-    }
 
     public static boolean hasActiveBattleJoinPill() {
         return activeBattleJoinPillRect != null;
@@ -90,10 +72,6 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
 
     public static void setActiveBattleJoinPillForTest(PillRect rect) {
         activeBattleJoinPillRect = rect;
-    }
-
-    public static void setActiveRejoinPillForTest(PillRect rect) {
-        activeRejoinPillRect = rect;
     }
 
     /**
@@ -222,10 +200,6 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
      * vocabulary ("guest's screen"), and this is the sentence a player actually needs.
      */
     private String cachedPauseBanner = "";
-    /** Live BG3-style partner dialog vote banner shown top-center over the speaker's open dialog. */
-    private String cachedVoteBanner = "";
-    /** Clickable top-center prompt shown when the player closed the spectator window while partner is still in a dialog. */
-    private String cachedRejoinBanner = "";
     /**
      * R13: {@code Бой · Артур · Corvus}, or {@code ""} with no partner battle in this system. Read on
      * the refresh tick from {@code CoopNetPump.battleJoinBanner()}; the flag is what the pill's
@@ -285,7 +259,6 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
      * and must never be walked into a save.
      */
     public static void install(SectorAPI sector, CoopNetPump pump) {
-        activeRejoinPillRect = null;
         activeBattleJoinPillRect = null;
         // R8.4: a mode left armed across a game load would swallow the first map click of the new
         // session, so both the mode and its button rect start clear.
@@ -360,18 +333,15 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
     private void render() {
         SectorAPI sector = Global.getSector();
         if (sector == null) {
-            activeRejoinPillRect = null;
             activeBattleJoinPillRect = null;
             return;
         }
         CampaignUIAPI ui = sector.getCampaignUI();
         if (ui == null || ui.isHideUI()) {
-            activeRejoinPillRect = null;
             activeBattleJoinPillRect = null;
             return;
         }
         if (!ensureFont()) {
-            activeRejoinPillRect = null;
             activeBattleJoinPillRect = null;
             return;
         }
@@ -381,52 +351,7 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
         float screenHeight = Global.getSettings().getScreenHeight();
         float lineHeight = font.lineHeight();
 
-        // Speaker-side BG3 option vote pill renders top-center even over an open interaction dialog.
-        if (!cachedVoteBanner.isEmpty()) {
-            float textW = font.width(cachedVoteBanner);
-            float padX = 16f;
-            float padY = 6f;
-            float boxW = textW + padX * 2f;
-            float boxH = lineHeight + padY * 2f;
-            float bx = (screenWidth - boxW) * 0.5f;
-            float by = screenHeight - boxH - 18f;
-            CoopTitleScreenOverlay.drawRect(bx, by, boxW, boxH, 0.05f, 0.20f, 0.13f, 0.92f);
-            CoopTitleScreenOverlay.drawBorder(bx, by, boxW, boxH, 0.38f, 0.95f, 0.60f, 0.95f);
-            font.draw(cachedVoteBanner, bx + padX, by + boxH - padY, VOTE_BANNER_COLOR);
-        }
-
-        // Clickable top-center "Rejoin partner's dialog" pill when player minimized the spectator window.
-        boolean showRejoinPill = !cachedRejoinBanner.isEmpty()
-                && !ui.isShowingDialog()
-                && !ui.isShowingMenu();
-        if (showRejoinPill) {
-            float textW = font.width(cachedRejoinBanner);
-            float padX = 18f;
-            float padY = 8f;
-            float boxW = textW + padX * 2f;
-            float boxH = lineHeight + padY * 2f;
-            float bx = (screenWidth - boxW) * 0.5f;
-            float by = screenHeight - boxH - 18f;
-            if (!cachedVoteBanner.isEmpty()) {
-                by -= (lineHeight + 22f);
-            }
-            PillRect rect = new PillRect(bx, by, boxW, boxH);
-            activeRejoinPillRect = rect;
-            boolean hovered = isMouseInside(rect);
-            if (hovered) {
-                CoopTitleScreenOverlay.drawRect(bx, by, boxW, boxH, 0.10f, 0.36f, 0.22f, 0.96f);
-                CoopTitleScreenOverlay.drawBorder(bx, by, boxW, boxH, 0.55f, 1.0f, 0.72f, 1.0f);
-            } else {
-                CoopTitleScreenOverlay.drawRect(bx, by, boxW, boxH, 0.05f, 0.22f, 0.15f, 0.93f);
-                CoopTitleScreenOverlay.drawBorder(bx, by, boxW, boxH, 0.38f, 0.95f, 0.60f, 0.95f);
-            }
-            font.draw(cachedRejoinBanner, bx + padX, by + boxH - padY,
-                    hovered ? Color.WHITE : VOTE_BANNER_COLOR);
-        } else {
-            activeRejoinPillRect = null;
-        }
-
-        // R13: the standing battle-join pill, directly under the rejoin one. It is drawn while the
+        // R13: the standing battle-join pill. It is drawn while the
         // fight lasts - not just while a dialog is open - because the whole point of a world without
         // a shared pause is that the battle outlives the prompt that announced it.
         boolean showBattleJoinPill = !cachedBattleJoinBanner.isEmpty()
@@ -440,12 +365,6 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
             float boxH = lineHeight + padY * 2f;
             float bx = (screenWidth - boxW) * 0.5f;
             float by = screenHeight - boxH - 18f;
-            if (!cachedVoteBanner.isEmpty()) {
-                by -= (lineHeight + 22f);
-            }
-            if (showRejoinPill) {
-                by -= (lineHeight + 30f);
-            }
             PillRect rect = new PillRect(bx, by, boxW, boxH);
             activeBattleJoinPillRect = rect;
             boolean hovered = cachedBattleJoinEnabled && isMouseInside(rect);
@@ -766,8 +685,6 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
         cachedNetFaultLine = CoopHudState.formatNetFaultLine(state);
         // The notice expires on its own clock; the tick only decides how often the HUD asks.
         cachedNoticeLine = CoopHudNotice.current(now);
-        cachedVoteBanner = pump.dialogVoteBanner(now);
-        cachedRejoinBanner = pump.dialogSpectatorRejoinBanner();
         // R13: its own try, for the same reason as the pause banner - a broken read must cost the
         // pill, not the whole HUD. Both values are read together so they cannot disagree.
         try {
@@ -974,22 +891,6 @@ public final class CoopLinkHud implements CampaignUIRenderingListener, CampaignI
             for (InputEventAPI ev : events) {
                 if (ev == null || ev.isConsumed()) {
                     continue;
-                }
-                if (ev.isMouseDownEvent() && ev.getEventValue() == 0
-                        && isPointInRejoinPill(ev.getX(), ev.getY())) {
-                    ev.consume();
-                    activeRejoinPillRect = null;
-                    cachedRejoinBanner = "";
-                    pump.requestReopenDialogSpectator();
-                    return;
-                }
-                if (ev.isKeyDownEvent() && !ev.isRepeat() && ev.getEventValue() == REJOIN_DIALOG_KEY
-                        && pump.isDialogSpectatorRejoinAvailable()) {
-                    ev.consume();
-                    activeRejoinPillRect = null;
-                    cachedRejoinBanner = "";
-                    pump.requestReopenDialogSpectator();
-                    return;
                 }
                 // R13: the standing battle-join pill. The click is consumed either way - the pill is
                 // drawn over the map, and a press that did nothing AND flew the fleet under it would

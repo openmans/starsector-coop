@@ -127,8 +127,6 @@ public class CoopSessionIntel extends BaseIntelPlugin {
     /** Rendered instead of the page when anything at all goes wrong building it. */
     static final String UNAVAILABLE_LINE = "Coop session details are unavailable.";
 
-    /** Reopens the partner-dialog spectator window after it was dismissed. */
-    static final String BUTTON_REJOIN_DIALOG = "coop_rejoin_dialog";
     static final String BUTTON_OPEN_CHAT = "coop_open_chat";
     static final String BUTTON_OPEN_TRADE = "coop_open_trade";
     /** R5: host-only entry point into a PvP training arena. */
@@ -505,14 +503,6 @@ public class CoopSessionIntel extends BaseIntelPlugin {
             renderHelp(info, gray);
         }
 
-        if (CoopSessionIntelFeed.isDialogSpectatorRejoinAvailable()) {
-            String activeLabel = CoopSessionIntelFeed.dialogSpectatorRejoinLabel();
-            String btnText = CoopUiLang.tr("Rejoin Partner's Dialog", "Вернуться в диалог напарника");
-            if (!activeLabel.isEmpty()) {
-                btnText += " (" + activeLabel + ")";
-            }
-            info.addButton(btnText, BUTTON_REJOIN_DIALOG, 300f, 26f, 8f);
-        }
         if (CoopSessionIntelFeed.isChatAvailable()) {
             info.addButton(CoopUiLang.tr("Open Co-op Chat", "Открыть чат коопа"),
                     BUTTON_OPEN_CHAT, 240f, 26f, 6f);
@@ -995,8 +985,6 @@ public class CoopSessionIntel extends BaseIntelPlugin {
             if (ui != null) {
                 ui.updateUIForItem(this);
             }
-        } else if (BUTTON_REJOIN_DIALOG.equals(buttonId)) {
-            CoopSessionIntelFeed.requestReopenDialogSpectator();
         } else if (BUTTON_OPEN_CHAT.equals(buttonId)) {
             CoopSessionIntelFeed.requestOpenChat();
         } else if (BUTTON_OPEN_TRADE.equals(buttonId)) {

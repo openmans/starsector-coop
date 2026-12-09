@@ -136,14 +136,10 @@ the camera follows the live ships and no input, not even pause or chat, is forwa
 opened with the observer flag, so it never reports "ship not ready for battle" and never waits for a
 seat that will not come.
 
-**Your partner's dialogs open on your screen, read-only.** At a station, a market or a sector object
-the mod opens the same vanilla dialog your partner is reading, with its option panel replaced by a
-single Close: real text, real panels, no action. Fleet dialogs, the player-owned screens (trade,
-fleet, refit, comm) and dialogs with no world target stay a text mirror, because
-`FleetInteractionDialogPluginImpl.init()` starts a
-battle and pulls the watching player's fleet into it before any option is pressed - showing that one
-natively would drag you into their fight. The window always closes: Close or Esc, the moment your
-partner's dialog ends, on disconnect, or when nothing about it has arrived for two seconds.
+**Your partner's dialogs are not mirrored.** The read-only observation window that reproduced a
+partner's open dialog (natively for stations and sector objects, as a text mirror elsewhere) was
+removed in 0.6.2: it flickered and lagged on the observing side. Nothing replaces it - a partner's
+dialog stays on their own screen, and trade and chat are the ways to interact.
 
 **What a mirrored ship carries.** The roster gives your partner your ships' hull, fitted weapons slot
 by slot, flux vents and capacitors, permanent mods (D-mods, S-mods, built-ins), ordinary hullmods and

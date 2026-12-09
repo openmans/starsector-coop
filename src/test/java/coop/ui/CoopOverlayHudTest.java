@@ -37,8 +37,6 @@ class CoopOverlayHudTest {
         assertEquals(Keyboard.KEY_F4, CoopOverlayHud.TOGGLE_KEY);
         assertNotEquals(CoopLinkHud.MAP_MARK_KEY, CoopOverlayHud.TOGGLE_KEY,
                 "F10 already marks for the partner");
-        assertNotEquals(CoopLinkHud.REJOIN_DIALOG_KEY, CoopOverlayHud.TOGGLE_KEY,
-                "F6 already reopens the partner's dialog");
         assertNotEquals(Keyboard.KEY_ESCAPE, CoopOverlayHud.TOGGLE_KEY,
                 "Esc is the panel's close key, not its open key");
         assertNotEquals(Keyboard.KEY_TAB, CoopOverlayHud.TOGGLE_KEY,
@@ -99,20 +97,26 @@ class CoopOverlayHudTest {
     void theInputBlockerCanAskWhatThePanelOwns() throws Exception {
         CoopOverlayModel model = CoopOverlayHud.model();
         model.close();
+        // Read the point off the panel itself: R13 anchors it to the top edge, so a hard-coded
+        // bottom-strip coordinate is a number that stops meaning "on the panel" the moment the
+        // geometry moves.
+        CoopOverlayModel.Rect panel = model.layout().panel();
+        int onPanelX = (int) (panel.x() + panel.w() / 2f);
+        int onPanelY = (int) (panel.y() + panel.h() / 2f);
         try {
             assertTrue(CoopOverlayHud.isOverlayInput(keyEvent(CoopOverlayHud.TOGGLE_KEY)),
                     "F4 must reach the panel even for a guest the blocker has locked out");
             assertFalse(CoopOverlayHud.isOverlayInput(keyEvent(Keyboard.KEY_W)),
                     "movement keys stay world input, blocked or not");
-            assertFalse(CoopOverlayHud.isOverlayInput(clickAt(960, 100)),
+            assertFalse(CoopOverlayHud.isOverlayInput(clickAt(onPanelX, onPanelY)),
                     "closed: a click over the panel's future spot is still the world's");
 
             model.open();
             assertTrue(CoopOverlayHud.isOverlayInput(keyEvent(CoopOverlayModel.KEY_ESCAPE)),
                     "Esc is the panel's while it is open");
-            assertTrue(CoopOverlayHud.isOverlayInput(clickAt(960, 100)),
+            assertTrue(CoopOverlayHud.isOverlayInput(clickAt(onPanelX, onPanelY)),
                     "a click on the open panel is the panel's, so the blocker declines it");
-            assertFalse(CoopOverlayHud.isOverlayInput(clickAt(2000, 500)),
+            assertFalse(CoopOverlayHud.isOverlayInput(clickAt((int) panel.x() - 200, onPanelY)),
                     "a click beside it is not");
         } finally {
             model.close();

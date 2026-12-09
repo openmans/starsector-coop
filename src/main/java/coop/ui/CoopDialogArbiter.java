@@ -20,7 +20,6 @@ package coop.ui;
  *   <li>{@link #ALLY_JOIN} — the partner battle-reinforcement invitation.</li>
  *   <li>{@link #CHAT} — the co-op chat window.</li>
  *   <li>{@link #TRADE} — the direct player-to-player trade window.</li>
- *   <li>{@link #DIALOG_SPECTATOR} — the partner dialog spectator window.</li>
  * </ol>
  *
  * <p>Higher in that list wins: a lower-priority controller must not <em>request</em> while a
@@ -37,8 +36,7 @@ public enum CoopDialogArbiter {
     PVP,
     ALLY_JOIN,
     CHAT,
-    TRADE,
-    DIALOG_SPECTATOR;
+    TRADE;
 
     /** True when {@code kind} outranks {@code other}. */
     public boolean outranks(CoopDialogArbiter other) {
