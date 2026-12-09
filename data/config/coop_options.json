@@ -139,6 +139,16 @@
 	# true|false | applies: immediately | Bannerlord Combat Mode
 	"coop.liveWorldInCombat":true,
 
+	# P3 preparation (R13), OFF by default. false is the shipped behaviour: the guest culls every
+	# native NPC fleet, everywhere, because it runs no NPC simulation of its own. true stops the
+	# guest culling fleets in the one cell it owns - the location its local player fleet is in -
+	# and keeps culling every other cell. This is NOT a knob on the suppressor itself (that stays
+	# on the correctness list): spawner scripts and the session-start intel cleanups are still
+	# global, and no cell ownership is agreed with the host over the wire yet, so a partner in the
+	# same system still sees their own copy of that cell's NPCs. Leave it false until P3.
+	# true|false | applies: immediately | P3 (R13)
+	"coop.npcGuestOwnsCells":false,
+
 	# R10.1 colony governance: false (default) gives each colony one governor whose edits pass;
 	# the other player asks for rights on Coop Session -> Colonies and the governor grants them per
 	# colony. true lets both players edit every colony directly (the pre-R10 behaviour).

@@ -128,6 +128,10 @@ public record CoopOptionsView(List<Section> sections) {
         LABELS.put(CoopOptionsRegistry.ALLOW_GUEST_PAUSE, "Guest may pause the world");
         LABELS.put(CoopOptionsRegistry.PAUSE_ON_GUEST_SCREENS, "Pause while a guest reads a screen");
         LABELS.put(CoopOptionsRegistry.LIVE_WORLD_IN_COMBAT, "Keep world running in combat (1x)");
+        LABELS.put(CoopOptionsRegistry.NPC_GUEST_OWNS_CELLS,
+                "Guest simulates NPCs in its own location (P3 preview)");
+        LABELS_RU.put(CoopOptionsRegistry.NPC_GUEST_OWNS_CELLS,
+                "Гость симулирует NPC в своей локации (превью P3)");
         LABELS.put(CoopOptionsRegistry.ALLOW_MID_SESSION_JOIN, "Allow joining a session in progress");
         LABELS.put(CoopOptionsRegistry.ALLY_JOIN_RANGE, "Ally battle join range (su)");
         LABELS.put(CoopOptionsRegistry.LOOT_SPLIT, "Battle loot split");
@@ -362,6 +366,11 @@ public record CoopOptionsView(List<Section> sections) {
         if (CoopOptionsRegistry.STARSECTOR_3D.equals(option.key())) {
             return CoopUiLang.tr("3D battle: live piloting is skipped while this is off",
                     "3D-бой: живое пилотирование пропускается, пока опция выключена");
+        }
+        if (CoopOptionsRegistry.NPC_GUEST_OWNS_CELLS.equals(option.key())) {
+            return CoopUiLang.tr(
+                    "P3 preview: spawner suppression stays on, only the sweep respects the owned cell",
+                    "Превью P3: спавнеры по-прежнему отключены, клетку учитывает только зачистка");
         }
         if (LAUNCH_READ_POLICY_KEYS.contains(option.key())) {
             if (CoopOptionsRegistry.MAX_GUESTS.equals(option.key())) {

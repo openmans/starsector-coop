@@ -9,6 +9,8 @@ import com.fs.starfarer.api.campaign.comm.IntelInfoPlugin;
 import com.fs.starfarer.api.campaign.comm.IntelManagerAPI;
 import com.fs.starfarer.api.campaign.rules.MemoryAPI;
 import coop.campaign.CoopSensorGhostManager;
+import coop.config.CoopOptionsPolicy;
+import coop.config.CoopOptionsRegistry;
 import coop.net.CoopConnectionRole;
 import coop.util.CoopDebug;
 import coop.util.CoopLog;
@@ -20,6 +22,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 
 /**
  * Guest-side Phase 9 enforcement that the guest runs <b>no</b> native NPC simulation; the only fleets
@@ -46,12 +49,34 @@ import java.util.Set;
  *       still culled. Runs on a {@link #SWEEP_INTERVAL_MILLIS} timer rather than every frame.</li>
  * </ol>
  *
+ * <h2>Per-cell mode ({@code coop.npcGuestOwnsCells}, off by default)</h2>
+ *
+ * <p>The cell model the P3 milestone builds toward puts one client in charge of each location, and
+ * that owner is the one that simulates it. This class is the seam where the guest stops disagreeing
+ * with that model: with the option off it behaves exactly as described above (the sweep culls the
+ * same cells it always did, with one cached boolean and one null check added to its path). With it
+ * on, the <em>sweep</em> skips the one cell the guest owns - the location its own player fleet is
+ * standing in - and keeps culling every other cell, so the guest's simulation is confined to the
+ * ground it stands on. Ownership is derived locally from
+ * {@code CampaignFleetAPI.getContainingLocation()}; nothing is exchanged with the host, which is why
+ * this is a preparation and not the cell model itself.
+ *
+ * <p>What stays global on purpose, and what P3 still has to change: the spawner-script removal and
+ * the session-start intel cleanups are sector-wide, not per-cell. A spawner script cannot be split by
+ * location, so with the option on the guest still keeps its own population from being re-created
+ * everywhere; only fleets that already exist in the owned cell survive. The option is read once per
+ * session ({@link #reset()} re-arms the read), so a mid-session policy flip is not acted on until the
+ * next session - the same once-per-session rule the spawner pass follows.
+ *
  * <p>This must only run on the guest; the host runs vanilla NPC simulation unchanged. The pump
  * role-gates the call, and {@link #activeForRole(CoopConnectionRole)} encodes the same rule.
  */
 public final class CoopNpcFleetSuppressor {
     static final String PLAYER_MIRROR_TAG = CoopMirrorTags.PLAYER_MIRROR_TAG;
     static final String NPC_MIRROR_TAG = CoopMirrorTags.NPC_MIRROR_TAG;
+
+    /** The policy key the per-cell mode is driven by; read once per session. */
+    static final String OWN_CELLS_OPTION = CoopOptionsRegistry.NPC_GUEST_OWNS_CELLS;
 
     /**
      * Explicit suppression set. The suffix rules in {@link #isSpawnerScriptName(String)} catch the
@@ -154,6 +179,18 @@ public final class CoopNpcFleetSuppressor {
     private int spawnerSuppressionRuns;
 
     /**
+     * Test seam for the once-per-session option read; {@code null} means read the live policy. Set by
+     * {@link #setOwnCellOptionForTest(BooleanSupplier)}, which also re-arms the read.
+     */
+    private BooleanSupplier ownCellOption;
+    /** True once {@link #ownsCellThisSession()} has answered for this session. */
+    private boolean ownCellOptionRead;
+    /** {@link #OWN_CELLS_OPTION} as read at the start of this session; false = shipped behaviour. */
+    private boolean ownCellEnabled;
+    /** The cell id the ownership line was last written for; null before the first owned cell. */
+    private String loggedOwnershipCell;
+
+    /**
      * Runs all layers; call every frame on the guest while the session is active.
      *
      * @param nowMillis the pump's wall clock, so the sweep interval is the same clock everything else
@@ -206,11 +243,15 @@ public final class CoopNpcFleetSuppressor {
     /**
      * Re-arm the once-per-session spawner suppression (session (re)start). Also re-arms the sweep, so
      * the first tick of a new session culls whatever the previous one left behind immediately rather
-     * than up to an interval later.
+     * than up to an interval later, and re-arms the {@link #OWN_CELLS_OPTION} read, so a new session
+     * picks up a policy change instead of acting on last session's answer.
      */
     public void reset() {
         spawnersSuppressed = false;
         lastSweepAtMillis = Long.MIN_VALUE;
+        ownCellOptionRead = false;
+        ownCellEnabled = false;
+        loggedOwnershipCell = null;
     }
 
     /**
@@ -375,7 +416,19 @@ public final class CoopNpcFleetSuppressor {
 
     private void sweep(SectorAPI sector) {
         CampaignFleetAPI player = sector.getPlayerFleet();
+        // Null unless the per-cell mode is on and the player has a location: with the option off this
+        // is the pre-existing sweep, unchanged.
+        String ownedCell = ownsCellThisSession() ? cellKeyOf(player) : null;
+        // Locations still suppressed, in a holder because forEach takes a lambda. One increment per
+        // location per sweep is free next to getFleets(); it only feeds the ownership log line.
+        int[] suppressedCells = new int[1];
         CoopLocations.forEach(sector, loc -> {
+            if (ownedCell != null && ownedCell.equals(CoopLocations.keyOf(loc))) {
+                // The guest owns this cell: its NPCs are its own simulation to run, so the sweep
+                // leaves the whole location alone - fleets, mirrors and stations alike.
+                return;
+            }
+            suppressedCells[0]++;
             List<CampaignFleetAPI> fleets = loc.getFleets();
             if (fleets == null || fleets.isEmpty()) {
                 return;
@@ -393,6 +446,77 @@ public final class CoopNpcFleetSuppressor {
                 }
             }
         });
+        logOwnershipCell(ownedCell, suppressedCells[0]);
+    }
+
+    /**
+     * The cell a guest fleet-owner claim would name: the local player fleet's current location, as
+     * the cross-client key {@link CoopLocations#keyOf} defines. Null when the player has no location
+     * (hyperspace-less test fakes, a fleet mid-transition) - and null owns nothing, which is the
+     * safe direction: the sweep then covers every cell exactly as it does with the option off.
+     */
+    static String cellKeyOf(CampaignFleetAPI player) {
+        if (player == null) {
+            return null;
+        }
+        try {
+            return CoopLocations.keyOf(player.getContainingLocation());
+        } catch (RuntimeException | LinkageError ex) {
+            return null;
+        }
+    }
+
+    /**
+     * One line per ownership change, so a live test can see which cell the guest stopped culling and
+     * how many cells it still culls in. Deliberately not per sweep: the owner changes a handful of
+     * times a session, and a line every 250 ms would bury the rest of the log.
+     *
+     * @param cell         the owned cell id, or null when nothing is owned this sweep
+     * @param suppressedIn how many locations this sweep still culled in
+     */
+    private void logOwnershipCell(String cell, int suppressedIn) {
+        if (cell == null || cell.equals(loggedOwnershipCell)) {
+            return;
+        }
+        loggedOwnershipCell = cell;
+        CoopLog.info(CoopNpcFleetSuppressor.class,
+                "Coop NPC suppressor: ownership cell=" + cell + " suppress=" + suppressedIn);
+    }
+
+    /**
+     * The per-cell mode for this session, read once: {@link #OWN_CELLS_OPTION} is a policy value that
+     * the host can flip at any time, and a sweep that changed its mind mid-session would cull the
+     * guest's own NPCs the moment a snapshot landed. {@link #reset()} re-arms the read.
+     */
+    private boolean ownsCellThisSession() {
+        if (!ownCellOptionRead) {
+            ownCellOptionRead = true;
+            ownCellEnabled = readOwnCellOption();
+        }
+        return ownCellEnabled;
+    }
+
+    private boolean readOwnCellOption() {
+        BooleanSupplier seam = ownCellOption;
+        try {
+            if (seam != null) {
+                return seam.getAsBoolean();
+            }
+            return Boolean.parseBoolean(CoopOptionsPolicy.appliedOrDefault(OWN_CELLS_OPTION));
+        } catch (RuntimeException | LinkageError ex) {
+            // Off is the shipped behaviour and the safe direction: a failed read must not hand the
+            // guest an NPC simulation the host did not agree to.
+            CoopLog.warn(CoopNpcFleetSuppressor.class,
+                    "Could not read " + OWN_CELLS_OPTION + "; the guest culls every cell", ex);
+            return false;
+        }
+    }
+
+    /** Test seam: forces the option read and re-arms it. {@code null} restores the policy read. */
+    void setOwnCellOptionForTest(BooleanSupplier seam) {
+        ownCellOption = seam;
+        ownCellOptionRead = false;
+        ownCellEnabled = false;
     }
 
     private boolean containsRemovable(List<CampaignFleetAPI> fleets, CampaignFleetAPI player) {

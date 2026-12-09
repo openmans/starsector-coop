@@ -16,6 +16,7 @@ import coop.fleet.CoopNpcFleetSuppressor.ManagerHandle;
 import coop.net.CoopConnectionRole;
 import coop.presence.CoopPresenceRegistry;
 import coop.testing.ApiProxies;
+import coop.testing.LogCapture;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Proxy;
@@ -609,6 +610,125 @@ class CoopNpcFleetSuppressorTest {
                 .contains("[transient] SlipstreamManager"));
     }
 
+    // ---- P3 preparation: per-cell ownership (coop.npcGuestOwnsCells) ---------------------------
+
+    @Test
+    void withTheOptionOffTheSweepStillCullsThePlayersOwnLocation() {
+        CellSector sector = new CellSector();
+        CoopNpcFleetSuppressor suppressor = new CoopNpcFleetSuppressor();
+        suppressor.setOwnCellOptionForTest(() -> false);
+
+        suppressor.tick(sector.proxy(), 1_000L);
+
+        assertEquals(1, sector.corvus.removed.size(), "off is the shipped behaviour: no cell is spared");
+        assertEquals(1, sector.askonia.removed.size());
+        assertTrue(sector.corvus.fleets.isEmpty());
+        assertTrue(sector.askonia.fleets.isEmpty());
+    }
+
+    @Test
+    void withTheOptionOnTheOwnedCellKeepsItsNpcsAndEveryOtherCellIsCulled() {
+        CellSector sector = new CellSector(); // the player starts in Corvus
+        CoopNpcFleetSuppressor suppressor = new CoopNpcFleetSuppressor();
+        suppressor.setOwnCellOptionForTest(() -> true);
+
+        suppressor.tick(sector.proxy(), 1_000L);
+
+        assertEquals(1, sector.corvus.fleets.size(), "the guest owns this cell and runs it");
+        assertTrue(sector.corvus.removed.isEmpty());
+        assertEquals(1, sector.askonia.removed.size(), "every other cell is still culled");
+        assertTrue(sector.askonia.fleets.isEmpty());
+    }
+
+    @Test
+    void movingToAnotherCellRecalculatesWhatTheGuestOwns() {
+        CellSector sector = new CellSector();
+        CoopNpcFleetSuppressor suppressor = new CoopNpcFleetSuppressor();
+        suppressor.setOwnCellOptionForTest(() -> true);
+
+        suppressor.tick(sector.proxy(), 1_000L);
+        assertEquals(1, sector.corvus.fleets.size());
+
+        // A native NPC appears in the cell the guest stands in, then the player jumps away.
+        sector.corvus.fleets.add(FakeSweptFleet.plain());
+        sector.askonia.fleets.add(FakeSweptFleet.plain());
+        sector.playerLocation = sector.askonia;
+        suppressor.tick(sector.proxy(), 1_000L + CoopNpcFleetSuppressor.SWEEP_INTERVAL_MILLIS);
+
+        assertEquals(2, sector.corvus.removed.size(), "the cell the guest left is culled again");
+        assertTrue(sector.corvus.fleets.isEmpty());
+        assertEquals(1, sector.askonia.fleets.size(), "the cell the guest entered is now its own");
+    }
+
+    @Test
+    void aPlayerWithNoLocationOwnsNothingAndTheSweepDoesNotThrow() {
+        CellSector sector = new CellSector();
+        sector.playerLocation = null;
+        CoopNpcFleetSuppressor suppressor = new CoopNpcFleetSuppressor();
+        suppressor.setOwnCellOptionForTest(() -> true);
+
+        suppressor.tick(sector.proxy(), 1_000L);
+
+        assertEquals(1, sector.corvus.removed.size(), "no location means no exemption");
+        assertEquals(1, sector.askonia.removed.size());
+        assertNull(CoopNpcFleetSuppressor.cellKeyOf(null));
+        assertNull(CoopNpcFleetSuppressor.cellKeyOf(sector.player),
+                "a fleet with no containing location owns no cell");
+    }
+
+    @Test
+    void theOptionIsReadOncePerSessionAndAgainAfterAReset() {
+        CellSector sector = new CellSector();
+        CoopNpcFleetSuppressor suppressor = new CoopNpcFleetSuppressor();
+        int[] reads = new int[1];
+        suppressor.setOwnCellOptionForTest(() -> {
+            reads[0]++;
+            return true;
+        });
+
+        suppressor.tick(sector.proxy(), 1_000L);
+        suppressor.tick(sector.proxy(), 2_000L);
+        suppressor.tick(sector.proxy(), 3_000L);
+        assertEquals(1, reads[0], "a mid-session policy flip must not change the sweep's mind");
+
+        suppressor.reset();
+        suppressor.tick(sector.proxy(), 4_000L);
+        assertEquals(2, reads[0], "reset() re-arms the read for the next session");
+    }
+
+    @Test
+    void eachOwnershipChangeWritesOneLineInTheLiveTestFormat() {
+        CellSector sector = new CellSector();
+        CoopNpcFleetSuppressor suppressor = new CoopNpcFleetSuppressor();
+        suppressor.setOwnCellOptionForTest(() -> true);
+        LogCapture log = LogCapture.attach(CoopNpcFleetSuppressor.class);
+        try {
+            suppressor.tick(sector.proxy(), 1_000L);
+            assertEquals(List.of("Coop NPC suppressor: ownership cell=corvus suppress=1"),
+                    ownershipLines(log));
+
+            // The same cell across further sweeps is not an ownership change.
+            suppressor.tick(sector.proxy(), 2_000L);
+            suppressor.tick(sector.proxy(), 3_000L);
+            assertEquals(1, ownershipLines(log).size());
+
+            sector.playerLocation = sector.askonia;
+            suppressor.tick(sector.proxy(), 4_000L);
+            assertEquals(List.of(
+                            "Coop NPC suppressor: ownership cell=corvus suppress=1",
+                            "Coop NPC suppressor: ownership cell=askonia suppress=1"),
+                    ownershipLines(log));
+        } finally {
+            log.detach();
+        }
+    }
+
+    private static List<String> ownershipLines(LogCapture log) {
+        return log.messages().stream()
+                .filter(message -> message.startsWith("Coop NPC suppressor: ownership cell="))
+                .toList();
+    }
+
     // ---- Fakes ---------------------------------------------------------------------------------
 
     private static final class FakeIntelCleanup implements BaseIntelCleanup {
@@ -754,11 +874,20 @@ class CoopNpcFleetSuppressorTest {
 
     /** One location whose fleet list the sweep walks, counting reads and recording removals. */
     private static final class SweepLocation {
+        private final String id;
         private final List<FakeSweptFleet> fleets = new ArrayList<>();
         private final List<FakeSweptFleet> removed = new ArrayList<>();
         private final Map<CampaignFleetAPI, FakeSweptFleet> proxies = new IdentityHashMap<>();
         private LocationAPI proxy;
         private int fleetListReads;
+
+        private SweepLocation() {
+            this("corvus");
+        }
+
+        private SweepLocation(String id) {
+            this.id = id;
+        }
 
         private LocationAPI proxy() {
             if (proxy == null) {
@@ -769,7 +898,7 @@ class CoopNpcFleetSuppressorTest {
                             case "toString" -> "SweepLocation";
                             case "hashCode" -> System.identityHashCode(this);
                             case "equals" -> p == args[0];
-                            case "getId" -> "corvus";
+                            case "getId" -> id;
                             case "getFleets" -> {
                                 fleetListReads++;
                                 List<CampaignFleetAPI> out = new ArrayList<>();
@@ -811,6 +940,55 @@ class CoopNpcFleetSuppressorTest {
                         case "equals" -> proxy == args[0];
                         case "getScripts", "getTransientScripts" -> new ArrayList<EveryFrameScript>();
                         case "getAllLocations" -> new ArrayList<>(List.of(corvus.proxy()));
+                        default -> null;
+                    });
+        }
+    }
+
+    /**
+     * SectorAPI with two sweepable locations and a local player fleet parked in one of them - the
+     * shape the per-cell ownership mode is judged on.
+     */
+    private static final class CellSector {
+        private final SweepLocation corvus = new SweepLocation("corvus");
+        private final SweepLocation askonia = new SweepLocation("askonia");
+        /** The location the player fleet is in; null models "no location at all". */
+        private SweepLocation playerLocation;
+        private final CampaignFleetAPI player = playerProxy();
+
+        private CellSector() {
+            this.playerLocation = corvus;
+            corvus.fleets.add(FakeSweptFleet.plain());
+            askonia.fleets.add(FakeSweptFleet.plain());
+        }
+
+        private CampaignFleetAPI playerProxy() {
+            return (CampaignFleetAPI) Proxy.newProxyInstance(
+                    CampaignFleetAPI.class.getClassLoader(),
+                    new Class<?>[]{CampaignFleetAPI.class},
+                    (p, method, args) -> switch (method.getName()) {
+                        case "toString" -> "CellSectorPlayer";
+                        case "hashCode" -> System.identityHashCode(this);
+                        case "equals" -> p == args[0];
+                        case "isStationMode" -> Boolean.FALSE;
+                        case "getContainingLocation" ->
+                                playerLocation == null ? null : playerLocation.proxy();
+                        default -> null;
+                    });
+        }
+
+        private SectorAPI proxy() {
+            return (SectorAPI) Proxy.newProxyInstance(
+                    SectorAPI.class.getClassLoader(),
+                    new Class<?>[]{SectorAPI.class},
+                    (proxy, method, args) -> switch (method.getName()) {
+                        case "toString" -> "CellSector";
+                        case "hashCode" -> System.identityHashCode(this);
+                        case "equals" -> proxy == args[0];
+                        case "getScripts", "getTransientScripts" -> new ArrayList<EveryFrameScript>();
+                        case "getAllLocations" ->
+                                new ArrayList<>(List.of(corvus.proxy(), askonia.proxy()));
+                        case "getPlayerFleet" -> player;
                         default -> null;
                     });
         }
