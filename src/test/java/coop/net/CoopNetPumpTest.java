@@ -3688,13 +3688,19 @@ class CoopNetPumpTest {
         RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
         CoopNetPump pump = activeHostPump(service, () -> 1000L);
 
+        // R13: a fight is not a holder - nothing is stopped while a player fights.
         pump.pauseCoordinatorForBridge().setEitherInCombat(true);
-        assertEquals("combat", pump.hudState(true).pauseHolder());
+        assertNull(pump.hudState(true).pauseHolder(), "combat holds no pause");
+        pump.pauseCoordinatorForBridge().setEitherInCombat(false);
 
         pump.pauseCoordinatorForBridge().applyGuestScreenPauseIntent(true, 1L);
         assertEquals("guest's screen", pump.hudState(true).pauseHolder());
 
-        pump.pauseCoordinatorForBridge().applyGuestKeyPauseIntent(true, 2L);
+        pump.pauseCoordinatorForBridge().applyClusterPauseIntent("guest-a", true, 2L, "place:corvus");
+        assertEquals("guest Guest A (cluster pause)", pump.hudState(true).pauseHolder(),
+                "the R13 press outranks the pre-R13 screen term and names its owner");
+
+        pump.pauseCoordinatorForBridge().applyGuestKeyPauseIntent(true, 3L);
         assertEquals("guest", pump.hudState(true).pauseHolder());
 
         pump.pauseCoordinatorForBridge().setHostPauseIntent(true);
@@ -7822,6 +7828,12 @@ class CoopNetPumpTest {
         private final List<Object[]> members = new ArrayList<>();
         /** Containing-location id, or null for a fleet the stats sampler cannot place. */
         private String locationId;
+        /**
+         * R13 pause-cluster tests: where the fleet stands. Null keeps every pre-R13 row exactly as
+         * it was ({@code getLocation()} answered null), while a set position is what the cluster key
+         * is derived from.
+         */
+        private org.lwjgl.util.vector.Vector2f position;
 
         private void add(String id, String shipName) {
             members.add(new Object[]{id, shipName});
@@ -7844,7 +7856,8 @@ class CoopNetPumpTest {
                             case "getFleetData" -> fleetDataProxy();
                             case "getContainingLocation" -> locationProxy(locationId);
                             case "isAlive" -> true;
-                            case "getLocation", "getCargo" -> null;
+                            case "getLocation" -> position;
+                            case "getCargo" -> null;
                             default -> throw new UnsupportedOperationException(method.getName());
                         };
                     });
@@ -7865,6 +7878,16 @@ class CoopNetPumpTest {
                         }
                         if ("getId".equals(method.getName())) {
                             return locationId;
+                        }
+                        // R13: the pause cluster key asks the location what kind of cell it is.
+                        if ("isHyperspace".equals(method.getName())) {
+                            return false;
+                        }
+                        if ("getName".equals(method.getName())) {
+                            return locationId;
+                        }
+                        if ("getFleets".equals(method.getName())) {
+                            return List.of();
                         }
                         throw new UnsupportedOperationException(method.getName());
                     });
@@ -11363,6 +11386,226 @@ class CoopNetPumpTest {
         assertFalse(sector.paused);
         assertFalse(pump.isPauseHeldByPartner());
         assertFalse(pump.releasePartnerPause(), "with nothing left to release the call refuses");
+    }
+
+    // ---- R13: pause by cluster over the wire --------------------------------------------------
+
+    /** A host standing in "corvus", with a real position so the pause path can key a cluster. */
+    private static RecordingFleet clusterFleet(String locationId) {
+        RecordingFleet fleet = new RecordingFleet();
+        fleet.locationId = locationId;
+        fleet.position = new org.lwjgl.util.vector.Vector2f(100f, 100f);
+        return fleet;
+    }
+
+    /**
+     * The whole point of R13 on the wire: a press stamped with a cluster freezes that cluster, and a
+     * press from somewhere else is somebody else's news.
+     */
+    @Test
+    void aClusterStampedIntentPausesOnlyInsideTheClusterItWasCastIn() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        RecordingSector sector = new RecordingSector(false, null, clusterFleet("corvus"));
+        Global.setSector(sector.proxy());
+        CoopNetPump pump = pumpWithTimeLock(service, session, () -> 1000L, new RecordingTimeLock(
+                new CoopTimeLock.TimeSnapshot(false, false, 222333444L, 17L, 1000L, "")));
+
+        service.inbound.add(CoopMessages.pauseIntent("session-a", 8L, 1000L,
+                CoopMessages.PauseSource.KEY, true, 1L, CoopMessages.PauseReason.KEY, "", null,
+                "place:corvus"));
+        pump.advance(0f);
+
+        assertTrue(sector.paused, "a press in my own cluster stops my world");
+        assertTrue(pump.pauseCoordinatorForBridge().clusterPauseHeld());
+        assertEquals("place:corvus", pump.pauseCoordinatorForBridge().clusterPauseOrigin());
+        assertEquals("guest", pump.pauseCoordinatorForBridge().clusterPauseSenderId(),
+                "the intent carries no senderId of its own, so the coordinator's default guest key names it");
+
+        // The same player's release lands in the same cluster and lets it go.
+        service.inbound.add(CoopMessages.pauseIntent("session-a", 9L, 1100L,
+                CoopMessages.PauseSource.KEY, false, 2L, CoopMessages.PauseReason.KEY, "", null,
+                "place:corvus"));
+        pump.advance(0f);
+        assertFalse(sector.paused);
+        assertFalse(pump.pauseCoordinatorForBridge().clusterPauseHeld());
+
+        // A press from another system is refused outright - not stored, not later filtered.
+        service.inbound.add(CoopMessages.pauseIntent("session-a", 10L, 1200L,
+                CoopMessages.PauseSource.KEY, true, 3L, CoopMessages.PauseReason.KEY, "", null,
+                "place:jangala"));
+        pump.advance(0f);
+        assertFalse(sector.paused, "the other side of the gate is not my cluster");
+        assertFalse(pump.pauseCoordinatorForBridge().clusterPauseHeld());
+    }
+
+    /**
+     * The compatibility half: a peer that predates the field sends no {@code clusterKey}, and its
+     * intent keeps the pre-R13 meaning - it stops the world wherever the two players are.
+     */
+    @Test
+    void anIntentWithoutAClusterKeyKeepsThePreR13GlobalBehaviour() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        RecordingSector sector = new RecordingSector(false, null, clusterFleet("corvus"));
+        Global.setSector(sector.proxy());
+        CoopNetPump pump = pumpWithTimeLock(service, session, () -> 1000L, new RecordingTimeLock(
+                new CoopTimeLock.TimeSnapshot(false, false, 222333444L, 17L, 1000L, "")));
+
+        service.inbound.add(CoopMessages.pauseIntent("session-a", 8L, 1000L,
+                CoopMessages.PauseSource.SCREEN, true, 1L,
+                CoopMessages.PauseReason.SCREEN, "FLEET"));
+        pump.advance(0f);
+
+        assertTrue(sector.paused);
+        assertTrue(pump.pauseCoordinatorForBridge().guestScreenPauseIntent(),
+                "an unstamped intent is the old screen intent");
+        assertFalse(pump.pauseCoordinatorForBridge().clusterPauseHeld());
+    }
+
+    /**
+     * The host moving is the half of "left the zone" it can see on its own: the intent was cast in
+     * the system it just jumped out of, so it cannot hold this world any more - and the feed says so
+     * rather than the world silently unfreezing.
+     */
+    @Test
+    void aPauseCastInTheClusterTheHostLeavesIsReleasedWithAFeedLine() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        RecordingFleet fleet = clusterFleet("corvus");
+        RecordingCampaignUi ui = new RecordingCampaignUi(null);
+        RecordingSector sector = new RecordingSector(false, ui, fleet);
+        Global.setSector(sector.proxy());
+        java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong(1000L);
+        CoopNetPump pump = pumpWithTimeLock(service, session, now::get, new RecordingTimeLock(
+                new CoopTimeLock.TimeSnapshot(false, false, 222333444L, 17L, 1000L, "")));
+
+        service.inbound.add(CoopMessages.pauseIntent("session-a", 8L, 1000L,
+                CoopMessages.PauseSource.KEY, true, 1L, CoopMessages.PauseReason.KEY, "", null,
+                "place:corvus"));
+        pump.advance(0f);
+        assertTrue(sector.paused);
+
+        // The host jumps: the cluster key moves, and the pause cast in the old one goes with it.
+        fleet.locationId = "jangala";
+        now.set(1000L + CoopNetPump.PAUSE_CLUSTER_KEY_REFRESH_MILLIS + 1L);
+        pump.advance(0f);
+
+        assertFalse(sector.paused, "the world runs again the moment the clusters differ");
+        assertFalse(pump.pauseCoordinatorForBridge().clusterPauseHeld());
+        assertTrue(ui.messages.stream().anyMatch(line -> line.contains("вышел из зоны")
+                        || line.contains("left the area")),
+                "the feed explains why the world started running: " + ui.messages);
+    }
+
+    /** The TTL half: a cluster press whose owner went silent is nobody's pause either. */
+    @Test
+    void theHostReleasesAClusterPauseWhoseOwnerWentSilent() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        RecordingSector sector = new RecordingSector(false, null, clusterFleet("corvus"));
+        Global.setSector(sector.proxy());
+        java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong(1000L);
+        CoopNetPump pump = pumpWithTimeLock(service, session, now::get, new RecordingTimeLock(
+                new CoopTimeLock.TimeSnapshot(false, false, 222333444L, 17L, 1000L, "")));
+
+        service.inbound.add(CoopMessages.pauseIntent("session-a", 8L, 1000L,
+                CoopMessages.PauseSource.KEY, true, 1L, CoopMessages.PauseReason.KEY, "", null,
+                "place:corvus"));
+        pump.advance(0f);
+        assertTrue(sector.paused);
+
+        now.set(1000L + CoopSharedPauseCoordinator.ABANDONED_SCREEN_PAUSE_MILLIS - 1L);
+        pump.advance(0f);
+        assertTrue(sector.paused, "a live guest says nothing for at most a heartbeat");
+
+        now.set(1000L + CoopSharedPauseCoordinator.ABANDONED_SCREEN_PAUSE_MILLIS);
+        pump.advance(0f);
+
+        assertFalse(sector.paused, "the abandoned cluster pause is released");
+        assertFalse(pump.pauseCoordinatorForBridge().clusterPauseHeld());
+        assertFalse(pump.isPauseHeldByPartner());
+    }
+
+    /** The release button on the Intel page covers the cluster intent too. */
+    @Test
+    void theIntelPageReleasesAClusterPauseThePartnerIsHolding() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        RecordingSector sector = new RecordingSector(false, null, clusterFleet("corvus"));
+        Global.setSector(sector.proxy());
+        CoopNetPump pump = pumpWithTimeLock(service, session, () -> 1000L, new RecordingTimeLock(
+                new CoopTimeLock.TimeSnapshot(false, false, 222333444L, 17L, 1000L, "")));
+
+        service.inbound.add(CoopMessages.pauseIntent("session-a", 8L, 1000L,
+                CoopMessages.PauseSource.KEY, true, 1L, CoopMessages.PauseReason.KEY, "", null,
+                "place:corvus"));
+        pump.advance(0f);
+        assertTrue(pump.isPauseHeldByPartner());
+
+        assertTrue(pump.releasePartnerPause());
+        pump.advance(0f);
+
+        assertFalse(sector.paused);
+        assertFalse(pump.pauseCoordinatorForBridge().clusterPauseHeld());
+        assertFalse(pump.releasePartnerPause(), "with nothing left to release the call refuses");
+    }
+
+    /** The guest's side of the wire: the frame it sends carries the cluster it is standing in. */
+    @Test
+    void aGuestStampsItsClusterOntoThePauseIntentItSends() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
+        CoopSessionState session = activeGuestSession();
+        Global.setSector(new RecordingSector(false, new RecordingCampaignUi(null),
+                clusterFleet("corvus")).proxy());
+        CoopNetPump pump = pumpWithTimeLock(service, session, () -> 1000L, new RecordingTimeLock(
+                new CoopTimeLock.TimeSnapshot(false, false, 222333444L, 17L, 1000L, "")));
+
+        pump.setBridgePauseIntent(true);
+        pump.advance(0f);
+
+        CoopMessages.Message intent = lastOfType(service, CoopMessages.Type.PAUSE_INTENT);
+        assertEquals("place:corvus", CoopMessages.requiredPayloadString(intent, "clusterKey"),
+                "the host can only apply the press to the players who share this cluster");
+        assertTrue(pump.pauseCoordinatorForBridge().localClusterKey().equals("place:corvus"),
+                "and the coordinator was told the same key");
+    }
+
+    /** A host that sets {@code allowGuestPause=false} still refuses a manual guest press. */
+    @Test
+    void aClusterStampedManualPressIsStillGatedByAllowGuestPause() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        RecordingSector sector = new RecordingSector(false, null, clusterFleet("corvus"));
+        Global.setSector(sector.proxy());
+        CoopNetPump pump = pumpWithTimeLock(service, session, () -> 1000L, new RecordingTimeLock(
+                new CoopTimeLock.TimeSnapshot(false, false, 222333444L, 17L, 1000L, "")));
+        pump.pauseCoordinatorForBridge().setAllowGuestPause(false);
+
+        service.inbound.add(CoopMessages.pauseIntent("session-a", 8L, 1000L,
+                CoopMessages.PauseSource.KEY, true, 1L, CoopMessages.PauseReason.KEY, "", null,
+                "place:corvus"));
+        pump.advance(0f);
+
+        assertFalse(sector.paused, "the host said no manual guest pause, and that still means no");
+        assertFalse(pump.pauseCoordinatorForBridge().clusterPauseHeld());
+    }
+
+    /** R13: a fight is a fact, not a pause - the host's world keeps ticking through it. */
+    @Test
+    void aCombatFrameDoesNotPauseTheHostWorld() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        RecordingSector sector = new RecordingSector(false, null, clusterFleet("corvus"));
+        Global.setSector(sector.proxy());
+        CoopNetPump pump = pumpWithTimeLock(service, session, () -> 1000L, new RecordingTimeLock(
+                new CoopTimeLock.TimeSnapshot(false, false, 222333444L, 17L, 1000L, "")));
+
+        pump.pauseCoordinatorForBridge().setEitherInCombat(true);
+        pump.advance(0f);
+
+        assertFalse(sector.paused, "R13: combat does not stop the campaign world");
+        assertNull(pump.hudState(true).pauseHolder(), "and nothing is reported as holding it");
     }
 
     @Test

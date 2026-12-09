@@ -9,7 +9,7 @@ import java.util.Map;
  * <p><b>Authority model.</b> The host is authoritative. It tracks pause intents across the host and
  * every connected guest (Phase 27 multi-guest ready) and computes the effective pause as their OR:
  * <pre>effectivePaused = hostPauseIntent || (allowGuestPause &amp;&amp; anyGuestKeyPause)
- *                       || anyGuestScreenPause || anyClusterPause || eitherInCombat || reconnectHold</pre>
+ *                       || anyGuestScreenPause || anyClusterPause || reconnectHold</pre>
  * The host applies {@code effectivePaused} to its {@code Sector} clock and {@code effectiveFastForward}
  * to {@code CampaignState.fastForward}; both ride {@code TIME_SNAPSHOT} to every guest.
  *
@@ -463,6 +463,34 @@ public final class CoopSharedPauseCoordinator {
         return !clusterPauseIntents.isEmpty();
     }
 
+    /** The sender whose cluster intent is holding the pause, or {@code ""} when none is. */
+    public synchronized String clusterPauseSenderId() {
+        for (String key : clusterPauseIntents.keySet()) {
+            if (key != null && !key.isEmpty()) {
+                return key;
+            }
+        }
+        return "";
+    }
+
+    /** The cluster the held intent was cast in, or {@code ""} when none is held. */
+    public synchronized String clusterPauseOrigin() {
+        for (String origin : clusterPauseOrigins.values()) {
+            if (origin != null && !origin.isEmpty()) {
+                return origin;
+            }
+        }
+        return "";
+    }
+
+    /**
+     * A copy of {@code sender -> cluster} for every held cluster intent, so a caller that tracks
+     * several guests can ask which of them has left its cluster without touching this state.
+     */
+    public synchronized Map<String, String> clusterPauseOrigins() {
+        return new HashMap<>(clusterPauseOrigins);
+    }
+
     /**
      * A player dropped out of its cluster: drop the pause it cast there and its local latch.
      *
@@ -524,6 +552,20 @@ public final class CoopSharedPauseCoordinator {
     }
 
     /**
+     * Host override: drop every cluster intent, keeping the seq watermarks so an in-flight frame
+     * cannot resurrect what was just released.
+     *
+     * <p>The counterpart of {@link #forceClearGuestScreenPauseIntent} for the R13 intents, and the
+     * reason a pause cannot survive its owner: {@code releasePartnerPause} and the abandoned-guest
+     * TTL both release through here, so no path can clear the screen term and leave a cluster term
+     * holding the world.
+     */
+    public synchronized void forceClearClusterPauseIntents() {
+        clusterPauseIntents.clear();
+        clusterPauseOrigins.clear();
+    }
+
+    /**
      * Whether an abandoned guest screen pause should be released: the pause is held by a SCREEN
      * intent and the peer has not sent a single message for longer than the silence threshold.
      *
@@ -558,10 +600,24 @@ public final class CoopSharedPauseCoordinator {
         return eitherInCombat;
     }
 
+    /**
+     * Combat is tracked, but it is <b>not</b> a pause in R13.
+     *
+     * <p>{@code coop.liveWorldInCombat} used to choose between "the world stops while anybody
+     * fights" and "the world runs"; R13 makes the second the only behaviour, because a pause is now
+     * something a player asks for and a fight is not an ask. The setter and the option are kept so
+     * the option file, the options page and every caller keep working, but the flag no longer
+     * decides {@link #effectivePaused()} - see {@link #liveWorldInCombat()} for the ignored value.
+     */
     public synchronized void setLiveWorldInCombat(boolean live) {
         liveWorldInCombat = live;
     }
 
+    /**
+     * The value {@code coop.liveWorldInCombat} last had. <b>Ignored for the pause:</b> combat never
+     * pauses the world in R13 whatever this says, so it exists only so the option can still be
+     * stored, shown and read back.
+     */
     public synchronized boolean liveWorldInCombat() {
         return liveWorldInCombat;
     }
@@ -577,13 +633,20 @@ public final class CoopSharedPauseCoordinator {
         return reconnectHold;
     }
 
-    /** The host-authoritative effective pause: the OR of all active intents. */
+    /**
+     * The host-authoritative effective pause: the OR of all active intents.
+     *
+     * <p><b>R13: combat is not one of them.</b> There is deliberately no {@code eitherInCombat} term
+     * any more - the world keeps ticking while a player fights, at 1x, whatever
+     * {@code coop.liveWorldInCombat} says. A pause has to be asked for: the host's key, a guest's key
+     * intent (when {@code allowGuestPause} allows it), a pre-R13 screen intent, an R13 cluster intent
+     * or the reconnect hold.
+     */
     public synchronized boolean effectivePaused() {
         return hostPauseIntent
                 || (allowGuestPause && !guestKeyPauseIntents.isEmpty())
                 || !guestScreenPauseIntents.isEmpty()
                 || !clusterPauseIntents.isEmpty()
-                || (!liveWorldInCombat && eitherInCombat)
                 || reconnectHold;
     }
 

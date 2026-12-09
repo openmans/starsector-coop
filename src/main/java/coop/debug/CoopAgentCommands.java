@@ -1396,24 +1396,39 @@ public final class CoopAgentCommands {
 
     /**
      * Why the clock is where it is. {@code blockingScreenOpen} is on both roles because either client
-     * can hold the shared clock by opening a screen, and it is read through
-     * {@link CoopNetPump#blockingScreenOpenForBridge} — the same predicate that drives the guest's
-     * {@code PAUSE_INTENT(SCREEN)} — rather than a second opinion about what blocks.
+     * can have a screen open, and it is read through
+     * {@link CoopNetPump#blockingScreenOpenForBridge} — the same predicate the guest's frame reads.
+     *
+     * <p><b>R13: none of those screens pauses anything.</b> The predicate is reported because it is
+     * still the input blocker's input and a smoke wants to see the UI state, not because a true value
+     * freezes the world; the same is true of {@code coop.pauseOnGuestScreens} and
+     * {@code coop.liveWorldInCombat}, both of which are now ignored by the pause path.
      *
      * <p>The intent breakdown is host-only because the host is the only client that has one: the
      * coordinator's fields on a guest are its own outgoing intents, not the authority's. When an
-     * advance stalls, this block names which term of the OR is holding it.
+     * advance stalls, this block names which term of the OR is holding it — including
+     * {@code clusterIntent}, which is an R13 press stamped with the cluster it was cast in, and
+     * {@code clusterHolder}, the player who cast it.
      */
     static JSONObject pauseBlock(CoopConnectionRole role, CoopSharedPauseCoordinator coordinator,
                                  boolean blockingScreenOpen) throws JSONException {
         JSONObject out = new JSONObject();
         out.put("blockingScreenOpen", blockingScreenOpen);
+        out.put("screenPauses", false);
         if (role == CoopConnectionRole.HOST && coordinator != null) {
             out.put("hostIntent", coordinator.hostPauseIntent());
-            out.put("guestIntent", coordinator.guestKeyPauseIntent() || coordinator.guestScreenPauseIntent());
+            out.put("guestIntent", coordinator.guestKeyPauseIntent()
+                    || coordinator.guestScreenPauseIntent()
+                    || coordinator.clusterPauseHeld());
             out.put("guestKeyIntent", coordinator.guestKeyPauseIntent());
             out.put("guestScreenIntent", coordinator.guestScreenPauseIntent());
+            // R13: the cluster press, who cast it and where. The origin is the opaque key the wire
+            // carries, so a smoke can tell "same cluster" from "somebody else's" without decoding it.
+            out.put("clusterIntent", coordinator.clusterPauseHeld());
+            out.put("clusterHolder", coordinator.clusterPauseSenderId());
+            out.put("clusterOrigin", coordinator.clusterPauseOrigin());
             out.put("eitherInCombat", coordinator.eitherInCombat());
+            out.put("combatPauses", false);
             out.put("effective", coordinator.effectivePaused());
         }
         return out;

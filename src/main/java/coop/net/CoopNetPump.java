@@ -1142,6 +1142,19 @@ public class CoopNetPump implements EveryFrameScript {
     private String lastBlockedEntityName;
     /** Phase 30 bridge lever: a guest-side screen-level pause intent asserted by the agent bridge. */
     private boolean bridgePauseIntent;
+    /**
+     * R13: the cluster this client is exploring, refreshed at most every
+     * {@link #PAUSE_CLUSTER_KEY_REFRESH_MILLIS}. Kept as fields rather than recomputed per send so a
+     * frame that goes out mid-tick carries the same key the coordinator was told about, and so the
+     * partner-mirror read behind it costs a lookup per refresh instead of one per frame.
+     */
+    private final coop.interest.CoopInterestTracker pauseClusterTracker =
+            new coop.interest.CoopInterestTracker();
+    private String pauseClusterKey = "";
+    private long pauseClusterKeyAtMillis = Long.MIN_VALUE;
+    /** How often the cluster key is recomputed; the tracker's own dwell is seconds, not frames. */
+    static final long PAUSE_CLUSTER_KEY_REFRESH_MILLIS = 250L;
+
     /** Phase 18: the local claim the host rejected, until its dialog is actually closed. */
     private final CoopRejectTracker rejectTracker = new CoopRejectTracker();
     /** Phase 20 M6: the guest's own unanswered-claim timer (the "waiting for the host" notice). */
@@ -1914,9 +1927,13 @@ public class CoopNetPump implements EveryFrameScript {
     }
 
     /**
-     * Bridge-only: the very predicate the guest's screen-pause intent is driven by, so the bridge's
-     * {@code status} verb reports the screen state that actually holds the shared clock rather than a
-     * second opinion about what counts as a blocking screen.
+     * Bridge-only: whether a vanilla blocking screen (an interaction dialog or the in-game menu) is
+     * open, so the bridge's {@code status} verb can report the UI state the input blocker sees.
+     *
+     * <p><b>R13: this is no longer a pause predicate.</b> It used to be "the predicate that drives
+     * the guest's {@code PAUSE_INTENT(SCREEN)}"; a screen does not stop the world any more
+     * ({@link coop.time.CoopPausePredicate#screenPauses}), so the same read is now reported as plain
+     * state. {@code pauseBlock.screenPauses} carries the answer that matters, and it is always false.
      */
     public static boolean blockingScreenOpenForBridge(SectorAPI sector) {
         return sector != null && isVanillaBlockingScreenOpen(sector);
@@ -4477,6 +4494,7 @@ public class CoopNetPump implements EveryFrameScript {
         }
 
         String rawHolder = "";
+        boolean clusterHolderShown = false;
         if (active && pauseCoordinator.reconnectHold()) {
             // Both roles, ahead of the host/guest split: during a grace window the holder is the
             // session itself, and the guest has no host snapshot arriving to tell it so.
@@ -4484,6 +4502,9 @@ public class CoopNetPump implements EveryFrameScript {
         } else if (active) {
             if (role == CoopConnectionRole.HOST) {
                 rawHolder = hostPauseHolder();
+                // R13: a cluster pause names the player who asked for it, not just the role - the
+                // whole point of the line is "the world is frozen and this is who froze it".
+                clusterHolderShown = CoopHudState.HOLDER_GUEST_CLUSTER.equals(rawHolder);
             } else if (role == CoopConnectionRole.GUEST) {
                 // Only the host can name the holder: the guest deliberately does not store its own
                 // pause-key intent locally (see CoopSharedPauseCoordinator#recordGuestPauseKeyPress),
@@ -4497,7 +4518,10 @@ public class CoopNetPump implements EveryFrameScript {
                 }
             }
         }
-        String display = CoopHudState.displayHolder(rawHolder, role);
+        String display = clusterHolderShown
+                ? CoopHudState.clusterHolder(
+                        partnerRosterName(pauseCoordinator.clusterPauseSenderId()), role)
+                : CoopHudState.displayHolder(rawHolder, role);
         String pauseHolder = display.isEmpty() ? null : display;
 
         Integer driftGameHours = null;
@@ -4708,12 +4732,15 @@ public class CoopNetPump implements EveryFrameScript {
         if (pauseCoordinator.allowGuestPause() && pauseCoordinator.guestKeyPauseIntent()) {
             return CoopHudState.HOLDER_GUEST;
         }
+        /** R13: the explicit press that spreads across the cluster the two players share. */
+        if (pauseCoordinator.clusterPauseHeld()) {
+            return CoopHudState.HOLDER_GUEST_CLUSTER;
+        }
         if (pauseCoordinator.guestScreenPauseIntent()) {
             return CoopHudState.HOLDER_GUEST_SCREEN;
         }
-        if (pauseCoordinator.eitherInCombat()) {
-            return CoopHudState.HOLDER_COMBAT;
-        }
+        // R13: combat is deliberately NOT a holder. The world keeps running during a fight, so a
+        // "combat" holder token would name a pause that is not on the clock.
         return "";
     }
 
@@ -8675,12 +8702,14 @@ public class CoopNetPump implements EveryFrameScript {
      * Phase 11 shared pause. Dispatches by role each frame while the session is active:
      * <ul>
      *   <li><b>Host:</b> capture the host's own (vanilla) pause edges as {@code hostPauseIntent},
-     *   compute {@code effectivePaused} as the OR of host/guest/combat intents, and apply it to the
+     *   compute {@code effectivePaused} as the OR of host/guest/cluster/reconnect intents (combat is
+     *   deliberately not one of them in R13), and apply it to the
      *   sector clock. The Phase 7 {@code TIME_SNAPSHOT} then carries that pause to the guest.</li>
-     *   <li><b>Guest:</b> derive the local intent from any open vanilla-blocking screen (plus the
-     *   pause-key intent flipped by {@code CoopCampaignInputBlocker}) and forward it to the host via
-     *   {@code PAUSE_INTENT} when it changes. The guest never drives {@code setPaused} from its own
-     *   intent; its clock follows the host snapshot.</li>
+     *   <li><b>Guest:</b> stamp its current cluster onto the pause intent and forward the intent the
+     *   bridge lever raises (plus the pause-key intent flipped by {@code CoopCampaignInputBlocker})
+     *   to the host via {@code PAUSE_INTENT} when it changes. R13: an open vanilla screen raises
+     *   nothing - see {@link coop.time.CoopPausePredicate#screenPauses}. The guest never drives
+     *   {@code setPaused} from its own intent; its clock follows the host snapshot.</li>
      * </ul>
      */
     private void syncSharedPause() {
@@ -8715,6 +8744,9 @@ public class CoopNetPump implements EveryFrameScript {
         }
         try {
             boolean observed = sector.isPaused();
+            // R13: keep "my cluster" current and drop the pauses cast outside it, BEFORE the OR is
+            // evaluated, so a pause whose owner left cannot be applied for even one more frame.
+            syncHostPauseClusters(clockMillis.getAsLong());
             // Phase 20 live QA (F2): the clock may still be paused by the pump's own no-session hold,
             // and that pause belongs to coop, not to the host player. Consumed here, on the first
             // active frame, because this is the only place that decides what the pause means.
@@ -8745,10 +8777,21 @@ public class CoopNetPump implements EveryFrameScript {
                 // The clock changed without us setting it AND not via the pause key (that is consumed
                 // by CoopHostPauseInputListener and routed to onHostPauseKey). So this is vanilla
                 // auto-pause (combat/messages); treat it as the host's own pause intent.
-                pauseCoordinator.setHostPauseIntent(observed);
+                //
+                // R13: with one exception. Vanilla stops the campaign when a battle starts, and combat
+                // is not a pause any more, so that edge must not be promoted to "the host pressed
+                // pause" - it would re-freeze the world the same frame the coordinator stopped doing
+                // it. The clock is put back by setPaused(effectivePaused) below, which is still the
+                // only writer.
+                boolean combatEdge = observed && pauseCoordinator.eitherInCombat();
+                if (!combatEdge) {
+                    pauseCoordinator.setHostPauseIntent(observed);
+                }
             }
             pauseCoordinator.setAllowGuestPause(optionsPolicy.appliedBool(
                     coop.config.CoopOptionsRegistry.ALLOW_GUEST_PAUSE));
+            // R13: still plumbed, deliberately ignored by the pause. Combat never freezes the world
+            // whatever the option says; the value is kept so a stored option file still round-trips.
             pauseCoordinator.setLiveWorldInCombat(
                     optionsPolicy.appliedBool(coop.config.CoopOptionsRegistry.LIVE_WORLD_IN_COMBAT));
             boolean effective = pauseCoordinator.effectivePaused();
@@ -8772,10 +8815,225 @@ public class CoopNetPump implements EveryFrameScript {
         }
     }
 
+    // ---- R13: the cluster a pause belongs to -------------------------------------------------------
+
+    /**
+     * The cluster key of one player, as the opaque token {@code PAUSE_INTENT} carries.
+     *
+     * <p><b>What a cluster is, in the order the key is chosen:</b>
+     * <ol>
+     *   <li><b>A battle.</b> {@code battle:<battleId>} while this client is in a coop battle: a fight
+     *   is one cluster wherever the ships have drifted, and the battle id is the same string on both
+     *   sides because the host minted it.</li>
+     *   <li><b>A location.</b> {@code place:<locationId>} in normal space: a system is one cell in
+     *   its entirety, so two players in it are together at any distance - which is exactly the
+     *   cross-client {@code CoopLocations} key, not a name.</li>
+     *   <li><b>A hyperspace neighbourhood.</b> {@code coop:<ids>} - the connected component the
+     *   player belongs to in {@link coop.interest.CoopInterestTracker}, keyed by its member set. That
+     *   is where proximity is the only thing that means "together": the tracker applies the R13
+     *   radius (enter {@code 3000}, leave {@code 3600}, dwell {@code 3 s}), so two players at
+     *   opposite ends of hyperspace get two different keys and two players flying in formation get
+     *   the same one.</li>
+     * </ol>
+     *
+     * <p>The id is the session's player id on both sides - the same vocabulary the intents and the
+     * pause watermarks already use - so the keys are comparable verbatim, with no shared secret and
+     * no extra message.
+     *
+     * @return the key, or {@code ""} when it cannot be established (no fleet, no presence for that
+     *         player, not in a session); a blank key never matches anything, which fails closed
+     */
+    private String pauseClusterKeyFor(String playerId, long nowMillis) {
+        if (playerId == null || playerId.isBlank()) {
+            return "";
+        }
+        String battle = currentBattleId();
+        if (!battle.isEmpty()) {
+            return "battle:" + battle;
+        }
+        try {
+            java.util.List<coop.interest.CoopPlayerPresence> presences = pauseClusterPresences();
+            coop.interest.CoopPlayerPresence mine = null;
+            for (coop.interest.CoopPlayerPresence presence : presences) {
+                if (playerId.equals(presence.playerId())) {
+                    mine = presence;
+                    break;
+                }
+            }
+            if (mine == null) {
+                return "";
+            }
+            if (!mine.cell().isHyper()) {
+                return "place:" + mine.cell().id();
+            }
+            for (java.util.Set<String> cluster : pauseClusterTracker.update(presences, nowMillis)) {
+                if (cluster.contains(playerId)) {
+                    return "coop:" + String.join("|", cluster);
+                }
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            // No sector yet, or a mirror that went away mid-read: the cluster is simply unknown, and
+            // an unknown cluster must never claim a pause it cannot prove.
+        }
+        return "";
+    }
+
+    /**
+     * This client's own cluster key, recomputed at most every
+     * {@link #PAUSE_CLUSTER_KEY_REFRESH_MILLIS} so the per-frame pause path does not pay for the
+     * partner-mirror lookup sixty times a second while the tracker's own decisions are seconds apart.
+     */
+    private String localPauseClusterKey(long nowMillis) {
+        // The sentinel is Long.MIN_VALUE, so "first ever call" must be an explicit test: computing
+        // now - MIN_VALUE overflows and would read as "the cache is fresh", pinning the key to ""
+        // for the whole session.
+        boolean fresh = pauseClusterKeyAtMillis != Long.MIN_VALUE
+                && nowMillis >= pauseClusterKeyAtMillis
+                && nowMillis - pauseClusterKeyAtMillis < PAUSE_CLUSTER_KEY_REFRESH_MILLIS;
+        if (fresh) {
+            return pauseClusterKey;
+        }
+        pauseClusterKeyAtMillis = nowMillis;
+        pauseClusterKey = pauseClusterKeyFor(sessionState.localPlayerId(), nowMillis);
+        return pauseClusterKey;
+    }
+
+    /** The battle this client is fighting in, or {@code ""} when it is not in one. */
+    private String currentBattleId() {
+        try {
+            String battleId = liveCombatSession.battleId();
+            return battleId == null ? "" : battleId.trim();
+        } catch (RuntimeException | LinkageError ex) {
+            return "";
+        }
+    }
+
+    /**
+     * The presences this client can see: its own, and the partner's mirror fleet when one exists.
+     *
+     * <p>Best-effort and engine-guarded: the pause path runs every frame and a mirror that is not
+     * spawned yet must cost the cluster, never the pause machinery. Only the local location is
+     * searched for the mirror (a mirror in another system cannot be in our cluster anyway), with the
+     * mirror handle as the fallback for the case where the engine has moved one of the two fleets.
+     */
+    private java.util.List<coop.interest.CoopPlayerPresence> pauseClusterPresences() {
+        java.util.List<coop.interest.CoopPlayerPresence> presences = new java.util.ArrayList<>(2);
+        try {
+            SectorAPI sector = Global.getSector();
+            CampaignFleetAPI player = sector == null ? null : sector.getPlayerFleet();
+            if (player == null) {
+                return presences;
+            }
+            addPausePresence(presences, sessionState.localPlayerId(), player);
+            String partnerId = sessionState.remotePlayerId();
+            if (partnerId == null || partnerId.isBlank()) {
+                return presences;
+            }
+            CampaignFleetAPI mirror = partnerMirrorElsewhere(partnerId);
+            if (mirror == null) {
+                // The handle is O(1) and is what every other hot path uses; the scan is the fallback
+                // for the frames where the mirror exists but has not been published as the slot.
+                mirror = findPartnerMirrorFleet(partnerId);
+            }
+            addPausePresence(presences, partnerId, mirror);
+        } catch (RuntimeException | LinkageError ex) {
+            // No sector / no fleet: an empty snapshot is the honest answer.
+        }
+        return presences;
+    }
+
+    /** Adds one player's presence when the fleet and its location are readable. */
+    private static void addPausePresence(java.util.List<coop.interest.CoopPlayerPresence> presences,
+                                         String playerId, CampaignFleetAPI fleet) {
+        if (playerId == null || playerId.isBlank() || fleet == null || fleet.getLocation() == null) {
+            return;
+        }
+        coop.interest.CoopCell cell = pauseCellOf(fleet.getContainingLocation());
+        if (cell == null) {
+            return;
+        }
+        presences.add(new coop.interest.CoopPlayerPresence(playerId, cell,
+                fleet.getLocation().x, fleet.getLocation().y));
+    }
+
+    /** The interest cell of a location: the hyperspace cell, or one system cell keyed by its id. */
+    private static coop.interest.CoopCell pauseCellOf(
+            com.fs.starfarer.api.campaign.LocationAPI location) {
+        if (location == null) {
+            return null;
+        }
+        if (location.isHyperspace()) {
+            return coop.interest.CoopCell.hyper();
+        }
+        String key = coop.fleet.CoopLocations.keyOf(location);
+        return key == null || key.isBlank() ? null : coop.interest.CoopCell.system(key);
+    }
+
+    /**
+     * Host: keep the coordinator's idea of "my cluster" current, and release the intents that were
+     * cast somewhere this client no longer is.
+     *
+     * <p>Two things can move a pause's owner out of its cluster: <b>this</b> client leaving - a jump,
+     * covered by {@link CoopSharedPauseCoordinator#setLocalClusterKey}, which drops every intent
+     * stamped elsewhere - and the <b>guest</b> leaving while the host stays, which the coordinator
+     * cannot see because the guest's claim is still stamped with the cluster it was cast in. That
+     * second case is handled here by asking, per held intent, where its owner is now: if the answer
+     * is a different cluster, the claim is a world nobody can unfreeze and is dropped, and the feed
+     * says so.
+     *
+     * <p>Runs every host frame; the reads behind the keys are cached by
+     * {@link #localPauseClusterKey} and only happen for a cluster intent that is actually held.
+     */
+    private void syncHostPauseClusters(long nowMillis) {
+        try {
+            java.util.Map<String, String> held = pauseCoordinator.clusterPauseOrigins();
+            String myKey = localPauseClusterKey(nowMillis);
+            // This drops everything cast in a cluster we just left; the loop below is what says so.
+            pauseCoordinator.setLocalClusterKey(myKey);
+            for (java.util.Map.Entry<String, String> intent : held.entrySet()) {
+                String sender = intent.getKey();
+                String origin = intent.getValue();
+                if (sender == null || sender.isBlank()) {
+                    continue;
+                }
+                boolean stillHeld = pauseCoordinator.clusterPauseOrigins().containsKey(sender);
+                // Two ways a pause can be cast somewhere we are not: we moved (the coordinator just
+                // dropped it above) or its owner did (still stored, so it has to be asked about).
+                boolean left = !stillHeld && !myKey.isEmpty() && !myKey.equals(origin);
+                if (stillHeld) {
+                    String nowKey = pauseClusterKeyFor(sender, nowMillis);
+                    // Unknown is not "left": a mirror that has not spawned yet must not drop a pause
+                    // the player is still holding.
+                    left = !nowKey.isEmpty() && !nowKey.equals(origin);
+                }
+                if (!left) {
+                    continue;
+                }
+                pauseCoordinator.releaseFromCluster(sender);
+                CoopLog.info(CoopNetPump.class, "Coop released " + sender
+                        + "'s pause: it was cast in " + origin + ", which is no longer shared");
+                coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                                "Coop: " + partnerNameForFeed(sender)
+                                        + " left the area - the pause is released.",
+                                "Coop: " + partnerNameForFeed(sender)
+                                        + " вышел из зоны — пауза снята."),
+                        PAUSE_FEED_COLOR, coop.ui.CoopFeed.Severity.IMPORTANT);
+                publishPauseChange(sender);
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Failed to reconcile pause clusters", ex);
+        }
+    }
+
     private void syncGuestSharedPauseIntent() {
         if (!service.isConnected()) {
             return;
         }
+        // R13: declare the cluster this client is in before anything is sent, so the host's compare
+        // (and our own latch reset) sees this frame's world rather than the last one's. A changed
+        // cluster drops the intents we were holding from the old one - the jump-out-of-the-cell case.
+        long pauseNow = clockMillis.getAsLong();
+        pauseCoordinator.setLocalClusterKey(localPauseClusterKey(pauseNow));
         // R13: a screen is not a pause. An interaction dialog, the in-game menu and every core tab
         // (trade, fleet, refit, cargo, intel, the campaign map, the coop panel) are local views of a
         // world that keeps running; the partner's galaxy does not stop because one player is reading
@@ -8834,7 +9092,11 @@ public class CoopNetPump implements EveryFrameScript {
             if (!allowed) {
                 coop.ui.CoopFeed.post("Coop: Host has disabled manual guest pause.", null);
             }
-            sendPauseIntent(CoopMessages.PauseSource.KEY, pauseCoordinator.desiredKeyPause(),
+            boolean desired = pauseCoordinator.desiredKeyPause();
+            // R13: the press is mirrored in the local latch so our own HUD and the frames between the
+            // send and the host's snapshot agree that this player asked for the pause.
+            pauseCoordinator.setLocalClusterPauseLatch(desired);
+            sendPauseIntent(CoopMessages.PauseSource.KEY, desired,
                     CoopMessages.PauseReason.KEY, "");
         }
         // Phase 25: guest Shift press toggles global fast-forward immediately.
@@ -8869,6 +9131,10 @@ public class CoopNetPump implements EveryFrameScript {
     /** R8.5: the same intent with the holder's location token; see {@link CoopPausePlace}. */
     private void sendPauseIntent(CoopMessages.PauseSource source, boolean paused,
                                  CoopMessages.PauseReason reason, String target, String place) {
+        // R13: every guest intent is stamped with the cluster this client is in, so the host can
+        // apply it to the players who share that cluster instead of to the whole world. The key is
+        // the same one the coordinator was just told about (see syncGuestSharedPauseIntent), and a
+        // blank one - no sector, no fleet - leaves the frame at its pre-R13 shape.
         CoopMessages.Message message = CoopMessages.pauseIntent(
                 sessionState.sessionId(),
                 service.nextSeq(),
@@ -8878,7 +9144,8 @@ public class CoopNetPump implements EveryFrameScript {
                 pauseCoordinator.nextLocalSeq(),
                 reason,
                 target,
-                place);
+                place,
+                localPauseClusterKey(clockMillis.getAsLong()));
         service.send(message);
         log("outbound", message);
     }
@@ -9104,16 +9371,30 @@ public class CoopNetPump implements EveryFrameScript {
         String target = payload.optionalString("target", "");
         // R8.5: optional location token; absent on every frame from a build that predates it.
         String where = payload.optionalString("where", "");
-        boolean applied = source == CoopMessages.PauseSource.SCREEN
-                ? pauseCoordinator.applyGuestScreenPauseIntent(
-                        message.senderId(), paused, intentSeq,
-                        // NONE is stored as no explanation at all: it is what an older peer's frame
-                        // decodes to, and "NONE" would read as a reason in the HUD.
-                        reason == CoopMessages.PauseReason.NONE ? "" : reason.name(), target, where)
-                : pauseCoordinator.applyGuestKeyPauseToggle(message.senderId(), paused, intentSeq);
+        // R13: optional cluster key. Absent/blank on every frame from an older peer, and on anything
+        // the pre-R13 bridge path sends - those keep the old global meaning exactly.
+        String clusterKey = payload.optionalString("clusterKey", "");
+        boolean applied;
+        if (!clusterKey.isBlank()) {
+            // A stamped intent is a cluster intent whatever it came in as: a key press, the bridge's
+            // explicit press, and the heartbeat that repeats either. allowGuestPause still gates the
+            // manual (KEY) kind; the bridge lever has always been exempt, as it was as a screen.
+            boolean gated = source == CoopMessages.PauseSource.KEY && !pauseCoordinator.allowGuestPause();
+            applied = !gated && pauseCoordinator.applyClusterPauseIntent(
+                    message.senderId(), paused, intentSeq, clusterKey);
+        } else {
+            applied = source == CoopMessages.PauseSource.SCREEN
+                    ? pauseCoordinator.applyGuestScreenPauseIntent(
+                            message.senderId(), paused, intentSeq,
+                            // NONE is stored as no explanation at all: it is what an older peer's
+                            // frame decodes to, and "NONE" would read as a reason in the HUD.
+                            reason == CoopMessages.PauseReason.NONE ? "" : reason.name(), target, where)
+                    : pauseCoordinator.applyGuestKeyPauseToggle(message.senderId(), paused, intentSeq);
+        }
         if (applied) {
             CoopLog.info(CoopNetPump.class, "Coop guest pause intent applied source=" + source
                     + " paused=" + paused + " intentSeq=" + intentSeq
+                    + (clusterKey.isBlank() ? "" : " cluster=" + clusterKey)
                     + (reason == CoopMessages.PauseReason.NONE ? "" : " reason=" + reason + " target=" + target)
                     + (where.isEmpty() ? "" : " where=" + where));
             // One feed line per CHANGE of who holds the pause and why — never one per message. Since
@@ -9151,16 +9432,31 @@ public class CoopNetPump implements EveryFrameScript {
 
     /** A guest's display name for feed lines, falling back to a neutral label. */
     private static String partnerNameForFeed(String playerId) {
+        String roster = partnerRosterName(playerId);
+        return roster.isEmpty() ? coop.ui.CoopUiLang.tr("the other player", "партнёр") : roster;
+    }
+
+    /**
+     * The roster name for a player id, or {@code ""} when the roster knows nobody by that id.
+     *
+     * <p>Separate from {@link #partnerNameForFeed} because a sentence can live with "the other
+     * player" while a HUD label cannot: {@code guest партнёр} would read as two people.
+     */
+    private static String partnerRosterName(String playerId) {
+        if (playerId == null || playerId.isBlank()) {
+            return "";
+        }
         try {
             for (coop.ui.CoopSessionIntelFeed.PlayerRow row : coop.ui.CoopSessionIntelFeed.players()) {
                 if (row.playerId().equals(playerId)) {
-                    return row.name();
+                    String name = row.name();
+                    return name == null ? "" : name.trim();
                 }
             }
         } catch (RuntimeException | LinkageError ignored) {
-            // The roster is cosmetic here; a feed line must never break pause handling.
+            // The roster is cosmetic here; a label must never break pause handling.
         }
-        return coop.ui.CoopUiLang.tr("the other player", "партнёр");
+        return "";
     }
 
     // ---- Phase 31: who holds the pause, why, and how to get it back -------------------------------
@@ -9197,12 +9493,15 @@ public class CoopNetPump implements EveryFrameScript {
         if (holder.isEmpty()) {
             return "";
         }
-        boolean hostSide = CoopHudState.HOLDER_HOST.equals(holder)
-                || CoopHudState.HOLDER_COMBAT.equals(holder);
+        boolean hostSide = CoopHudState.HOLDER_HOST.equals(holder);
+        String clusterHolder = CoopHudState.HOLDER_GUEST_CLUSTER.equals(holder)
+                ? pauseCoordinator.clusterPauseSenderId() : "";
         String name = "";
         if (!hostSide) {
-            String id = senderId == null || senderId.isBlank()
-                    ? pauseCoordinator.guestScreenSenderId() : senderId;
+            String id = clusterHolder != null && !clusterHolder.isBlank()
+                    ? clusterHolder
+                    : (senderId == null || senderId.isBlank()
+                            ? pauseCoordinator.guestScreenSenderId() : senderId);
             if (id != null && !id.isBlank()) {
                 String fromRoster = partnerNameForFeed(id);
                 name = fromRoster == null ? "" : fromRoster.trim();
@@ -9232,8 +9531,11 @@ public class CoopNetPump implements EveryFrameScript {
                 where = pauseCoordinator.guestScreenPlace();
             }
             case CoopHudState.HOLDER_GUEST -> reason = CoopMessages.PauseReason.KEY;
-            case CoopHudState.HOLDER_COMBAT -> {
-                reason = CoopMessages.PauseReason.COMBAT;
+            case CoopHudState.HOLDER_GUEST_CLUSTER -> {
+                // R13: an explicit press inside our cluster. Its reason is the press itself and its
+                // place is the cluster we share, which is the local place - the intent carries no
+                // screen to name, and naming one would be a lie about why the world stopped.
+                reason = CoopMessages.PauseReason.KEY;
                 where = localPausePlace();
             }
             default -> reason = CoopMessages.PauseReason.NONE;
@@ -9257,7 +9559,10 @@ public class CoopNetPump implements EveryFrameScript {
         }
         if (service.role() == CoopConnectionRole.HOST) {
             return pauseCoordinator.guestScreenPauseIntent()
-                    || (pauseCoordinator.allowGuestPause() && pauseCoordinator.guestKeyPauseIntent());
+                    || (pauseCoordinator.allowGuestPause() && pauseCoordinator.guestKeyPauseIntent())
+                    // R13: the cluster intent is the press players actually use, so a world frozen by
+                    // one has to offer the same way out as a screen pause did.
+                    || pauseCoordinator.clusterPauseHeld();
         }
         if (service.role() == CoopConnectionRole.GUEST) {
             String fromHost = latestTimeSnapshot == null ? "" : latestTimeSnapshot.pausedBy();
@@ -9269,10 +9574,11 @@ public class CoopNetPump implements EveryFrameScript {
     /**
      * Drops the pause the partner is holding, from the Intel page's button.
      *
-     * <p>On the host this clears the guests' screen and manual pause intents directly — the host is
-     * the authority and does not need anyone's permission. On a guest it sends the manual-pause toggle
-     * that already means "let the world run", which the host honours when {@code allowGuestPause} is
-     * on. Neither can clear combat or the reconnect hold: those are correctness holds, not choices.
+     * <p>On the host this clears the guests' screen, manual and R13 cluster pause intents directly —
+     * the host is the authority and does not need anyone's permission. On a guest it sends the
+     * manual-pause toggle that already means "let the world run", which the host honours when
+     * {@code allowGuestPause} is on. Neither can clear the reconnect hold: it is a correctness hold,
+     * not a choice.
      *
      * @return true when something was actually released
      */
@@ -9282,12 +9588,17 @@ public class CoopNetPump implements EveryFrameScript {
         }
         if (service.role() == CoopConnectionRole.HOST) {
             boolean held = pauseCoordinator.guestScreenPauseIntent()
-                    || (pauseCoordinator.allowGuestPause() && pauseCoordinator.guestKeyPauseIntent());
+                    || (pauseCoordinator.allowGuestPause() && pauseCoordinator.guestKeyPauseIntent())
+                    || pauseCoordinator.clusterPauseHeld();
             if (!held) {
                 return false;
             }
             pauseCoordinator.forceClearGuestScreenPauseIntent();
             pauseCoordinator.forceClearGuestKeyPauseIntent();
+            // R13: the cluster intent is cleared with the rest. Leaving it behind was the "pause
+            // nobody can release" hole in its purest form: the button said it released, the world
+            // stayed stopped, and the HUD still named a holder.
+            pauseCoordinator.forceClearClusterPauseIntents();
             CoopLog.info(CoopNetPump.class, "Coop host released the partner's pause from the intel page");
             publishPauseChange("");
             return true;
@@ -9301,7 +9612,7 @@ public class CoopNetPump implements EveryFrameScript {
     }
 
     /**
-     * Host only: release a screen pause whose owner has stopped talking.
+     * Host only: release a pause whose owner has stopped talking.
      *
      * <p>The heartbeat ({@link CoopSharedPauseCoordinator#SCREEN_INTENT_HEARTBEAT_MILLIS}) is what
      * makes silence meaningful: a live guest repeats its level once a second, so
@@ -9309,13 +9620,19 @@ public class CoopNetPump implements EveryFrameScript {
      * not being held by anybody any more. Without this the world stayed frozen behind a screen whose
      * owner had already gone — and the reconnect grace window, which owns the clock in that case, is
      * not always what the player is looking at.
+     *
+     * <p><b>R13: the cluster intent is released here too.</b> Since a press rides the same heartbeat,
+     * ten seconds of silence means the same thing for it — and a cluster pause nobody is re-asserting
+     * is the exact hole this method exists to close: {@code releasePartnerPause} needs somebody to
+     * press a button, but the owner of a cluster pause can be gone without anybody noticing.
      */
     private void tickAbandonedGuestPause(long nowMillis) {
+        boolean clusterHeld = pauseCoordinator.clusterPauseHeld();
         if (service.role() != CoopConnectionRole.HOST
                 || !isGameplaySessionActive()
                 || !service.isConnected()
                 || pauseCoordinator.reconnectHold()
-                || !pauseCoordinator.guestScreenPauseIntent()) {
+                || (!pauseCoordinator.guestScreenPauseIntent() && !clusterHeld)) {
             return;
         }
         long silence = linkQuality.tcpSilenceMillis(nowMillis);
@@ -9323,8 +9640,11 @@ public class CoopNetPump implements EveryFrameScript {
             return;
         }
         pauseCoordinator.forceClearGuestScreenPauseIntent();
+        if (clusterHeld) {
+            pauseCoordinator.forceClearClusterPauseIntents();
+        }
         lastPostedPauseBanner = "";
-        CoopLog.warn(CoopNetPump.class, "Coop released an abandoned guest screen pause after "
+        CoopLog.warn(CoopNetPump.class, "Coop released an abandoned guest pause after "
                 + silence + " ms of silence from the peer");
         coop.ui.CoopFeed.post(
                 coop.ui.CoopUiLang.tr("Partner is not answering - the pause is released.",
@@ -9445,6 +9765,7 @@ public class CoopNetPump implements EveryFrameScript {
         if (!hostSharedPauseInitialized
                 && !pauseCoordinator.guestKeyPauseIntent()
                 && !pauseCoordinator.guestScreenPauseIntent()
+                && !pauseCoordinator.clusterPauseHeld()
                 && !pauseCoordinator.guestScreenLevel()
                 && !pauseCoordinator.eitherInCombat()) {
             return;

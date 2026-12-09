@@ -174,7 +174,8 @@ class CoopHudStateTest {
     @Test
     void displayHolderFeedsTheRenderedLine() {
         for (String raw : new String[] {CoopHudState.HOLDER_HOST, CoopHudState.HOLDER_GUEST,
-                CoopHudState.HOLDER_GUEST_SCREEN, CoopHudState.HOLDER_COMBAT}) {
+                CoopHudState.HOLDER_GUEST_SCREEN, CoopHudState.HOLDER_GUEST_CLUSTER,
+                CoopHudState.HOLDER_COMBAT}) {
             CoopHudState guest = new CoopHudState(CoopHudState.BADGE_GUEST,
                     CoopHudState.STATUS_SESSION_ACTIVE, true,
                     CoopHudState.displayHolder(raw, CoopConnectionRole.GUEST), null);
@@ -186,6 +187,30 @@ class CoopHudStateTest {
                 CoopHudState.STATUS_SESSION_ACTIVE, true,
                 CoopHudState.displayHolder(CoopHudState.HOLDER_HOST, CoopConnectionRole.HOST), null);
         assertEquals("HOST · session active · paused by you", CoopHudState.formatLine(hostSelfPause, DOT));
+    }
+
+    /**
+     * R13: a cluster pause names the player who asked for it, because "guest" is not an answer to
+     * "who froze my world" on a host with several guests.
+     */
+    @Test
+    void aClusterPauseHolderNamesItsOwner() {
+        assertEquals("guest Артур (cluster pause)",
+                CoopHudState.clusterHolder("Артур", CoopConnectionRole.HOST));
+        assertEquals("guest (cluster pause)",
+                CoopHudState.clusterHolder("", CoopConnectionRole.HOST),
+                "an unknown name degrades to the role rather than to an empty pair of brackets");
+        assertEquals("you (cluster pause)",
+                CoopHudState.clusterHolder("Артур", CoopConnectionRole.GUEST),
+                "on the guest's own screen the holder is the local player");
+        assertEquals("you (cluster pause)",
+                CoopHudState.clusterHolder(null, CoopConnectionRole.GUEST));
+
+        CoopHudState line = new CoopHudState(CoopHudState.BADGE_HOST,
+                CoopHudState.STATUS_SESSION_ACTIVE, true,
+                CoopHudState.clusterHolder("Артур", CoopConnectionRole.HOST), null);
+        assertEquals("HOST · session active · paused by guest Артур (cluster pause)",
+                CoopHudState.formatLine(line, DOT));
     }
 
     // ---- Phase 20.6 M2: link readout ------------------------------------------------------------
