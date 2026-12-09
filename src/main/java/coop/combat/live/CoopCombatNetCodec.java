@@ -656,7 +656,7 @@ public final class CoopCombatNetCodec {
 
     private static final String TIME_FLOW_TAG = "TF";
 
-    /** {@code |TF|<engineMult>|<perShipBase64>}; empty when the flow is exactly "no modifiers". */
+    /** {@code |TF|<engineMult>|<perShipBase64>}: the engine value is always present, the hull list may be empty. */
     private static String encodeTimeFlowSuffix(TimeFlow flow) {
         return "|" + TIME_FLOW_TAG + "|"
                 + Float.toString(CoopTimeFlow.sanitise(flow.engineMult())) + "|"
@@ -726,7 +726,6 @@ public final class CoopCombatNetCodec {
         // same optional group but one of them being unreadable is not a reason to drop the other.
         return new TimeFlow(engine, decodeShipTimes(fields.size() >= 6 ? fields.get(5) : null));
     }
-
 
     private static final int SHIP_STATE_FIXED_BYTES = 56;
 
