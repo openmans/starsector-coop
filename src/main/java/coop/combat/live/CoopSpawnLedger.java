@@ -309,7 +309,23 @@ public final class CoopSpawnLedger {
 
     public boolean hasLivePuppet(int netId) {
         Entry entry = entries.get(netId);
-        return entry != null && entry.live;
+        return entry != null && entry.live && !entry.gone;
+    }
+
+    /**
+     * Fleet members this arena currently has a live puppet for. A hull whose puppet died or left is
+     * not live any more, but it is still remembered as gone - that is what keeps a replay from
+     * resurrecting it. Exposed for the reinforcement trigger, which must not offer a hull that is
+     * already in the fight.
+     */
+    public Set<String> liveMemberIds() {
+        Set<String> out = new LinkedHashSet<>();
+        for (Entry entry : entries.values()) {
+            if (entry.live && !entry.gone && !entry.spawn.fleetMemberId().isEmpty()) {
+                out.add(entry.spawn.fleetMemberId());
+            }
+        }
+        return out;
     }
 
     /** When the next retry for this hull is due, or 0 when there is nothing to retry. */

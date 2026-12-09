@@ -1,6 +1,8 @@
 package coop.combat.live;
 
 import com.fs.starfarer.api.Global;
+import com.fs.starfarer.api.campaign.CampaignFleetAPI;
+import com.fs.starfarer.api.campaign.FleetDataAPI;
 import com.fs.starfarer.api.combat.ArmorGridAPI;
 import com.fs.starfarer.api.combat.CollisionClass;
 import com.fs.starfarer.api.combat.CombatEngineAPI;
@@ -49,6 +51,8 @@ import coop.combat.live.CoopCombatNetCodec.SlotWeapon;
 import coop.combat.live.CoopCombatNetCodec.TimeFlow;
 import coop.pvp.CoopPvpResult;
 import coop.net.CoopMessages;
+import coop.combat.CoopAllyDeployFilter;
+import coop.combat.CoopReinforcement;
 import coop.ui.CoopUiLang;
 import coop.util.CoopLog;
 import org.lwjgl.input.Keyboard;
@@ -59,6 +63,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -251,6 +256,25 @@ public final class CoopLiveCombatClient {
     private static final long STARTER_MARKER_SWEEP_MILLIS = 15_000L;
     /** The seat this client last flew, so a switch is reported exactly once (event or spawn path). */
     private int appliedSeatNetId = -1;
+
+    // ---- R12: reinforcement of a one-hull join ---------------------------------------------------
+
+    /** How long a request may stay unanswered before its hull can be offered again. */
+    private static final long REINFORCE_VERDICT_WAIT_MILLIS = 4_000L;
+    /** How often the arena looks for a hull this engine deployed on its own. */
+    private static final long REINFORCE_SCAN_MILLIS = 1_000L;
+    /** One press, one request: the F5 key repeats every frame while held. */
+    private static final long REINFORCE_PRESS_COOLDOWN_MILLIS = 400L;
+    /** {@code memberId -> when the request went out}; released by the authority's verdict. */
+    private final Map<String, Long> reinforcementInFlight = new LinkedHashMap<>();
+    /**
+     * Members already in this fight (a granted reinforcement, or a hull the authority said was
+     * already present). Skipped when the player asks for "the next hull", so repeated presses walk
+     * the fleet instead of re-offering a ship that is already there.
+     */
+    private final Set<String> reinforcementSettled = new HashSet<>();
+    private long nextReinforceScanAtMillis;
+    private long nextReinforcePressAtMillis;
     /** Ghost culls this battle: proves in a log that vanished ships are removed, not just hidden. */
     private int removedShipCount;
     private int reportedRemovedShipCount;
@@ -340,6 +364,10 @@ public final class CoopLiveCombatClient {
             // the seat the session actually holds instead of silently showing an arena the player
             // cannot control.
             noteNoSeatOnce(nowMillis);
+            // R12: a player who joined with one hull can ask for the next one of their fleet. The
+            // press and a hull this engine deployed on its own both become one request to the
+            // authority; neither is ever simulated as "real" on this screen alone.
+            tickReinforcement(engine, events, nowMillis);
 
             // 2. Apply latest authoritative ship states
             ShipStateBatch batch;
@@ -588,6 +616,10 @@ public final class CoopLiveCombatClient {
         observerShipBindingLogged = false;
         starterMarkersSwept = 0;
         appliedSeatNetId = -1;
+        reinforcementInFlight.clear();
+        reinforcementSettled.clear();
+        nextReinforceScanAtMillis = 0L;
+        nextReinforcePressAtMillis = 0L;
         projectilesById.clear();
         projectileHolds.clear();
         deathVisualApplied.clear();
@@ -643,9 +675,11 @@ public final class CoopLiveCombatClient {
             } else {
                 notice = coop.ui.CoopUiLang.tr(
                         "Live co-op battle: you fly your own ship. There are no command points here -"
-                                + " the battle is commanded on the other side.",
+                                + " the battle is commanded on the other side."
+                                + " [F5] calls in the next ship of your own fleet.",
                         "Живой кооп-бой: вы пилотируете свой корабль. Очков командывания здесь нет —"
-                                + " боем командует другая сторона.");
+                                + " боем командует другая сторона."
+                                + " [F5] вызывает следующий корабль вашего флота.");
             }
             coop.ui.CoopHudNotice.show(notice);
             coop.ui.CoopFeed.post(notice, null, coop.ui.CoopFeed.Severity.IMPORTANT);
@@ -653,6 +687,258 @@ public final class CoopLiveCombatClient {
             CoopLog.warn(CoopLiveCombatClient.class, "Coop could not announce the puppet arena", ex);
         }
         engine.addLayeredRenderingPlugin(beamRenderer);
+    }
+
+    /**
+     * R12: the client half of mid-battle reinforcement.
+     *
+     * <p>Two ways the player can ask for another hull, both ending in the same request to the
+     * authority:
+     *
+     * <ol>
+     *   <li><b>F5</b> - "send my next hull in". One press, one hull: repeated presses walk the
+     *       deployable hulls of this player's campaign fleet, skipping any already in the fight or
+     *       waiting for a verdict.</li>
+     *   <li><b>A hull this engine deployed on its own.</b> The arena has no reserves by design, but
+     *       a mod or a future path could still put one of this player's ships into it; such a hull
+     *       exists only on this screen, so it is turned into a request instead of being believed.
+     *       Detected once a second, never removed from the engine - the same stance the authority
+     *       takes on a duplicate.</li>
+     * </ol>
+     *
+     * <p>An observer's fleet is AI-flown and a duel is two hulls by definition, so neither has a
+     * reinforcement to ask for.
+     */
+    private void tickReinforcement(CombatEngineAPI engine, List<InputEventAPI> events,
+                                   long nowMillis) {
+        if (session.isObserverClient() || session.isPvpBattle() || session.isSandboxBattle()) {
+            return;
+        }
+        // A verdict that never arrived (a dead link, an authority that ended) must not lock the
+        // key forever: after the wait the hull may be offered again, and the reliable transport
+        // has already had its chance to redeliver the request.
+        if (!reinforcementInFlight.isEmpty()) {
+            List<String> expired = new ArrayList<>();
+            for (Map.Entry<String, Long> entry : reinforcementInFlight.entrySet()) {
+                if (nowMillis - entry.getValue() >= REINFORCE_VERDICT_WAIT_MILLIS) {
+                    expired.add(entry.getKey());
+                }
+            }
+            for (String memberId : expired) {
+                reinforcementInFlight.remove(memberId);
+            }
+        }
+        boolean pressed = false;
+        if (events != null) {
+            for (InputEventAPI event : events) {
+                if (event == null || event.isConsumed() || !event.isKeyDownEvent()) {
+                    continue;
+                }
+                if (event.getEventValue() == Keyboard.KEY_F5) {
+                    pressed = true;
+                    break;
+                }
+            }
+        }
+        if (pressed && nowMillis >= nextReinforcePressAtMillis) {
+            nextReinforcePressAtMillis = nowMillis + REINFORCE_PRESS_COOLDOWN_MILLIS;
+            requestReinforcement(null, null, "key-F5", nowMillis);
+            return;
+        }
+        if (nowMillis < nextReinforceScanAtMillis) {
+            return;
+        }
+        nextReinforceScanAtMillis = nowMillis + REINFORCE_SCAN_MILLIS;
+        List<CoopReinforcement.Candidate> roster = localFleetRoster();
+        if (roster.isEmpty()) {
+            return;
+        }
+        for (ShipAPI ship : engine.getShips()) {
+            if (ship == null || shipsByNetId.containsValue(ship)) {
+                continue;
+            }
+            String memberId = safeFleetMemberId(ship);
+            if (memberId.isEmpty()) {
+                continue;
+            }
+            CoopReinforcement.Candidate local = CoopReinforcement.resolve(memberId, "", roster);
+            if (local == null) {
+                continue; // not this player's hull (a hostile, a marker, the authority's hull)
+            }
+            if (local.live() || reinforcementInFlight.containsKey(local.memberId())) {
+                continue;
+            }
+            CoopLog.info(CoopLiveCombatClient.class, "Coop reinforcement: this arena deployed member="
+                    + local.memberId() + " hull=" + describeReinforceHull(local.hullId())
+                    + " locally; asking the authority to make it real");
+            requestReinforcement(local.memberId(), local.hullId(), "local-deploy", nowMillis);
+            return;
+        }
+    }
+
+    /**
+     * Sends one reinforcement request, or logs why there is nothing to send. {@code memberId} null
+     * means "the next hull of my fleet" (a key press); a named hull is what a local deployment
+     * detected.
+     */
+    private void requestReinforcement(String memberId, String hullId, String source,
+                                      long nowMillis) {
+        List<CoopReinforcement.Candidate> roster = localFleetRoster();
+        CoopReinforcement.Candidate chosen = memberId == null
+                ? CoopReinforcement.next(roster, CoopAllyDeployFilter.configuredMode(),
+                        reinforcementInFlight.keySet())
+                : CoopReinforcement.resolve(memberId, hullId, roster);
+        if (chosen == null) {
+            CoopLog.info(CoopLiveCombatClient.class, CoopReinforcement.diagnosticLine(
+                    memberId, hullId, session.battleId(),
+                    CoopReinforcement.State.REFUSED,
+                    CoopReinforcement.Reason.NOTHING_TO_SEND) + " source=" + source);
+            return;
+        }
+        if (chosen.live()) {
+            CoopLog.info(CoopLiveCombatClient.class, CoopReinforcement.diagnosticLine(
+                    chosen.memberId(), chosen.hullId(), session.battleId(),
+                    CoopReinforcement.State.ALREADY_PRESENT,
+                    CoopReinforcement.Reason.ALREADY_PRESENT) + " source=" + source);
+            return;
+        }
+        if (reinforcementInFlight.containsKey(chosen.memberId())) {
+            CoopLog.info(CoopLiveCombatClient.class, CoopReinforcement.diagnosticLine(
+                    chosen.memberId(), chosen.hullId(), session.battleId(),
+                    CoopReinforcement.State.ALREADY_PRESENT,
+                    CoopReinforcement.Reason.ALREADY_REQUESTED) + " source=" + source);
+            return;
+        }
+        reinforcementInFlight.put(chosen.memberId(), nowMillis);
+        transport.sendTcp(CoopMessages.Type.COMBAT_REINFORCE,
+                CoopReinforcement.Request.requested(
+                        session.battleId(), chosen.memberId(), chosen.hullId()).encode());
+        CoopLog.info(CoopLiveCombatClient.class, CoopReinforcement.diagnosticLine(
+                chosen.memberId(), chosen.hullId(), session.battleId(),
+                CoopReinforcement.State.REQUESTED,
+                CoopReinforcement.Reason.NONE) + " source=" + source);
+    }
+
+    /** The authority's answer to one of this client's requests; releases the in-flight latch. */
+    public void noteReinforcementVerdict(CoopReinforcement.Request verdict) {
+        if (verdict == null) {
+            return;
+        }
+        reinforcementInFlight.remove(verdict.memberId());
+        if (verdict.state() == CoopReinforcement.State.GRANTED
+                || verdict.state() == CoopReinforcement.State.ALREADY_PRESENT) {
+            // The hull is in the fight now (or was already): the next press must walk past it.
+            reinforcementSettled.add(verdict.memberId());
+        }
+    }
+
+    /**
+     * This player's own campaign fleet, as reinforcement candidates. Read from the campaign, not
+     * from the arena: the arena holds puppets, and the authority's copy of this fleet is the mirror
+     * that a request is resolved against. A read that fails yields an empty roster rather than an
+     * exception in a combat frame.
+     */
+    private List<CoopReinforcement.Candidate> localFleetRoster() {
+        List<CoopReinforcement.Candidate> roster = new ArrayList<>();
+        try {
+            com.fs.starfarer.api.campaign.SectorAPI sector = Global.getSector();
+            CampaignFleetAPI fleet = sector == null ? null : sector.getPlayerFleet();
+            FleetDataAPI data = fleet == null ? null : fleet.getFleetData();
+            List<FleetMemberAPI> members = data == null ? null : data.getMembersListCopy();
+            if (members == null) {
+                return roster;
+            }
+            Set<String> live = spawns.liveMemberIds();
+            for (FleetMemberAPI member : members) {
+                if (member == null) {
+                    continue;
+                }
+                String id = safeMemberId(member);
+                if (id.isEmpty()) {
+                    continue;
+                }
+                roster.add(new CoopReinforcement.Candidate(id, safeMemberHullId(member),
+                        safeFlagship(member), safeMothballed(member), safeCivilian(member),
+                        live.contains(id) || reinforcementSettled.contains(id),
+                        safeMemberDead(member)));
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            // A campaign fleet we cannot read is an empty roster, not a failed battle frame.
+        }
+        return roster;
+    }
+
+    private static String safeMemberId(FleetMemberAPI member) {
+        try {
+            String id = member == null ? null : member.getId();
+            return id == null ? "" : id.trim();
+        } catch (RuntimeException | LinkageError ex) {
+            return "";
+        }
+    }
+
+    private static String safeMemberHullId(FleetMemberAPI member) {
+        try {
+            String id = member == null ? null : member.getHullId();
+            return id == null ? "" : id.trim();
+        } catch (RuntimeException | LinkageError ex) {
+            return "";
+        }
+    }
+
+    private static boolean safeFlagship(FleetMemberAPI member) {
+        try {
+            return member != null && member.isFlagship();
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    private static boolean safeMothballed(FleetMemberAPI member) {
+        try {
+            return member == null || member.isMothballed();
+        } catch (RuntimeException | LinkageError ex) {
+            return true;
+        }
+    }
+
+    private static boolean safeCivilian(FleetMemberAPI member) {
+        try {
+            return member != null && member.isCivilian();
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    private static boolean safeMemberDead(FleetMemberAPI member) {
+        try {
+            return member != null && member.getStatus() != null
+                    && member.getStatus().getHullFraction() <= 0f;
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    /** The fleet member an arena hull names: its id first, the member object as the fallback. */
+    private static String safeFleetMemberId(ShipAPI ship) {
+        try {
+            String id = ship.getFleetMemberId();
+            if (id != null && !id.isBlank()) {
+                return id.trim();
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // fall through to the member object
+        }
+        try {
+            FleetMemberAPI member = ship.getFleetMember();
+            return safeMemberId(member);
+        } catch (RuntimeException | LinkageError ex) {
+            return "";
+        }
+    }
+
+    private static String describeReinforceHull(String hullId) {
+        return hullId == null || hullId.isBlank() ? "<unknown>" : hullId;
     }
 
     /**
