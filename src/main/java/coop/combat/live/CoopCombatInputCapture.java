@@ -74,11 +74,23 @@ public final class CoopCombatInputCapture {
      * a capture built before the arena exists) and therefore never sends a target.
      */
     private ToIntFunction<ShipAPI> targetNetIdLookup;
+    /**
+     * The hull under the cursor, from the client's own map. Injected for the same reason, and used
+     * only when vanilla refused the press: {@code CoopPilotTarget} then takes the hull the mod can
+     * see instead of the one vanilla would not.
+     */
+    private CursorHullLookup cursorHullLookup;
     /** The hull object the pilot had selected last frame, so the lookup runs only on a change. */
     private ShipAPI lastTargetHull;
+    /** The net id of {@link #lastTargetHull}, and whether the map knew that hull at all. */
+    private int lastVanillaNetId;
+    private boolean lastVanillaKnown;
     /** The net id last put in a packet, and the one last written to the log. */
     private int lastTargetNetId;
     private int loggedTargetNetId;
+    /** LWJGL code of vanilla's own {@code SHIP_TARGET_SHIP} action; MIN_VALUE = not read yet. */
+    private int targetKeyCode = Integer.MIN_VALUE;
+    private boolean prevTargetKeyDown;
 
     /** One line a second at most: a click is a player action, not a frame event. */
     private static final long SHIELD_CLICK_LOG_INTERVAL_MILLIS = 1_000L;
@@ -131,6 +143,8 @@ public final class CoopCombatInputCapture {
         autofireMask = 0;
         autofireInitialized = false;
         lastTargetHull = null;
+        lastVanillaNetId = 0;
+        lastVanillaKnown = false;
         lastTargetNetId = 0;
         loggedTargetNetId = 0;
         pendingGroupPress = -1;
@@ -153,6 +167,10 @@ public final class CoopCombatInputCapture {
         prevBracketNextDown = false;
         prevBracketPrevDown = false;
         prevSpaceDown = false;
+        // The vanilla binding is re-read per arena: the player may have rebound the target key
+        // between battles, and a cached code would keep listening on the old one.
+        targetKeyCode = Integer.MIN_VALUE;
+        prevTargetKeyDown = false;
     }
 
     public void resetForShipSwitch(ShipAPI newShip) {
@@ -160,6 +178,8 @@ public final class CoopCombatInputCapture {
         autofireInitialized = false;
         // A new hull starts with vanilla's own target, not with the previous hull's.
         lastTargetHull = null;
+        lastVanillaNetId = 0;
+        lastVanillaKnown = false;
         lastTargetNetId = 0;
         loggedTargetNetId = 0;
         pendingGroupPress = -1;
@@ -457,7 +477,7 @@ public final class CoopCombatInputCapture {
             logSwitchPress(switchKey, switchDelta, shipNetId, switchSource, nowMillis);
         }
 
-        int targetNetId = resolveTargetNetId(pilotedShip, shipNetId, inCommandUi);
+        int targetNetId = resolveTargetNetId(pilotedShip, shipNetId, inCommandUi, worldX, worldY);
 
         inputSeq++;
         PilotInput input = new PilotInput(battleId, inputSeq, shipNetId, mask,
@@ -475,7 +495,21 @@ public final class CoopCombatInputCapture {
     }
 
     /**
-     * Vanilla's own answer, read off the hull the pilot flies.
+     * The client's own view of the cursor, used when vanilla refuses a hull. Same injection rule as
+     * {@link #setTargetNetIdLookup}: without it the capture has no second opinion and sends what
+     * vanilla picked.
+     */
+    public void setCursorHullLookup(CursorHullLookup lookup) {
+        this.cursorHullLookup = lookup;
+    }
+
+    /** A hull under a world-space point, as the client's own arena knows it. */
+    public interface CursorHullLookup {
+        ShipAPI hullAt(float worldX, float worldY);
+    }
+
+    /**
+     * Vanilla's own answer, read off the hull the pilot flies, with the mod's own pick behind it.
      *
      * <p>The target is <b>not</b> captured from an event: {@code SHIP_TARGET_SHIP} is a binding
      * {@code CombatState.processInput} handles itself, consumes, and applies through
@@ -484,10 +518,19 @@ public final class CoopCombatInputCapture {
      * is also what keeps the mod out of the shield's way: RMB stays the shield key and never selects
      * a target, because in this build it is a different action entirely.
      *
+     * <p><b>Vanilla can refuse a hull the pilot plainly pointed at</b> — that is the 0.5.4 report
+     * ("only my own summoned hulls"). The refusal for the whole arena used to be self-inflicted (a
+     * zero hull damage-taken multiplier made every puppet {@code !isTargetable()}, see
+     * {@code CoopLiveCombatClient}), and it is fixed there. What cannot be fixed there is a hull
+     * vanilla will never take for its own reasons (a wreck, a piece, a modded hull reporting itself
+     * untargetable): so while the target key is down and vanilla still holds nothing, the hull under
+     * the cursor is taken from the client's map and written onto the flown hull here.
+     *
      * <p>While the level cannot be observed (the command UI is up, the hull is a wreck, no lookup is
      * wired) the last value is kept instead of clearing the partner's target behind his back.
      */
-    private int resolveTargetNetId(ShipAPI pilotedShip, int seatNetId, boolean inCommandUi) {
+    private int resolveTargetNetId(ShipAPI pilotedShip, int seatNetId, boolean inCommandUi,
+                                   float cursorWorldX, float cursorWorldY) {
         if (targetNetIdLookup == null || pilotedShip == null) {
             return lastTargetNetId;
         }
@@ -506,24 +549,130 @@ public final class CoopCombatInputCapture {
         } catch (RuntimeException | LinkageError ignored) {
             return lastTargetNetId; // a hull that cannot answer keeps what the pilot had before
         }
+        // The press is read on its own edge, from the binding the player actually has on vanilla's
+        // SHIP_TARGET_SHIP action: the key never reaches this capture as an event (vanilla consumes
+        // it), and a hardcoded code would be wrong for anyone who rebound it.
+        boolean targetKeyPressed = targetKeyPressedThisFrame();
+
         if (target != lastTargetHull) {
-            int resolved = 0;
+            lastVanillaNetId = 0;
+            lastVanillaKnown = false;
             if (target != null) {
                 try {
-                    resolved = targetNetIdLookup.applyAsInt(target);
+                    lastVanillaNetId = targetNetIdLookup.applyAsInt(target);
                 } catch (RuntimeException | LinkageError ignored) {
-                    resolved = 0;
+                    lastVanillaNetId = 0;
                 }
             }
             lastTargetHull = target;
-            lastTargetNetId = CoopPilotTarget.normalise(resolved, seatNetId);
+            lastVanillaKnown = lastVanillaNetId > 0;
         }
-        if (CoopPilotTarget.isChange(loggedTargetNetId, lastTargetNetId)) {
+        CoopPilotTarget.Seen vanillaSeen = target == null ? CoopPilotTarget.Seen.NONE
+                : lastVanillaKnown ? CoopPilotTarget.Seen.KNOWN : CoopPilotTarget.Seen.UNKNOWN;
+
+        ShipAPI under = null;
+        int underNetId = 0;
+        if (targetKeyPressed && cursorHullLookup != null) {
+            try {
+                under = cursorHullLookup.hullAt(cursorWorldX, cursorWorldY);
+            } catch (RuntimeException | LinkageError ignored) {
+                under = null; // a map that cannot answer is "nothing under the cursor"
+            }
+            if (under != null) {
+                try {
+                    underNetId = targetNetIdLookup.applyAsInt(under);
+                } catch (RuntimeException | LinkageError ignored) {
+                    underNetId = 0;
+                }
+            }
+        }
+
+        CoopPilotTarget.Choice choice = CoopPilotTarget.choose(vanillaSeen, lastVanillaNetId,
+                targetKeyPressed, underNetId, seatNetId, lastTargetNetId);
+        if (choice.writeLocalTarget() && under != null) {
+            // Vanilla refused the hull: put the selection on the flown hull ourselves, so the
+            // reticle shows and the next frame reads it back like any other vanilla selection.
+            try {
+                pilotedShip.setShipTarget(under);
+            } catch (RuntimeException | LinkageError ignored) {
+                // A hull that refuses still gets the target on the authority's copy below.
+            }
+        }
+        lastTargetNetId = CoopPilotTarget.normalise(choice.netId(), seatNetId);
+
+        // One line per press or per change — never per frame: a click is a player action, and a
+        // target that dies produces exactly one line ("vanilla=none wrote=none").
+        if (targetKeyPressed || CoopPilotTarget.isChange(loggedTargetNetId, lastTargetNetId)) {
             loggedTargetNetId = lastTargetNetId;
-            CoopLog.info(CoopCombatInputCapture.class,
-                    CoopPilotTarget.clientLogLine(seatNetId, lastTargetNetId, hullIdOf(pilotedShip)));
+            CoopLog.info(CoopCombatInputCapture.class, CoopPilotTarget.clientLogLine(seatNetId,
+                    underNetId, hullIdOf(pilotedShip), lastVanillaNetId, lastTargetNetId,
+                    choice.reason()));
         }
         return lastTargetNetId;
+    }
+
+    /**
+     * Whether vanilla's target key went down this frame. Polled rather than read from the event
+     * list for the same reason the other keys are: vanilla consumes the target press before this
+     * plugin's frame pass sees it, and the physical key state is the only trace that survives.
+     *
+     * <p>{@code getCodeFor} answers the LWJGL code of the action, {@code -1} when nothing is bound,
+     * and codes from 2000 up are mouse buttons (the game's own naming table). A player who rebinds
+     * the action to a mouse button keeps working.
+     */
+    private boolean targetKeyPressedThisFrame() {
+        int code = targetActionCode();
+        boolean down = actionDown(code);
+        boolean edge = down && !prevTargetKeyDown;
+        prevTargetKeyDown = down;
+        return edge;
+    }
+
+    /**
+     * The code to poll for vanilla's target press.
+     *
+     * <p>{@code SettingsAPI.getCodeFor(String)} is <b>not</b> an action lookup, whatever its name
+     * suggests: the game implements it with {@code title.new.new.o00000(String)}, whose map is filled
+     * by reflection over the {@code Keyboard.KEY_*} fields ({@code starfarer_obf.jar}, offset 30 in
+     * {@code o00000()}) — it answers -1 for an action id such as {@code SHIP_TARGET_SHIP} and the
+     * LWJGL code for a key <em>name</em>. It is still asked first, because it costs nothing and
+     * would be right if the API ever grew the action half; the fallback is vanilla's own default
+     * bind for {@code SHIP_TARGET_SHIP}, <b>R</b>.
+     *
+     * <p>A player who rebound the action keeps working through the primary path either way: vanilla
+     * writes the target itself and the capture reads {@code getShipTarget()}, which never needed to
+     * know the key. Only the mod's own pick (the one that rescues a hull vanilla refuses) rides on
+     * this code.
+     */
+    private int targetActionCode() {
+        if (targetKeyCode == Integer.MIN_VALUE) {
+            int code = -1;
+            try {
+                // Global.getSettings() is null in a bare unit-test JVM; -1 means "no fallback key".
+                com.fs.starfarer.api.SettingsAPI settings = com.fs.starfarer.api.Global.getSettings();
+                if (settings != null) {
+                    code = settings.getCodeFor("SHIP_TARGET_SHIP");
+                }
+            } catch (RuntimeException | LinkageError ignored) {
+                code = -1;
+            }
+            if (code <= 0) {
+                code = Keyboard.KEY_R; // vanilla's default bind for SHIP_TARGET_SHIP
+            }
+            targetKeyCode = code;
+        }
+        return targetKeyCode;
+    }
+
+    /** One action code as "is it down", whether the player bound a key or a mouse button. */
+    private static boolean actionDown(int code) {
+        if (code < 0) {
+            return false;
+        }
+        if (code >= 2000) {
+            return safeMouseDown(code - 2000);
+        }
+        return safeKeyDown(code);
     }
 
     /** The hull id for the target log line; a hull that refuses keeps "?". */
