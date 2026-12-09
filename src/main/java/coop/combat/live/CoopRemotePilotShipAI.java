@@ -436,6 +436,7 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
         }
         long now = clockMillis.getAsLong();
         if (action == CoopPilotTarget.Apply.SET && current != null
+                && lastTargetAssertAtMillis != 0L
                 && now - lastTargetAssertAtMillis < TARGET_REASSERT_MILLIS) {
             return; // the hull is holding a different target (its own AI's): re-assert on the throttle
         }
