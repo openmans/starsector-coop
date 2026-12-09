@@ -87,7 +87,7 @@ class CoopMessageTypePolicyTest {
             CoopMessages.Type.COMBAT_REINFORCE,
             CoopMessages.Type.PVP_INVITE,
             CoopMessages.Type.SANDBOX_INVITE, CoopMessages.Type.SANDBOX_OP,
-            CoopMessages.Type.DIALOG_SYNC, CoopMessages.Type.DIALOG_VOTE,
+            CoopMessages.Type.DIALOG_VOTE,
             CoopMessages.Type.COMBAT_INIT, CoopMessages.Type.COMBAT_SPAWN,
             CoopMessages.Type.COMBAT_STATE, CoopMessages.Type.COMBAT_INPUT,
             CoopMessages.Type.COMBAT_ARMOR_DELTA, CoopMessages.Type.COMBAT_PROJ_SPAWN,
@@ -310,7 +310,6 @@ class CoopMessageTypePolicyTest {
             CoopMessages.Type.STORM_GRID, CoopMessages.Type.STORM_CONTROL,
             CoopMessages.Type.STREAM_ADD,
             CoopMessages.Type.BATTLE_STATUS,
-            CoopMessages.Type.DIALOG_SYNC,
             // R4-2: a once-per-30 s sample, logged at DEBUG like the other periodic streams.
             CoopMessages.Type.WORLD_FINGERPRINT,
             // Ally economy: a two-second sample per side; INFO would fill the log with it.

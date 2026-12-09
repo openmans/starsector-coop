@@ -166,30 +166,6 @@ class CoopCampaignInputBlockerTest {
     }
 
     @Test
-    void interactionBlockAllowsRejoinPillClickAndF6HotkeyThrough() {
-        CoopCampaignInputBlocker blocker = new CoopCampaignInputBlocker();
-        blocker.setInteractionBlocked(true);
-        coop.ui.CoopLinkHud.setActiveRejoinPillForTest(
-                new coop.ui.CoopLinkHud.PillRect(400f, 1020f, 320f, 34f));
-        try {
-            RecordingInputEvent insidePill = RecordingInputEvent.mouseClickAt(500, 1035);
-            RecordingInputEvent outsidePill = RecordingInputEvent.mouseClickAt(100, 100);
-            RecordingInputEvent f6Key = RecordingInputEvent.keyEvent(coop.ui.CoopLinkHud.REJOIN_DIALOG_KEY);
-            RecordingInputEvent otherKey = RecordingInputEvent.keyEvent(org.lwjgl.input.Keyboard.KEY_A);
-
-            blocker.processCampaignInputPreCore(List.of(
-                    insidePill.proxy(), outsidePill.proxy(), f6Key.proxy(), otherKey.proxy()));
-
-            assertFalse(insidePill.consumed, "Left-click inside rejoin HUD pill must pass through");
-            assertTrue(outsidePill.consumed, "World click outside pill must stay blocked");
-            assertFalse(f6Key.consumed, "F6 rejoin hotkey must pass through while rejoin pill is active");
-            assertTrue(otherKey.consumed, "Other keys must stay blocked during partner interaction");
-        } finally {
-            coop.ui.CoopLinkHud.setActiveRejoinPillForTest(null);
-        }
-    }
-
-    @Test
     void pingModeClicksAndEscapeReachTheirListenerWhileTheInteractionIsBlocked() {
         CoopCampaignInputBlocker blocker = new CoopCampaignInputBlocker();
         blocker.setInteractionBlocked(true);

@@ -129,7 +129,7 @@ public final class CoopPartnerFleetInfoDialogPlugin
         if (dialog == null) {
             return;
         }
-        String closeLabel = CoopDialogSpectatorPlugin.closeOptionLabel();
+        String closeLabel = closeOptionLabel();
         try {
             dialog.getOptionPanel().clearOptions();
             dialog.getOptionPanel().addOption(closeLabel, OPTION_CLOSE_ID);
@@ -139,6 +139,11 @@ public final class CoopPartnerFleetInfoDialogPlugin
             CoopLog.warn(CoopPartnerFleetInfoDialogPlugin.class,
                     "Coop partner fleet cards could not build their Close option", ex);
         }
+    }
+
+    /** The localized label of the always-present close option. */
+    private static String closeOptionLabel() {
+        return coop.ui.CoopUiLang.tr("Close (Esc)", "Закрыть (Esc)");
     }
 
     private void addTextLine(String line) {

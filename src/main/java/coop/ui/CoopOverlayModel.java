@@ -788,8 +788,6 @@ public final class CoopOverlayModel {
         rows.put(Tab.PARTNER, List.of(
                 new Row("partner.where", "Где напарник", "Where is partner", true, false, ""),
                 new Row("partner.fleet", "Флот напарника", "Partner fleet", true, false, "F9"),
-                new Row("partner.dialog", "Окно диалога напарника", "Partner dialog window", true,
-                        false, "F6"),
                 new Row("partner.mark", "Метка напарнику", "Mark for partner", true, true, "F10")));
         rows.put(Tab.TRADE, List.of(
                 new Row("trade.open", "Открыть обмен", "Open trade", true, false, ""),

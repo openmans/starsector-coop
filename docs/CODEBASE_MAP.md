@@ -357,11 +357,6 @@ Owns: every wire type, since the enum lives here.
   the game's own ship cards for the partner's roster, built without entering a battle.
 - `CoopAllyJoinDialogPlugin` - the reinforcement prompt: fly your own ship, or send the fleet as an
   AI ally and watch from the observer seat.
-- `CoopDialogSpectatorPlugin` / `CoopDialogSpectatorState` / `CoopDialogSpectatorNativePlugin` /
-  `CoopDialogSpectatorNativeState` - the read-only window onto the partner's dialog. The native
-  shell wraps the vanilla `InteractionDialog` for station and sector-object targets (option panel
-  replaced by Close, selection never forwarded); the text plugin is the mirror for fleet dialogs and
-  player-owned screens. Both close themselves on close, disconnect or a two-second update gap.
 - `CoopLobbyDialog` / `CoopLobbyView`, `CoopConnectingDialog`, `CoopReconnectHostDialog` /
   `CoopReconnectGuestDialog` / `CoopReconnectDialogPlugin`, `CoopDesyncDialog` / `CoopDesyncReason` /
   `CoopDoctorMarker`, `CoopMarkDialog`.
@@ -456,11 +451,12 @@ Owns: every wire type, since the enum lives here.
 - **`coop.wingman`** - gone. The whole seam (package, `WINGMAN_HELLO`, `coop.wingmanBattles`, port
   24816, the launcher's optional Wingman install) was cut in 0.2.33; native live battles need no
   third-party mod.
-- **`coop.ambient`** (7, system classloader) - bridges into the forked engine and the vanilla UI:
-  `CoopTitleScreenBridge`, and `CoopDialogSpectatorBridge`, which reads the partner's live dialog
-  (paragraphs, options, the target kind and entity id) through the engine's own classes so the
-  observer can be shown the real thing. It never opens a fleet dialog natively: a fleet target is
-  reported as `NPC_FLEET`/`PLAYER_FLEET` and the caller falls back to the text mirror.
+- **`coop.ambient`** (6, system classloader) - bridges into the forked engine and the vanilla UI:
+  `CoopTitleScreenBridge`, `CoopEncounterReplayBridge`, `CoopLightBridge`,
+  `CoopLightDeferredEngagement`, `CoopSlipstreamFadeBridge` and `CoopWreckBridge`. The dialog
+  observation bridge (`CoopDialogSpectatorBridge`) was removed in 0.6.2 with the rest of the
+  partner-dialog mirror: it read the partner's dialog through the engine's own classes and the
+  window it fed flickered and lagged.
 - **`coop.rewards`** (1) - `CoopRewardSplitter`, the co-op share policy as pure arithmetic.
 - **`coop.storm`** (5) - system-loader-only `CoopStormBridge`, `CoopStormGrid`,
   `CoopStormSnapshot` and `CoopStormControl`. Forks and mod adapters share one parent-loader copy.

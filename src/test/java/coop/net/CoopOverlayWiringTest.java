@@ -240,7 +240,6 @@ class CoopOverlayWiringTest {
         pump.onCoopOverlayAction("players.roster");
         pump.onCoopOverlayAction("mark.clear");
         pump.onCoopOverlayAction("battle.join");
-        pump.onCoopOverlayAction("partner.dialog");
 
         assertTrue(feed.stream().anyMatch(line -> line.contains("Guest A")), feed.toString());
         assertTrue(feed.stream().anyMatch(line -> line.startsWith("Co-op: in session")), feed.toString());
