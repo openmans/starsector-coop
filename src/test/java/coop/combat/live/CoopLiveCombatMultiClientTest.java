@@ -169,6 +169,88 @@ class CoopLiveCombatMultiClientTest {
         assertEquals("", spawns.get(1).ownerPlayerId(), "a fighter/wing is never a remote player's");
     }
 
+    // ---- the authority's spawn gate -------------------------------------------------------------
+
+    @org.junit.jupiter.api.BeforeEach
+    void resetSpawnGate() {
+        coop.combat.CoopAuthoritySpawnGate.instance().reset();
+    }
+
+    @Test
+    void aSecondShipOfOneFleetMemberIsNeverAnnounced() {
+        // The reported phantom: the authority's engine holds two ships of the same fleet member
+        // (a second deploy of the same mirror hull) and both were streamed under their own netIds, so
+        // the client built two puppets. Only the first may reach the wire.
+        CoopLiveCombatSession session = new CoopLiveCombatSession();
+        session.armAuthorityForPartner("guest-1", "Alice");
+        session.beginAuthorityBattle(BATTLE);
+        CoopLiveCombatAuthority authority = newAuthority(session, new NoopTransport());
+
+        ShipAPI real = ship(0, "mem-a", 2_000f);
+        ShipAPI twin = ship(0, "mem-a", 2_000f);
+
+        assertEquals(1, authority.discoverNewShips(BATTLE, List.of(real, twin), Map.of()).size(),
+                "one fleet member, one COMBAT_SPAWN");
+        assertEquals(1, coop.combat.CoopAuthoritySpawnGate.instance().refusedCount());
+
+        // A later frame that only holds the twin still gets no netId: it is the same hull.
+        assertEquals(0, authority.discoverNewShips(BATTLE, List.of(twin), Map.of()).size(),
+                "the refused copy is never announced, however many frames it lives through");
+    }
+
+    @Test
+    void aRefusedCopyDoesNotHideTheRestOfTheFleet() {
+        CoopLiveCombatSession session = new CoopLiveCombatSession();
+        session.armAuthorityForPartner("guest-1", "Alice");
+        session.beginAuthorityBattle(BATTLE);
+        CoopLiveCombatAuthority authority = newAuthority(session, new NoopTransport());
+
+        List<ShipSpawn> spawns = authority.discoverNewShips(BATTLE, List.of(
+                ship(0, "mem-a", 2_000f),
+                ship(0, "mem-a", 2_000f),
+                ship(0, "mem-b", 1_500f),
+                ship(0, "mem-c", 1_000f)), Map.of());
+
+        assertEquals(3, spawns.size(), "the duplicate is dropped, its neighbours are streamed");
+        assertEquals("mem-a", spawns.get(0).fleetMemberId());
+        assertEquals("mem-b", spawns.get(1).fleetMemberId());
+        assertEquals("mem-c", spawns.get(2).fleetMemberId());
+    }
+
+    @Test
+    void fightersSharingTheirParentsMemberIdAreStillAnnounced() {
+        CoopLiveCombatSession session = new CoopLiveCombatSession();
+        session.armAuthorityForPartner("guest-1", "Alice");
+        session.beginAuthorityBattle(BATTLE);
+        CoopLiveCombatAuthority authority = newAuthority(session, new NoopTransport());
+
+        List<ShipSpawn> spawns = authority.discoverNewShips(BATTLE, List.of(
+                ship(0, "mem-carrier", 3_000f),
+                ship(0, "mem-carrier", 200f, true),
+                ship(0, "mem-carrier", 200f, true)), Map.of());
+
+        assertEquals(3, spawns.size(), "a wing and a replacement wing are new ships, not duplicates");
+        assertEquals(0, coop.combat.CoopAuthoritySpawnGate.instance().refusedCount());
+    }
+
+    @Test
+    void theAuditLineFollowsTheStreamedHulls() {
+        CoopLiveCombatSession session = new CoopLiveCombatSession();
+        session.armAuthorityForPartner("guest-1", "Alice");
+        session.beginAuthorityBattle(BATTLE);
+        CoopLiveCombatAuthority authority = newAuthority(session, new NoopTransport());
+
+        authority.discoverNewShips(BATTLE, List.of(
+                ship(0, "mem-a", 2_000f),
+                ship(0, "mem-a", 2_000f),
+                ship(1, "mem-enemy", 1_500f)), Map.of());
+
+        String audit = coop.combat.CoopAuthoritySpawnGate.instance().auditLine();
+        assertTrue(audit.contains("spawned=2"), audit);
+        assertTrue(audit.contains("uniqueMembers=2"), audit);
+        assertTrue(audit.contains("refused=1"), audit);
+    }
+
     // ---- the 1:1 frame path is still the same ---------------------------------------------------
 
     @Test

@@ -276,6 +276,56 @@ class CoopSpawnLedgerTest {
         assertEquals(0, ledger.duplicateHulls());
     }
 
+    @Test
+    void duplicateFramesAreSplitByWhereTheyCameFrom() {
+        // The three questions a report asks about duplicates: was it the pre-seat buffer, was it this
+        // client's own replay request coming back, or was it the same frame delivered twice.
+        CoopSpawnLedger ledger = new CoopSpawnLedger();
+        ShipSpawn one = spawn(1, 1);
+
+        ledger.setPreSeat(true);
+        assertEquals(CoopSpawnLedger.Decision.CREATE, ledger.accept(one, 1_000L));
+        ledger.markCreated(1, 1_000L);
+        assertEquals(CoopSpawnLedger.Decision.SKIP, ledger.accept(one, 1_100L));
+        assertEquals(1, ledger.dupesPreSeat(), "no seat yet: the session buffer is being applied");
+
+        ledger.setPreSeat(false);
+        ledger.accept(one, 1_200L);
+        assertEquals(1, ledger.dupesRedeliver(), "seated, no replay asked for: a plain redelivery");
+
+        ledger.noteSampleForUnknown(42);
+        assertTrue(ledger.replayDue(2_000L));
+        ledger.noteReplayRequested(2_000L);
+        ledger.accept(one, 2_100L);
+        assertEquals(1, ledger.dupesResync(), "inside the window of our own replay request");
+        assertEquals(3, ledger.duplicates());
+
+        String line = ledger.healthLine();
+        assertTrue(line.contains("unique=1"), line);
+        assertTrue(line.contains("dupesPreSeat=1"), line);
+        assertTrue(line.contains("dupesResync=1"), line);
+        assertTrue(line.contains("dupesRedeliver=1"), line);
+    }
+
+    @Test
+    void aRefusedDuplicateIsNeverMistakenForALostSpawnFrame() {
+        // Its state samples keep arriving for the whole battle. Counting those as "a hull I never got
+        // a spawn for" made the client ask for a full replay every three seconds, and the replay only
+        // re-delivers the same refused frame - 231 duplicate frames and six replays in one battle.
+        CoopSpawnLedger ledger = new CoopSpawnLedger();
+        ledger.accept(spawn(1, 0, "mem-7", "hammerhead"), 1_000L);
+        ledger.markCreated(1, 1_000L);
+        ledger.accept(spawn(2, 0, "mem-7", "hammerhead"), 1_100L);
+        assertEquals(1, ledger.duplicateHulls());
+
+        ledger.noteSampleForUnknown(2);
+        ledger.noteSampleForUnknown(2);
+
+        assertEquals(0, ledger.unknownCount(), "a refused duplicate is a known netId");
+        assertFalse(ledger.replayDue(10_000L), "and it must never justify a replay");
+        assertTrue(ledger.healthLine().contains("refusedDuplicates=1"), ledger.healthLine());
+    }
+
     private static ShipSpawn spawn(int netId, int owner) {
         return spawn(netId, owner, "mem-" + netId, "hound", false, false);
     }

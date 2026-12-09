@@ -18,6 +18,7 @@ import com.fs.starfarer.api.combat.WeaponGroupAPI;
 import com.fs.starfarer.api.combat.MutableShipStatsAPI;
 import com.fs.starfarer.api.combat.MutableStat;
 import com.fs.starfarer.api.fleet.FleetMemberAPI;
+import coop.combat.CoopAuthoritySpawnGate;
 import coop.combat.live.CoopCombatNetCodec.ArmorCell;
 import coop.combat.live.CoopCombatNetCodec.ArmorDelta;
 import coop.combat.live.CoopCombatNetCodec.BeamSample;
@@ -81,6 +82,10 @@ public final class CoopLiveCombatAuthority {
     private static final long REMOVAL_SWEEP_INTERVAL_MILLIS = 750L;
     /** How often the authority says what its stream carries, split by owner. */
     private static final long STREAM_LOG_INTERVAL_MILLIS = 5_000L;
+    /** Cadence of the authority's spawn audit line (see {@link CoopAuthoritySpawnGate#auditLine()}). */
+    private static final long SPAWN_AUDIT_INTERVAL_MILLIS = 5_000L;
+    /** How long a spawn-replay request marks new hulls as "{@code source=resync}". */
+    private static final long RESYNC_SOURCE_WINDOW_MILLIS = 2_000L;
 
     /**
      * Transport seam decoupled from {@code CoopNetPump} for clean unit testing.
@@ -207,6 +212,16 @@ public final class CoopLiveCombatAuthority {
     private List<ObjectiveInit> initObjectives = List.of();
     private final IdentityHashMap<DamagingProjectileAPI, TrackedProj> trackedProjs = new IdentityHashMap<>();
     private final Map<String, Integer> objectiveOwnerCache = new HashMap<>();
+    /**
+     * The authority's single spawn gate: the "one hull, one ship, one netId" rule, checked before a
+     * newly seen ship is given a netId and therefore before it can ever reach the wire. Fed by the
+     * engine itself, so it holds no matter which path spawned the hull, which owner key that path
+     * used, or how many deploy latches were reset in between. Reset with the netId table it
+     * describes, in {@link #resetState()}.
+     */
+    private final CoopAuthoritySpawnGate spawnGate = CoopAuthoritySpawnGate.instance();
+    /** Next "Coop authority spawn audit" line; 5 s, so a report reads as a timeline. */
+    private long nextSpawnAuditAtMillis;
     /** One diagnostic line per battle: what the mirror roster looked like against what the engine has. */
     private boolean discoveryDiagnosticsLogged;
     /** And one more the moment the first remote-owned hull is actually matched. */
@@ -259,6 +274,14 @@ public final class CoopLiveCombatAuthority {
         currentEngine = engine;
         String battleId = session.battleId();
         try {
+            if (!initialized) {
+                // The gate describes this authority's netId table. A freshly started battle (a new
+                // authority object, or one whose state was reset) starts it from nothing; a
+                // mid-battle latch reset must never clear it, which is why it is not tied to
+                // CoopBattleBridge's deploy guard.
+                spawnGate.reset();
+                spawnGate.beginBattle(battleId);
+            }
             // R5: a duel's battle stays open until its verdict has been read and acknowledged. The
             // moment the host's own hull dies vanilla would end the combat on the defeat screen -
             // before the authority's PVP_RESULT could show what actually happened.
@@ -272,7 +295,8 @@ public final class CoopLiveCombatAuthority {
             }
             // 1. Discover any new ships/fighters/modules & assign netIds
             List<ShipAPI> allShips = engine.getShips();
-            List<ShipSpawn> newSpawns = discoverNewShips(battleId, allShips, memberIdsByPlayer);
+            List<ShipSpawn> newSpawns = discoverNewShips(battleId, allShips, memberIdsByPlayer,
+                    nowMillis);
 
             // 2. First frame: send COMBAT_INIT before COMBAT_SPAWN
             if (!initialized) {
@@ -296,6 +320,14 @@ public final class CoopLiveCombatAuthority {
             // 3. Emit newly spawned ships reliably over TCP
             for (ShipSpawn sp : newSpawns) {
                 transport.sendTcp(CoopMessages.Type.COMBAT_SPAWN, CoopCombatNetCodec.encodeSpawn(sp));
+            }
+
+            // 3a. The one line that answers "did the authority announce a hull twice": every path
+            // that puts a ship in this engine is counted by source, and every refused second copy is
+            // counted too. 5 s, so a report can be read as a timeline instead of one final total.
+            if (nowMillis >= nextSpawnAuditAtMillis) {
+                nextSpawnAuditAtMillis = nowMillis + SPAWN_AUDIT_INTERVAL_MILLIS;
+                CoopLog.info(CoopLiveCombatAuthority.class, spawnGate.auditLine());
             }
 
             // 3b. Drop ships that left the engine without an alive->dead transition (fighter docked,
@@ -460,6 +492,11 @@ public final class CoopLiveCombatAuthority {
         spawnByNetId.clear();
         shipAliveLatch.clear();
         armorCache.clear();
+        // The spawn gate describes exactly this netId table, so it is cleared with it - and only
+        // with it. A new battle starts with no hulls; a mid-battle latch reset must not resurrect a
+        // fleet the engine still holds.
+        spawnGate.reset();
+        nextSpawnAuditAtMillis = 0L;
         ownedShipNetIdsByPlayer.clear();
         sandboxOwnerByMemberId.clear();
         seatsByPlayer.clear();
@@ -495,9 +532,27 @@ public final class CoopLiveCombatAuthority {
     /** Package-private so ownership can be pinned without an engine; see the multi-client test. */
     List<ShipSpawn> discoverNewShips(String battleId, List<ShipAPI> allShips,
                                      Map<String, Set<String>> memberIdsByPlayer) {
+        return discoverNewShips(battleId, allShips, memberIdsByPlayer, clockMillis.getAsLong());
+    }
+
+    /**
+     * Discovery: every hull in the engine gets its netId here, so this is the one place where "the
+     * authority is about to announce a ship" is true. The spawn gate is consulted first.
+     *
+     * <p>A hull whose fleet member already has a live ship in this engine is <b>not</b> given a
+     * netId: it is not streamed, it gets no state samples, and the client therefore never builds a
+     * second puppet for the same member. The engine-side copy stays where it is (removing a hull
+     * from the simulation mid-frame is not something the mod should do), but it is invisible to the
+     * partner and the refusal is one INFO line -
+     * {@code Coop spawn refused duplicate member=… hull=… owner=… source=… netId=…}.
+     */
+    List<ShipSpawn> discoverNewShips(String battleId, List<ShipAPI> allShips,
+                                     Map<String, Set<String>> memberIdsByPlayer, long nowMillis) {
         if (allShips == null || allShips.isEmpty()) {
             return List.of();
         }
+        // The gate describes exactly one battle: a different battle id starts it from nothing.
+        spawnGate.beginBattle(battleId);
         List<ShipSpawn> spawns = new ArrayList<>();
         int mirrorMembers = 0;
         if (memberIdsByPlayer != null) {
@@ -515,18 +570,36 @@ public final class CoopLiveCombatAuthority {
             if (ship == null || shipToNetId.containsKey(ship)) {
                 continue;
             }
-            int netId = nextShipNetId++;
-            shipToNetId.put(ship, netId);
-            netIdToShip.put(netId, ship);
-            shipAliveLatch.put(netId, ship.isAlive() && !ship.isHulk());
-
             // The member id is the one thing that links an engine hull back to a player's mirror
             // fleet. getFleetMemberId() is the direct answer; on a hull the engine never bound (and
             // on every test proxy) it is null, and without the fallback the ship silently matched
             // nobody, which is how a deployed mirror could still produce pilots={}.
             String memberId = shipMemberId(ship);
             boolean fighter = safeIsFighter(ship);
+            boolean stationModule = safeIsModule(ship);
             int owner = safeOwner(ship);
+            // The gate runs before the netId is handed out: a second ship of a fleet member this
+            // battle already streams is refused here, so it never reaches the wire at all.
+            boolean sandboxSpawn = !fighter && owner == 0 && !memberId.isEmpty()
+                    && session.sandboxSetup() != null
+                    && sandboxOwnerByMemberId.containsKey(memberId);
+            CoopAuthoritySpawnGate.Source spawnSource = sandboxSpawn
+                    ? CoopAuthoritySpawnGate.Source.SANDBOX
+                    : spawnGate.sourceFor(memberId, nowMillis);
+            CoopAuthoritySpawnGate.Admission admission = spawnGate.admit(
+                    memberId, owner, safeHullId(ship), nextShipNetId, spawnSource, fighter,
+                    stationModule);
+            if (!admission.admitted()) {
+                if (admission.firstReport()) {
+                    CoopLog.info(CoopLiveCombatAuthority.class, admission.refusalLine()
+                            + " reason=discovery-member-live");
+                }
+                continue;
+            }
+            int netId = nextShipNetId++;
+            shipToNetId.put(ship, netId);
+            netIdToShip.put(netId, ship);
+            shipAliveLatch.put(netId, ship.isAlive() && !ship.isHulk());
             if (!fighter && owner == 0) {
                 owner0NonFighter++;
                 if ("none".equals(firstSample)) {
@@ -1052,6 +1125,10 @@ public final class CoopLiveCombatAuthority {
             return;
         }
         String unknown = ev.text() == null ? "" : ev.text().trim();
+        // Any hull that appears on the next few frames is a re-deploy this request set off (a mirror
+        // the replay could not satisfy), so the audit attributes it to the resync instead of guessing
+        // "session". A pure replay creates no new netIds and therefore counts nothing.
+        spawnGate.noteResyncWindow(clockMillis.getAsLong(), RESYNC_SOURCE_WINDOW_MILLIS);
         CoopLog.info(CoopLiveCombatAuthority.class, "Coop live combat: " + (playerId.isEmpty()
                 ? "a client" : playerId) + " asked for a spawn replay (unknown netIds="
                 + (unknown.isEmpty() ? "none named" : unknown) + "); every hull of this battle"
@@ -1705,6 +1782,9 @@ public final class CoopLiveCombatAuthority {
         spawnByNetId.remove(netId);
         shipAliveLatch.remove(netId);
         armorCache.remove(netId);
+        // The hull is out of this battle: its fleet member may be announced again if it is really
+        // re-deployed (a reinforcement), and the gate must not keep refusing it.
+        spawnGate.noteRemoved(netId);
         for (Set<Integer> owned : ownedShipNetIdsByPlayer.values()) {
             owned.remove(netId);
         }

@@ -41,6 +41,12 @@ class CoopLiveCombatPvpTest {
     private static final CoopPvpSetup SETUP = CoopPvpSetup.create(
             "arena-1", "host-player", "guest-1", "hound_Standard", "wolf_Standard");
 
+    /** Every test starts a battle the authority's spawn gate has never seen a hull of. */
+    @org.junit.jupiter.api.BeforeEach
+    void resetSpawnGate() {
+        coop.combat.CoopAuthoritySpawnGate.instance().reset();
+    }
+
     @Test
     void theGuestHullOnSideOneIsTheGuests() {
         CoopLiveCombatSession session = armedSession();

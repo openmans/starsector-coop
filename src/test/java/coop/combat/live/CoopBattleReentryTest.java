@@ -177,19 +177,23 @@ class CoopBattleReentryTest {
         RecordingTransport wire = new RecordingTransport();
         CoopLiveCombatAuthority authority = new CoopLiveCombatAuthority(session, wire, () -> 1_000L, "Host");
 
-        authority.onFrame(engineOf(List.of(ship("mem-a"))), Set.of("mem-p"), 1_000L);
+        // One ShipAPI per hull, as the engine keeps it: a re-listed ship is the same object, so the
+        // frame adds exactly one netId (the guest's hull) and the seat is netId 2.
+        ShipAPI hullA = ship("mem-a");
+        authority.onFrame(engineOf(List.of(hullA)), Set.of("mem-p"), 1_000L);
         assertTrue(authority.resendInitForReconnectedClient("guest-1"));
 
         // The guest's own hull is deployed after the reconnect. Its seat is assigned by the regular
         // frame, and the observer arena it rebuilt gets the seat upgrade on that same frame.
-        authority.onFrame(engineOf(List.of(ship("mem-a"), ship("mem-p"))), Set.of("mem-p"), 1_500L);
+        authority.onFrame(engineOf(List.of(hullA, ship("mem-p"))), Set.of("mem-p"), 1_500L);
 
         List<RecordingTransport.Frame> inits = wire.of(CoopMessages.Type.COMBAT_INIT);
         assertEquals(3, inits.size(), "seat-less first, observer reconnect, then the upgrade: " + inits);
         CombatInit upgrade = CoopCombatNetCodec.decodeInit(inits.get(2).body());
         assertEquals(BATTLE, upgrade.battleId());
         assertFalse(upgrade.observer(), "the returning client is a pilot again");
-        assertEquals(3, upgrade.initialPilotNetId(), "seated in its own hull");
+        assertEquals(2, upgrade.initialPilotNetId(),
+                "seated in its own hull: netId 1 is the hull that was already streamed");
     }
 
     /** Identity, not record equality: the replay deliberately repeats an earlier frame's body. */

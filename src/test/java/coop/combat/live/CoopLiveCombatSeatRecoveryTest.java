@@ -36,6 +36,12 @@ class CoopLiveCombatSeatRecoveryTest {
 
     private static final String BATTLE = "battle-seat-1";
 
+    /** Every test starts a battle the authority's spawn gate has never seen a hull of. */
+    @org.junit.jupiter.api.BeforeEach
+    void resetSpawnGate() {
+        coop.combat.CoopAuthoritySpawnGate.instance().reset();
+    }
+
     // ---- authority: COMBAT_INIT is held until a seat exists --------------------------------------
 
     @Test
