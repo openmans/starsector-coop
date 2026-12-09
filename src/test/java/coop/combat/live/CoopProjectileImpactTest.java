@@ -165,4 +165,26 @@ class CoopProjectileImpactTest {
         assertNull(CoopProjectileImpact.first(0f, 0f, 10f, 0f, List.of()));
         assertNull(CoopProjectileImpact.first(0f, 0f, 10f, 0f, null));
     }
+
+    // ---- which hulls may stop a shot --------------------------------------------------------------
+
+    @Test
+    void aPhasedHullNeverStopsAShot() {
+        // The phase-cloak half of the report: a phased ship is not on the projectile's layer, the
+        // authority reports no impact there, so the visual must not freeze on it either.
+        assertFalse(CoopProjectileImpact.blocksShots(0, 1, true, false, true),
+                "an enemy phased hull is intangible");
+        assertTrue(CoopProjectileImpact.blocksShots(0, 1, true, false, false),
+                "the same hull stopped being intangible the moment it unphased");
+    }
+
+    @Test
+    void ownSideWrecksAndDeadHullsDoNotStopShots() {
+        assertFalse(CoopProjectileImpact.blocksShots(0, 0, true, false, false), "friendly hull");
+        assertFalse(CoopProjectileImpact.blocksShots(0, 1, false, false, false), "dead hull");
+        assertFalse(CoopProjectileImpact.blocksShots(0, 1, true, true, false), "wreck");
+        // A phased wreck is still a wreck: one reason is enough.
+        assertFalse(CoopProjectileImpact.blocksShots(0, 1, false, true, true));
+        assertTrue(CoopProjectileImpact.blocksShots(1, 0, true, false, false), "enemy hull, alive");
+    }
 }

@@ -132,6 +132,28 @@ public final class CoopProjectileImpact {
         return t;
     }
 
+    /**
+     * Whether a hull can stop a shot at all.
+     *
+     * <p>Three rules, and the last one is the phase-cloak rule that was missing: a shot passes
+     * through a friendly hull (vanilla does not stop a fleet's own projectiles), through a wreck, and
+     * <b>through a phased hull</b>. A phased ship is not on the same layer as the projectile — the
+     * authority's engine never reports an impact there, so the client's prediction has no business
+     * stopping the visual on it. Before this, every shot aimed at a phased hull visibly froze on its
+     * bubble for up to {@link #HOLD_MILLIS} and then flew on: the "shots stop in mid-air on a phase
+     * ship" half of the phase-cloak report.
+     */
+    public static boolean blocksShots(int shooterOwner, int shipOwner,
+                                      boolean alive, boolean hulk, boolean phased) {
+        if (!alive || hulk) {
+            return false;
+        }
+        if (shipOwner == shooterOwner) {
+            return false;
+        }
+        return !phased;
+    }
+
     /** One stopped projectile: where it stopped, and the velocity to give it back if it was a graze. */
     public record Held(float x, float y, float vx, float vy, long sinceMillis) {
     }

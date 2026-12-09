@@ -459,16 +459,38 @@ public final class CoopRemotePilotShipAI implements ShipAIPlugin {
         return ((degrees + 540f) % 360f) - 180f;
     }
 
+    /**
+     * Whether the hull already does what the pilot's held button asks for.
+     *
+     * <p>The answer comes from the same two engine facts the state stream uses to decide
+     * {@code FLAG_PHASED} and {@code FLAG_SHIELD_ON}: {@code ShieldAPI.isOn()} for a shielded hull, and
+     * {@code ShipAPI.isPhased()} (with the cloak's own {@code isActive()} as the charge-up/down
+     * window) for a phase hull. Reading only the cloak's flags made the two sides disagree for a hull
+     * the engine already had on the phase layer but whose system reported no active state — and the
+     * disagreement re-toggled a phased hull every {@link #SHIELD_RETRY_MILLIS}, which reads in game
+     * as a phase cloak that will not stay on. See {@link CoopPhasePresentation}.
+     */
     private static boolean isShieldOrPhaseActive(ShipAPI ship) {
         ShieldAPI shield = ship.getShield();
-        if (shield != null && shield.getType() != ShieldAPI.ShieldType.NONE) {
-            return shield.isOn();
-        }
+        boolean hasShield = shield != null && shield.getType() != ShieldAPI.ShieldType.NONE;
         ShipSystemAPI phase = ship.getPhaseCloak();
-        if (phase != null) {
-            return phase.isActive() || phase.isOn();
+        boolean cloakActive;
+        try {
+            cloakActive = phase != null && phase.isActive();
+        } catch (RuntimeException | LinkageError ex) {
+            cloakActive = false;
         }
-        return false;
+        return CoopPhasePresentation.intentSatisfied(hasShield, hasShield && shield.isOn(),
+                safeIsPhased(ship), cloakActive);
+    }
+
+    /** {@code ShipAPI.isPhased()} without letting a hostile hull break the frame. */
+    private static boolean safeIsPhased(ShipAPI ship) {
+        try {
+            return ship.isPhased();
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
     }
 
     /**
