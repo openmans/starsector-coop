@@ -10,19 +10,36 @@ package coop.combat.live;
  *   <li><b>Global.</b> {@code CombatEngineAPI.getTimeMult()} — bullet time, a slow-motion hull
  *       system, the sandbox's 1x/0.5x/0.25x scene speed, fast time advance. One value for the whole
  *       battle, streamed in the {@code COMBAT_STATE} frame at the state cadence ({@code ~26 Hz}).</li>
- *   <li><b>Per ship.</b> {@code MutableShipStatsAPI.getTimeMult()} — {@code PhaseField}-like
- *       hullmods, phase-anchor effects and modded systems that slow (or speed up) one hull's own
- *       clock. Streamed per affected hull only, for the same reason: it is the same frame, but the
- *       list is usually short (a phased hull, a hullmod ship).</li>
+ *   <li><b>Per ship.</b> {@code MutableShipStatsAPI.getTimeMult()} — vanilla's own phase cloak is the
+ *       main source: {@code PhaseCloakStats.apply} writes {@code getTimeMult().modifyMult(id,
+ *       1 + (MAX_TIME_MULT-1) * effectLevel * PHASE_TIME_BONUS_MULT)} (up to 3x) on the phased hull,
+ *       and, <em>only for the engine's player ship</em>, the reciprocal
+ *       {@code 1/shipTimeMult} onto the engine so the world slows instead of the ship speeding up.
+ *       A phase-anchor-like hullmod or a modded slow-motion system lands in the same stat. Streamed
+ *       per affected hull only, for the same reason: it is the same frame, but the list is usually
+ *       short (a phased hull, a hullmod ship).</li>
  * </ul>
  *
  * <h2>Why a ratio, and why double-counting is impossible</h2>
  *
  * <p>The receiver never applies the authority's absolute multiplier with a blind
  * {@code modifyMult}. A puppet's own hullmods and its own phase-cloak state already push values into
- * the same {@code MutableStat}, and the puppet's copy of {@code PhaseField} computes its own number
- * — different from the authority's the moment the two copies differ in flux, CR or system state. So
- * the client, in this exact order:
+ * the same {@code MutableStat}, and the puppet's copy of {@code PhaseCloakStats} computes its own
+ * number — different from the authority's the moment the two copies differ in effect level or in the
+ * phase-time bonus. Two concrete traps this design dodges, both real in vanilla:
+ *
+ * <ul>
+ *   <li><b>Engine.</b> The client's own piloted hull <em>is</em> its engine's player ship, so vanilla's
+ *       phase cloak slows the client's engine by {@code 1/shipTimeMult} while the authority's copy of
+ *       the same hull is not a player ship and slows nothing. An absolute write of the authority's
+ *       {@code 1.0} on top of the client's own {@code 0.33} would leave the arena three times too
+ *       slow; the ratio reads the {@code 0.33}, computes {@code 1.0/0.33 = 3.0}, and lands on
+ *       {@code 1.0} - the authority's value.</li>
+ *   <li><b>Hull.</b> A puppet whose own cloak script already wrote 3x must not get another 3x on
+ *       top; the ratio is {@code 3.0/3.0 = 1} and nothing is written at all.</li>
+ * </ul>
+ *
+ * <p>So the client, in this exact order:
  *
  * <ol>
  *   <li>removes its own key ({@code unmodifyMult(coop_timeflow)} / {@code coop_engine_time}),</li>

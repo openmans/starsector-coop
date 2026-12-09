@@ -1491,14 +1491,16 @@ public final class CoopLiveCombatClient {
     }
 
     /**
-     * Replicates one hull's own time flow ({@code MutableShipStatsAPI.getTimeMult()}): a phase ship
-     * whose cloak slows its clock, a {@code PhaseField}-like hullmod, a modded slow-motion system.
+     * Replicates one hull's own time flow ({@code MutableShipStatsAPI.getTimeMult()}): a phased phase
+     * cloak (vanilla writes up to 3x there, more with the phase-time bonus), a phase-anchor-like
+     * hullmod, a modded slow-motion system.
      *
      * <p>Same ratio rule as {@link #applyEngineTimeFlow}: remove our key, read what the puppet's own
-     * hullmods computed (which can legitimately differ from the authority's copy - different flux,
-     * different system state), and write the ratio that makes the product the authority's number.
-     * Without this, a phased hull's own effects, shield unfold and engine flames run on the client's
-     * clock while the authority's run on the hull's slowed one.
+     * script computed (which can legitimately differ from the authority's copy - different effect
+     * level, different bonus), and write the ratio that makes the product the authority's number.
+     * Without this, a phased hull's own effects, weapon cooldowns and engine flames run on the
+     * client's clock while the authority's run on the hull's own, and a phased hull is exactly the
+     * case where the two diverge by design.
      */
     private void applyPuppetTimeFlow(ShipAPI ship, float authorityMult) {
         try {

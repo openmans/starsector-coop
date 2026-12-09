@@ -1947,9 +1947,11 @@ public final class CoopLiveCombatAuthority {
 
     /**
      * One hull's own clock: {@code MutableShipStatsAPI.getTimeMult()} after every hullmod and system
-     * the authority's engine has applied ({@code PhaseField}-likes, a phased phase cloak, modded
-     * slow-motion systems). Only the authority can answer this - the client's puppet has its own
-     * copies of those effects and would compute its own, different, number.
+     * the authority's engine has applied. Vanilla's phase cloak is the ordinary source
+     * ({@code PhaseCloakStats.apply} writes up to 3x on a phased hull, more with the phase-time
+     * bonus); a modded slow-motion system lands in the same stat. Only the authority can answer this
+     * - the client's puppet has its own copy of that script and would compute its own, different,
+     * number.
      */
     private static float safeShipTimeMult(ShipAPI ship) {
         if (ship == null) {
