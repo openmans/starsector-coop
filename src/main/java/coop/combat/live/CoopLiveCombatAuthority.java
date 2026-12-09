@@ -213,10 +213,12 @@ public final class CoopLiveCombatAuthority {
     private final IdentityHashMap<DamagingProjectileAPI, TrackedProj> trackedProjs = new IdentityHashMap<>();
     private final Map<String, Integer> objectiveOwnerCache = new HashMap<>();
     /**
-     * The authority's single spawn gate: the "one hull, one ship, one netId" rule, checked before a
-     * newly seen ship is given a netId and therefore before it can ever reach the wire. Fed by the
-     * engine itself, so it holds no matter which path spawned the hull, which owner key that path
-     * used, or how many deploy latches were reset in between. Reset with the netId table it
+     * The authority's spawn gate: the "one hull, one ship, one netId" rule, checked before a newly
+     * seen ship is given a netId and therefore before it can ever reach the wire. Fed by the engine
+     * itself, so it holds no matter which path spawned the hull, which owner key that path used, or
+     * how many deploy latches were reset in between. R13: the gate keeps one table per battle, and
+     * every call here names this authority's battle id, so a battle running in another system on the
+     * same machine neither sees these hulls nor loses its own. Released with the netId table it
      * describes, in {@link #resetState()}.
      */
     private final CoopAuthoritySpawnGate spawnGate = CoopAuthoritySpawnGate.instance();
@@ -278,8 +280,9 @@ public final class CoopLiveCombatAuthority {
                 // The gate describes this authority's netId table. A freshly started battle (a new
                 // authority object, or one whose state was reset) starts it from nothing; a
                 // mid-battle latch reset must never clear it, which is why it is not tied to
-                // CoopBattleBridge's deploy guard.
-                spawnGate.reset();
+                // CoopBattleBridge's deploy guard. R13: named by battle, so a reset here cannot
+                // reach a battle running in another system on the same machine.
+                spawnGate.reset(battleId);
                 spawnGate.beginBattle(battleId);
             }
             // R5: a duel's battle stays open until its verdict has been read and acknowledged. The
@@ -327,7 +330,7 @@ public final class CoopLiveCombatAuthority {
             // counted too. 5 s, so a report can be read as a timeline instead of one final total.
             if (nowMillis >= nextSpawnAuditAtMillis) {
                 nextSpawnAuditAtMillis = nowMillis + SPAWN_AUDIT_INTERVAL_MILLIS;
-                CoopLog.info(CoopLiveCombatAuthority.class, spawnGate.auditLine());
+                CoopLog.info(CoopLiveCombatAuthority.class, spawnGate.auditLine(battleId));
             }
 
             // 3b. Drop ships that left the engine without an alive->dead transition (fighter docked,
@@ -494,8 +497,9 @@ public final class CoopLiveCombatAuthority {
         armorCache.clear();
         // The spawn gate describes exactly this netId table, so it is cleared with it - and only
         // with it. A new battle starts with no hulls; a mid-battle latch reset must not resurrect a
-        // fleet the engine still holds.
-        spawnGate.reset();
+        // fleet the engine still holds. R13: this battle's table is closed (released from the gate's
+        // map) rather than wiped, so a second battle running in another system keeps its own.
+        spawnGate.close(session.battleId());
         nextSpawnAuditAtMillis = 0L;
         ownedShipNetIdsByPlayer.clear();
         sandboxOwnerByMemberId.clear();
@@ -551,7 +555,8 @@ public final class CoopLiveCombatAuthority {
         if (allShips == null || allShips.isEmpty()) {
             return List.of();
         }
-        // The gate describes exactly one battle: a different battle id starts it from nothing.
+        // The gate describes exactly one battle: a different battle id starts it from nothing, and
+        // an id that is already open keeps its own table (R13: two battles may be live at once).
         spawnGate.beginBattle(battleId);
         List<ShipSpawn> spawns = new ArrayList<>();
         int mirrorMembers = 0;
@@ -585,9 +590,9 @@ public final class CoopLiveCombatAuthority {
                     && sandboxOwnerByMemberId.containsKey(memberId);
             CoopAuthoritySpawnGate.Source spawnSource = sandboxSpawn
                     ? CoopAuthoritySpawnGate.Source.SANDBOX
-                    : spawnGate.sourceFor(memberId, nowMillis);
+                    : spawnGate.sourceFor(battleId, memberId, nowMillis);
             CoopAuthoritySpawnGate.Admission admission = spawnGate.admit(
-                    memberId, owner, safeHullId(ship), nextShipNetId, spawnSource, fighter,
+                    battleId, memberId, owner, safeHullId(ship), nextShipNetId, spawnSource, fighter,
                     stationModule);
             if (!admission.admitted()) {
                 if (admission.firstReport()) {
@@ -1136,7 +1141,7 @@ public final class CoopLiveCombatAuthority {
         // Any hull that appears on the next few frames is a re-deploy this request set off (a mirror
         // the replay could not satisfy), so the audit attributes it to the resync instead of guessing
         // "session". A pure replay creates no new netIds and therefore counts nothing.
-        spawnGate.noteResyncWindow(clockMillis.getAsLong(), RESYNC_SOURCE_WINDOW_MILLIS);
+        spawnGate.noteResyncWindow(battleId, clockMillis.getAsLong(), RESYNC_SOURCE_WINDOW_MILLIS);
         CoopLog.info(CoopLiveCombatAuthority.class, "Coop live combat: " + (playerId.isEmpty()
                 ? "a client" : playerId) + " asked for a spawn replay (unknown netIds="
                 + (unknown.isEmpty() ? "none named" : unknown) + "); every hull of this battle"
@@ -1791,8 +1796,9 @@ public final class CoopLiveCombatAuthority {
         shipAliveLatch.remove(netId);
         armorCache.remove(netId);
         // The hull is out of this battle: its fleet member may be announced again if it is really
-        // re-deployed (a reinforcement), and the gate must not keep refusing it.
-        spawnGate.noteRemoved(netId);
+        // re-deployed (a reinforcement), and the gate must not keep refusing it. Named by battle,
+        // because a netId only identifies a hull inside the battle that minted it (R13).
+        spawnGate.noteRemoved(session.battleId(), netId);
         for (Set<Integer> owned : ownedShipNetIdsByPlayer.values()) {
             owned.remove(netId);
         }

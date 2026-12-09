@@ -195,4 +195,159 @@ class CoopAuthoritySpawnGateTest {
         assertTrue(gate.refusalFor("m-2", 0, "mule", Source.DEPLOY) == null,
                 "and the old fleet is not remembered against it");
     }
+
+    // ---- R13: two battles on one machine --------------------------------------------------------
+
+    @Test
+    void twoBattlesKeepTheirOwnHullsAndCounters() {
+        gate.beginBattle("arena");
+        Admission arena = gate.admit("m-1", 0, "hammerhead", 1, Source.DEPLOY, false, false);
+
+        gate.beginBattle("sim");
+        Admission sim = gate.admit("m-1", 0, "hammerhead", 1, Source.SESSION, false, false);
+
+        assertTrue(arena.admitted());
+        assertTrue(sim.admitted(),
+                "netId 1 of another battle is a different hull: a netId is unique only inside a battle");
+        assertEquals(1, gate.admittedCount("arena"));
+        assertEquals(1, gate.admittedCount("sim"));
+        assertEquals(1, gate.liveCount("arena"));
+        assertEquals(1, gate.liveCount("sim"));
+        assertEquals(0, gate.refusedCount("arena"));
+        assertEquals(0, gate.refusedCount("sim"));
+        assertEquals(2, gate.battleCount(), "two live battles, two tables");
+    }
+
+    @Test
+    void aRefusalInOneBattleIsInvisibleToTheOther() {
+        gate.beginBattle("arena");
+        gate.admit("m-1", 0, "hammerhead", 1, Source.DEPLOY, false, false);
+        assertFalse(gate.admit("m-1", 0, "hammerhead", 2, Source.DEPLOY, false, false).admitted());
+        assertEquals(1, gate.refusedCount("arena"));
+
+        gate.beginBattle("sim");
+        assertNull(gate.refusalFor("m-1", 0, "hammerhead", Source.HOTDEPLOY),
+                "the arena's hull is not in this battle, so nothing is refused here");
+        assertFalse(gate.isLive("m-1"));
+        assertEquals(0, gate.refusedCount("sim"));
+        assertEquals(1, gate.refusedCount("arena"), "the other battle's refusal count is untouched");
+    }
+
+    @Test
+    void resetOfOneBattleLeavesTheOtherAlone() {
+        gate.beginBattle("arena");
+        gate.admit("m-1", 0, "hammerhead", 1, Source.DEPLOY, false, false);
+        gate.beginBattle("sim");
+        gate.admit("m-1", 0, "hammerhead", 1, Source.DEPLOY, false, false);
+
+        gate.reset("arena");
+
+        assertEquals(0, gate.admittedCount("arena"));
+        assertEquals(0, gate.liveCount("arena"));
+        assertEquals(0, gate.uniqueMemberCount("arena"));
+        assertFalse(gate.isLive("arena", "m-1"));
+        assertEquals(1, gate.admittedCount("sim"), "the battle that is still running keeps its counters");
+        assertEquals(1, gate.liveCount("sim"));
+        assertTrue(gate.isLive("sim", "m-1"));
+    }
+
+    @Test
+    void theUnnamedResetClearsTheCurrentBattleOnly() {
+        gate.beginBattle("arena");
+        gate.admit("m-1", 0, "hammerhead", 1, Source.DEPLOY, false, false);
+        gate.beginBattle("sim");
+        gate.admit("m-2", 0, "mule", 1, Source.DEPLOY, false, false);
+
+        gate.reset();
+
+        assertEquals(0, gate.liveCount("sim"), "the current battle is the one that restarts");
+        assertFalse(gate.isLive("sim", "m-2"));
+        assertEquals(1, gate.liveCount("arena"));
+        assertTrue(gate.isLive("arena", "m-1"));
+    }
+
+    @Test
+    void aHullSpawnedAgainInAnotherBattleIsNotADuplicate() {
+        gate.beginBattle("arena");
+        gate.admit("m-1", 0, "hammerhead", 1, Source.DEPLOY, false, false);
+
+        gate.beginBattle("sim");
+        Admission again = gate.admit("m-1", 0, "hammerhead", 1, Source.DEPLOY, false, false);
+
+        assertTrue(again.admitted(), "the same fleet member may fight in two battles at once");
+        assertEquals(CoopAuthoritySpawnGate.Reason.NONE, again.reason());
+        assertEquals(0, gate.refusedCount("sim"));
+        assertEquals(1, gate.uniqueMemberCount("sim"));
+    }
+
+    @Test
+    void aNetIdIsUniqueOnlyInsideItsBattle() {
+        gate.beginBattle("arena");
+        gate.admit("m-1", 0, "hammerhead", 1, Source.DEPLOY, false, false);
+        gate.beginBattle("sim");
+        gate.admit("m-2", 0, "mule", 1, Source.DEPLOY, false, false);
+
+        gate.noteRemoved(1);  // the current battle is "sim"
+
+        assertFalse(gate.isLive("sim", "m-2"), "the sim's netId 1 is the sim's hull");
+        assertTrue(gate.isLive("arena", "m-1"), "the arena's netId 1 is a different ship and stays live");
+    }
+
+    @Test
+    void theAuditLineIsPerBattle() {
+        gate.beginBattle("arena");
+        gate.admit("m-1", 0, "hammerhead", 1, Source.DEPLOY, false, false);
+        gate.refusalFor("m-1", 0, "hammerhead", Source.DEPLOY);
+        gate.beginBattle("sim");
+        gate.admit("m-9", 0, "hound", 1, Source.SESSION, false, false);
+
+        String arena = gate.auditLine("arena");
+        assertTrue(arena.contains("spawned=1"), arena);
+        assertTrue(arena.contains("refused=1"), arena);
+        assertTrue(arena.endsWith("battle=arena"), arena);
+
+        String sim = gate.auditLine("sim");
+        assertTrue(sim.contains("spawned=1"), sim);
+        assertTrue(sim.contains("refused=0"), sim);
+        assertTrue(sim.endsWith("battle=sim"), sim);
+
+        assertTrue(gate.auditLine().endsWith("battle=sim"),
+                "the unnamed form speaks about the current battle");
+    }
+
+    @Test
+    void closingABattleReleasesItsRecord() {
+        gate.beginBattle("arena");
+        gate.admit("m-1", 0, "hammerhead", 1, Source.DEPLOY, false, false);
+        gate.beginBattle("sim");
+        gate.admit("m-2", 0, "mule", 2, Source.DEPLOY, false, false);
+
+        gate.close("arena");
+
+        assertEquals(1, gate.battleCount(), "a closed battle keeps no table: the map cannot grow forever");
+        assertEquals(0, gate.liveCount("arena"));
+        assertEquals(0, gate.admittedCount("arena"));
+        assertEquals(1, gate.liveCount("sim"), "closing one battle does not touch the other");
+
+        gate.beginBattle("arena");
+        assertEquals(0, gate.liveCount("arena"), "re-opening the id is a new battle");
+        assertTrue(gate.admit("m-1", 0, "hammerhead", 1, Source.DEPLOY, false, false).admitted(),
+                "and the old hull is announced from scratch");
+        assertEquals(1, gate.admittedCount("arena"));
+    }
+
+    @Test
+    void closingTheCurrentBattleLeavesNoCurrentBattle() {
+        gate.beginBattle("arena");
+        gate.admit("m-1", 0, "hammerhead", 1, Source.DEPLOY, false, false);
+
+        gate.close("arena");
+
+        assertEquals("", gate.currentBattleId());
+        assertEquals(0, gate.battleCount());
+        assertFalse(gate.isLive("m-1"));
+        assertEquals(0, gate.refusedCount());
+        assertTrue(gate.auditLine().endsWith("battle=<none>"),
+                "an unnamed audit says it read no battle rather than inventing one");
+    }
 }
