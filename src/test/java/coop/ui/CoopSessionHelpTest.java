@@ -43,7 +43,8 @@ class CoopSessionHelpTest {
         assertTrue(items.size() <= CoopSessionHelp.MAX_ITEMS,
                 "a scrolling page is not a quick reference: " + items.size());
         assertEquals(CoopSessionHelp.MIN_ITEMS, 8);
-        assertEquals(CoopSessionHelp.MAX_ITEMS, 14);
+        assertEquals(CoopSessionHelp.MAX_ITEMS, 15);
+        assertEquals(15, items.size(), "R13 added the standing battle banner line");
     }
 
     @Test
@@ -78,6 +79,8 @@ class CoopSessionHelpTest {
         assertTrue(all.contains("COOP-SEED") && all.contains("COOP-GAME") && all.contains("COOP-SESSION"),
                 "the rest of the family is one line, not three: " + all);
         assertTrue(all.contains("COOP row"), "the new HUD row is explained where players look: " + all);
+        assertTrue(all.contains("Battle banner") && all.contains("until the fight ends"),
+                "R13: the standing join line and how long it lasts: " + all);
     }
 
     @Test
@@ -101,6 +104,8 @@ class CoopSessionHelpTest {
         assertTrue(all.contains("Bug report"), "the launcher button keeps its English name: " + all);
         assertTrue(all.contains("COOP-CRYPTO") && all.contains("COOP-MODS"), all);
         assertTrue(all.contains("coop.password") && all.contains("coop.encryption"), all);
+        assertTrue(all.contains("Баннер боя") && all.contains("до конца боя"),
+                "R13's line is in the Russian list too: " + all);
     }
 
     @Test

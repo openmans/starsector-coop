@@ -28,10 +28,12 @@ public final class CoopSessionHelp {
      * <p>The roadmap's floor and ceiling for this list. Held here rather than in a test so the page and
      * the test agree on what "short" means; a growing list is a decision, not an accident. Fourteen
      * since R4's help line for the Coop Session page itself joined R8.4's copy-report button — the
-     * page a player is told to open before asking for help now explains itself.
+     * page a player is told to open before asking for help now explains itself. Fifteen since R13's
+     * standing "join the fight in this system" line: a battle that runs without a shared pause is a
+     * screen nobody has seen before, and it must be explained where players look for keys.
      */
     public static final int MIN_ITEMS = 8;
-    public static final int MAX_ITEMS = 14;
+    public static final int MAX_ITEMS = 15;
 
     private CoopSessionHelp() {
     }
@@ -79,6 +81,9 @@ public final class CoopSessionHelp {
                 CoopUiLang.tr(
                         "Battle invite: live piloting, or an AI ally and an observer view of the fight.",
                         "Приглашение в бой: живое пилотирование или ИИ-союзник и просмотр боя наблюдателем."),
+                CoopUiLang.tr(
+                        "Battle banner: if your partner is already fighting in this system, the line under COOP offers Join - and it stays until the fight ends.",
+                        "Баннер боя: если напарник уже воюет в этой системе, строка под COOP предлагает «Вступить» - и остаётся до конца боя."),
                 CoopUiLang.tr(
                         "Players / Kick: the host's Players section is on this page. Kick removes one guest after a confirmation.",
                         "Игроки / Kick: раздел \"Игроки\" у хоста на этой странице. \"Выгнать\" убирает гостя после подтверждения."),

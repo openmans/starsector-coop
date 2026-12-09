@@ -790,6 +790,33 @@ public class CoopNetPump implements EveryFrameScript {
     private String nativeWatchRefusedDialog = "";
     private final coop.combat.CoopAllyReinforceCoordinator allyReinforce =
             new coop.combat.CoopAllyReinforceCoordinator();
+    /**
+     * R13: the standing "your partner is fighting in this system" prompt.
+     *
+     * <p>No new protocol: the banner's action turns into the {@code ALLY_JOIN_REPLY} the existing
+     * handler already parses, keeps the offer id so a retry cannot deploy a fleet twice, and reads
+     * its verdicts from {@code ALLY_JOIN_RESULT} / {@code COMBAT_REINFORCE}. The clocks (30 s offer,
+     * 8 s arena watchdog) and the range gate live in {@link coop.combat.CoopBattleJoinPrompt}, which
+     * is engine-free and tested on its own.
+     */
+    private final coop.combat.CoopBattleJoinPromptBridge battleJoin =
+            new coop.combat.CoopBattleJoinPromptBridge(
+                    () -> battleJoinNow(),
+                    new coop.combat.CoopBattleJoinPromptBridge.Channel() {
+                        @Override
+                        public boolean sendJoinReply(
+                                coop.combat.CoopAllyReinforceCoordinator.JoinReply reply) {
+                            return sendBattleJoinReply(reply);
+                        }
+
+                        @Override
+                        public void postFeed(String line, boolean important) {
+                            coop.ui.CoopFeed.post(line, null, important
+                                    ? coop.ui.CoopFeed.Severity.IMPORTANT
+                                    : coop.ui.CoopFeed.Severity.INFO);
+                        }
+                    },
+                    this::displayNameFor);
     private final coop.combat.live.CoopLiveCombatSession liveCombatSession =
             new coop.combat.live.CoopLiveCombatSession();
     private coop.combat.live.CoopLiveCombatAuthority liveCombatAuthority;
@@ -13107,6 +13134,10 @@ public class CoopNetPump implements EveryFrameScript {
                     && !offer.recipientPlayerId().equals(localId)) {
                 return;
             }
+            // R13: the banner is raised from the same frame the dialog is built from, so a player
+            // who closes the dialog, or gets it suppressed by another screen, still has the choice —
+            // and keeps it until the battle ends.
+            battleJoin.onOffer(offer, clockMillis.getAsLong());
             if (!allyJoinMayRequest()) {
                 return;
             }
@@ -13340,6 +13371,9 @@ public class CoopNetPump implements EveryFrameScript {
             CoopLog.info(CoopNetPump.class, "Coop ALLY_JOIN_RESULT offer=" + result.offerId()
                     + " outcome=" + result.outcome() + " detail=" + result.detail()
                     + " from " + describeAlly(message.senderId()));
+            // R13: the verdict is what takes the banner out of "вступаю…" — a refusal puts the button
+            // back rather than leaving the player waiting on an arena that is never coming.
+            battleJoin.onJoinResult(result, clockMillis.getAsLong());
             switch (result.outcome()) {
                 case JOINED -> {
                     int ships = parseCountOrZero(result.detail());
@@ -13425,6 +13459,9 @@ public class CoopNetPump implements EveryFrameScript {
                 CoopLog.info(CoopNetPump.class, coop.combat.CoopReinforcement.diagnosticLine(
                         request.memberId(), request.hullId(), request.battleId(),
                         request.state(), request.reason()));
+                // R13: the R12 verdict for one of our hulls is the same news as a join verdict —
+                // GRANTED/ALREADY_PRESENT settles the banner, a refusal leaves it pressable.
+                battleJoin.onReinforceVerdict(request.state(), clockMillis.getAsLong());
                 postReinforcementFeed(request.state(), request.memberId(), request.hullId(),
                         request.reason().logName());
                 if (liveCombatClient != null) {
@@ -17689,6 +17726,10 @@ public class CoopNetPump implements EveryFrameScript {
      */
     void tickAllyReinforce() {
         long now = clockMillis.getAsLong();
+        // R13: the standing join banner, driven on the same frame tick as the invitation scan it
+        // reuses. Placed before the early returns below, so a prompt raised in one system is
+        // retired when the player jumps out of it or the session ends.
+        tickBattleJoinPrompt(now);
         allyReinforce.expireStaleOffers(now);
         if (allyJoinDialogs.isRequested() && !allyJoinMayRequest()) {
             allyJoinDialogs.close();
@@ -17698,6 +17739,7 @@ public class CoopNetPump implements EveryFrameScript {
         if (!isGameplaySessionActive()) {
             lastOfferedBattle = null;
             lastOfferedBattleByPlayer.clear();
+            battleJoin.reset();
             return;
         }
         try {
@@ -17729,7 +17771,11 @@ public class CoopNetPump implements EveryFrameScript {
                 if (battle == lastOfferedBattle) {
                     return;
                 }
-                lastOfferedBattle = battle;
+                // R13: the gate is set only after an invitation actually left. The pre-R5 code
+                // latched the battle before it looked, so a partner who jumped into this system a
+                // minute into the fight — the whole "you arrived where the battle already runs"
+                // case — was never asked at all.
+                boolean offered = false;
                 for (com.fs.starfarer.api.campaign.CampaignFleetAPI fleet : loc.getFleets()) {
                     if (fleet == null || fleet == player
                             || (fleet.getBattle() != null && fleet.getBattle() != battle)) {
@@ -17753,7 +17799,11 @@ public class CoopNetPump implements EveryFrameScript {
                     coop.ui.CoopFeed.post("Co-op: sent battle join prompt to nearby partner ("
                                     + Math.round(dist) + " su).",
                             null, coop.ui.CoopFeed.Severity.INFO);
+                    offered = true;
                     break;
+                }
+                if (offered) {
+                    lastOfferedBattle = battle;
                 }
                 return;
             }
@@ -17809,6 +17859,107 @@ public class CoopNetPump implements EveryFrameScript {
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopNetPump.class, "Coop ally reinforcement check failed", ex);
         }
+    }
+
+    // ---- R13: the standing battle-join prompt --------------------------------------------------
+
+    /**
+     * The bridge's clock. A method rather than the {@code clockMillis} field directly: the field is
+     * blank-final until the constructor runs, and a field initializer may not read it.
+     */
+    private long battleJoinNow() {
+        return clockMillis == null ? 0L : clockMillis.getAsLong();
+    }
+
+    /**
+     * R13: one frame of the standing join banner — the offer's 30 s lapse, the arena's 8 s watchdog,
+     * the range gate, and the "the fight is over" retirement. All of it is decided by
+     * {@link coop.combat.CoopBattleJoinPrompt}; this is only the sector read behind it.
+     */
+    private void tickBattleJoinPrompt(long now) {
+        try {
+            battleJoin.tick(now);
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop battle join prompt tick failed", ex);
+        }
+    }
+
+    /**
+     * Sends the banner's {@code ALLY_JOIN_REPLY}.
+     *
+     * <p>The reply is the same frame the join dialog sends, built the same way: this player's id, the
+     * hull hint when only the flagship goes, and the offer id it answers — which is what makes a
+     * second press harmless on the fighting side, where "this invitation already joined" is keyed by
+     * {@code (partner, offerId)}.
+     */
+    private boolean sendBattleJoinReply(
+            coop.combat.CoopAllyReinforceCoordinator.JoinReply reply) {
+        if (service == null || reply == null || !isGameplaySessionActive()) {
+            return false;
+        }
+        try {
+            String localId = sessionState.localPlayerId();
+            String flagshipHullId = reply.scope()
+                    == coop.combat.CoopAllyDeployFilter.ShipScope.FLAGSHIP_ONLY
+                    ? localFlagshipHullId() : "";
+            coop.combat.CoopAllyReinforceCoordinator.JoinReply out =
+                    new coop.combat.CoopAllyReinforceCoordinator.JoinReply(
+                            reply.offerId(), localId, reply.choice(), reply.scope(), flagshipHullId);
+            CoopMessages.Message msg = CoopMessages.allyJoinReply(
+                    sessionState.sessionId(), service.nextSeq(), clockMillis.getAsLong(),
+                    coop.combat.CoopAllyReinforceCoordinator.encodeReply(out));
+            // Same routing rule as the dialog's answer: a host addresses the one guest whose battle
+            // this is, everybody else broadcasts (the 1:1 partner, or the authority).
+            String partnerId = battleJoin.partnerPlayerId();
+            if (service.role() == CoopConnectionRole.HOST && partnerId != null
+                    && !partnerId.isBlank()) {
+                service.sendTo(partnerId.trim(), msg);
+            } else {
+                service.send(msg);
+            }
+            // The verdict filter in handleAllyJoinResult is keyed on the invitation this player last
+            // answered; the banner's press IS that answer.
+            lastAllyJoinOfferId = out.offerId();
+            CoopLog.info(CoopNetPump.class, "Coop R13 battle join reply offer=" + out.offerId()
+                    + " choice=" + out.choice() + " scope=" + out.scope());
+            return true;
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop R13 battle join reply failed", ex);
+            return false;
+        }
+    }
+
+    /** The HUD line for the standing join banner: {@code Бой · партнёр · место}, or {@code ""}. */
+    public String battleJoinBanner() {
+        try {
+            return battleJoin.bannerText();
+        } catch (RuntimeException | LinkageError ex) {
+            return "";
+        }
+    }
+
+    /** The banner's action label ({@code [Вступить]} / {@code [Подлети ближе]}) and whether it works. */
+    public boolean isBattleJoinActionEnabled() {
+        try {
+            return battleJoin.actionEnabled();
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    /** The HUD click: joins through the existing {@code ALLY_JOIN_REPLY} path. */
+    public boolean requestBattleJoin() {
+        try {
+            return battleJoin.requestJoin();
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop battle join action failed", ex);
+            return false;
+        }
+    }
+
+    /** Package-private seam for the pump tests: the banner state without a HUD. */
+    coop.combat.CoopBattleJoinPromptBridge battleJoinPromptForTest() {
+        return battleJoin;
     }
 
     /**
