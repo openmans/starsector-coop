@@ -4958,6 +4958,10 @@ public class CoopNetPump implements EveryFrameScript {
         tickSandbox();
         tickCommsDialogs();
         tickDialogSpectator();
+        // R13: the co-op panel's live rows, on the same 100 ms cache its own data already uses. Runs
+        // after the dialog arbitration so the rows describe the frame's settled session, and it is
+        // the only place the panel is fed - the model itself never reads the engine.
+        refreshCoopOverlayRows();
         t = profiler.split(SECTION_LOBBY, t);
         // Phase 21: after the lobby, so the release that starts the session is already visible and
         // isSessionPlayable() is true on the very frame the first sample is taken.
@@ -17081,6 +17085,342 @@ public class CoopNetPump implements EveryFrameScript {
         partnerWhereComputedAtMillis = now;
         partnerWhereCache = computePartnerWhere();
         return partnerWhereCache;
+    }
+
+    // ---- R13: the translucent co-op panel --------------------------------------------------------
+
+    /**
+     * How long the co-op panel's rows are reused before they are rebuilt.
+     *
+     * <p>The panel draws every frame; the data behind it — the partner's mirror, the session roster,
+     * the battle state — is engine reads and session locks, not pixels. Ten rebuilds a second is the
+     * cadence {@link #partnerWhere()} already answers at (its own cache is one second), and it is fast
+     * enough that a row never reads as stale while a player is looking at it.
+     */
+    static final long COOP_OVERLAY_REFRESH_MILLIS = 100L;
+
+    /**
+     * Prefix of a Players-tab row that names its target: {@code players.kick:<playerId>}. The bare
+     * {@code players.kick} stays a valid id: in the two-player session this mod is built around it
+     * means "the one guest", and a host with several guests is told to pick a row instead of having
+     * one guessed for them.
+     */
+    static final String COOP_OVERLAY_KICK_PREFIX = "players.kick:";
+
+    /** Wall clock of the last rebuild, and whether one has happened at all. */
+    private long coopOverlayRowsAtMillis;
+    private boolean coopOverlayRowsBuilt;
+    /** How many times the rows were really rebuilt; the 100 ms cache is asserted through this. */
+    private int coopOverlayRowBuilds;
+
+    /**
+     * R13: one press on the co-op panel, as the action id {@code CoopOverlayModel} fired.
+     *
+     * <p><b>Every id lands on a mechanic that already existed before the panel.</b> The panel is a
+     * second face for the same buttons F6/F9/F10, the Intel pages and the native trade dialog already
+     * offer — it adds a surface, never a mechanism. That is why this is one switch of delegations and
+     * nothing here talks to the engine directly.
+     *
+     * <p><b>An id nobody answers is a feed line, not an exception.</b> The model ships rows whose
+     * mechanics are later waves ({@code trade.credits}, {@code players.invite}, and the rest of the
+     * defaults); a click on one of those must tell the player it is not wired, exactly like the HUD's
+     * own no-sink path does, and never cost the frame.
+     *
+     * @param actionId one of {@code CoopOverlayModel.Row.id()}; null and blank are unwired ids too
+     */
+    public void onCoopOverlayAction(String actionId) {
+        String id = actionId == null ? "" : actionId.trim();
+        try {
+            if (handleCoopOverlayAction(id)) {
+                return;
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            // A panel press is cosmetic: the pump keeps running even when the action behind it failed.
+            CoopLog.warn(CoopNetPump.class, "Coop overlay action " + id + " failed; continuing", ex);
+            return;
+        }
+        noteUnwiredCoopOverlayAction(id);
+    }
+
+    /**
+     * The id → existing-mechanic table. True when the id is one this switch owns.
+     *
+     * <p>Kept apart from {@link #onCoopOverlayAction(String)} so "known id, mechanic said no" (a
+     * panel press in a session that just ended) and "unknown id" read differently: only the second
+     * one posts the not-wired line.
+     */
+    private boolean handleCoopOverlayAction(String id) {
+        switch (id) {
+            case "partner.where":
+                postPartnerWhereFeedLine();
+                return true;
+            case "partner.fleet":
+                // The same entry point as F9 and the Intel button.
+                showPartnerFleetInfo();
+                return true;
+            case "partner.dialog":
+                requestReopenDialogSpectator();
+                return true;
+            case "partner.mark":
+            case "mark.here":
+                // F10, verbatim: the open dialog's target, the course, or the fleet under the cursor.
+                requestPartnerMapMark();
+                return true;
+            case "mark.clear":
+                clearPartnerMarkFromOverlay();
+                return true;
+            case "trade.open":
+                // The native direct-trade dialog the Intel page's "Trade with Partner" opens.
+                requestTradeDialog(null);
+                return true;
+            case "players.roster":
+                postSessionRosterFeedLine();
+                return true;
+            case "players.kick":
+                kickPlayerFromOverlay("");
+                return true;
+            case "options.page":
+                openOptionsPageFromOverlay();
+                return true;
+            case "battle.join":
+                joinPartnerBattleFromOverlay();
+                return true;
+            default:
+                if (id.startsWith(COOP_OVERLAY_KICK_PREFIX)) {
+                    kickPlayerFromOverlay(id.substring(COOP_OVERLAY_KICK_PREFIX.length()));
+                    return true;
+                }
+                return false;
+        }
+    }
+
+    /** R13: the "where is the partner" answer on the feed — the row the link HUD draws, spoken once. */
+    private void postPartnerWhereFeedLine() {
+        coop.ui.CoopPartnerWhere where = partnerWhere();
+        String line = where == null ? "" : coop.ui.CoopPartnerWhere.format(where, null);
+        if (line.isEmpty()) {
+            line = CoopUiLang.tr("Co-op: no partner in this session.",
+                    "Кооп: напарника в сессии нет.");
+        }
+        CoopFeed.post(line, MAP_MARK_FEED_COLOR, coop.ui.CoopFeed.Severity.IMPORTANT);
+    }
+
+    /**
+     * R13: "clear the mark". The received partner mark is the only mark this side draws (the local
+     * one lives on the partner's screen), so clearing it is a local drop of the same two fields the
+     * session edge resets — no message, no new state.
+     */
+    private void clearPartnerMarkFromOverlay() {
+        partnerMark = null;
+        partnerMarkReceivedAtMillis = 0L;
+        CoopFeed.post(CoopUiLang.tr("Co-op: the partner's mark was cleared.",
+                "Кооп: метка напарника снята."), MAP_MARK_FEED_COLOR,
+                coop.ui.CoopFeed.Severity.IMPORTANT);
+    }
+
+    /** R13: who is in the session, on one feed line — the same names the panel's PLAYERS tab lists. */
+    private void postSessionRosterFeedLine() {
+        StringBuilder names = new StringBuilder(localPlayerName(service.role()));
+        for (coop.session.CoopSessionState.PeerSession guest : sessionState.guests()) {
+            names.append(", ").append(guest.name());
+        }
+        CoopFeed.post(CoopUiLang.tr("Co-op: in session - ", "Кооп: в сессии - ") + names,
+                null, coop.ui.CoopFeed.Severity.IMPORTANT);
+    }
+
+    /**
+     * R13: the panel's kick, through the host's existing removal path.
+     *
+     * <p>{@code kickGuest} is the same call the Intel Players list makes: it sends the
+     * {@code SESSION_LEAVE} that carries {@link #KICK_REASON}, marks the peer so the drop edge opens
+     * no reconnect grace for it, and detaches it from the transport. Nothing here duplicates that.
+     *
+     * @param playerId the target's player id, or blank for "the only guest"
+     */
+    private void kickPlayerFromOverlay(String playerId) {
+        if (service.role() != CoopConnectionRole.HOST) {
+            CoopFeed.post(CoopUiLang.tr("Co-op: only the host can remove a player.",
+                            "Кооп: исключать игроков может только хост."),
+                    null, coop.ui.CoopFeed.Severity.IMPORTANT);
+            return;
+        }
+        String target = playerId == null ? "" : playerId.trim();
+        if (target.isEmpty()) {
+            List<String> guests = sessionState.guestIds();
+            if (guests.size() != 1) {
+                CoopFeed.post(CoopUiLang.tr(
+                                "Co-op: pick the player to remove on the Players tab.",
+                                "Кооп: выберите игрока для исключения на вкладке «Игроки»."),
+                        null, coop.ui.CoopFeed.Severity.IMPORTANT);
+                return;
+            }
+            target = guests.get(0);
+        }
+        // The removal line, the log entry and the session-edge bookkeeping all belong to kickGuest.
+        kickGuest(target);
+    }
+
+    /**
+     * R13: "all options" — the existing Coop Options page, reached the way the {@code R8.7} jump does
+     * it. The intel screen is a full screen, so the panel closes first rather than being drawn over
+     * the page it just sent the player to.
+     */
+    private void openOptionsPageFromOverlay() {
+        SectorAPI sector = Global.getSector();
+        CampaignUIAPI ui = sector == null ? null : sector.getCampaignUI();
+        if (ui == null) {
+            return;
+        }
+        coop.ui.CoopOverlayHud.model().close();
+        // Navigation, not creation: ensureRegistered answers the entry already on the campaign.
+        coop.ui.CoopOptionsPage.ensureRegistered(sector);
+        ui.showCoreUITab(com.fs.starfarer.api.campaign.CoreUITabId.INTEL);
+    }
+
+    /**
+     * R13: "join the battle".
+     *
+     * <p>The join itself is the R12 mechanism and it is the <em>fighter's</em> side that offers it:
+     * the partner in battle sends {@code ALLY_JOIN_OFFER} to every mirror inside
+     * {@code coop.allyJoinRange}, and the offer is what asks "join?". There is no message this side
+     * can send to pull itself in, so the panel's row does what the HUD row does — it surfaces the
+     * pending offer when one is waiting, and otherwise says where the prompt comes from. Inventing a
+     * request message here would be a second, competing join path.
+     */
+    private void joinPartnerBattleFromOverlay() {
+        if (allyJoinDialogs.isRequested() || allyJoinDialogs.pending() != null) {
+            allyJoinDialogs.tick();
+            return;
+        }
+        CoopFeed.post(CoopUiLang.tr(
+                        "Co-op: joining goes through the partner's reinforcement prompt - it arrives"
+                                + " while their battle runs within the join range.",
+                        "Кооп: вступление идёт через предложение подкрепления от напарника - оно"
+                                + " приходит, пока его бой идёт в радиусе вступления."),
+                null, coop.ui.CoopFeed.Severity.IMPORTANT);
+    }
+
+    /** R13: an id no mechanic answers yet — one feed line and one log entry, never an exception. */
+    private void noteUnwiredCoopOverlayAction(String id) {
+        String shown = id == null || id.isEmpty() ? "?" : id.trim();
+        CoopLog.info(CoopNetPump.class, "Coop overlay action " + shown + " has no handler yet");
+        CoopFeed.post(CoopUiLang.tr("Co-op: \"" + shown + "\" is not wired yet.",
+                        "Кооп: \"" + shown + "\" пока не подключено."),
+                null, coop.ui.CoopFeed.Severity.IMPORTANT);
+    }
+
+    /**
+     * R13: rebuilds the panel's rows from the live session, at most once per
+     * {@link #COOP_OVERLAY_REFRESH_MILLIS}.
+     *
+     * <p>Called from the frame body. Two calls inside one 100 ms window are one rebuild — the panel is
+     * redrawn at frame rate but the data behind it is not re-read at frame rate, which is the whole
+     * reason this cache exists (the partner's mirror scan is not free).
+     */
+    void refreshCoopOverlayRows() {
+        long now = clockMillis.getAsLong();
+        if (coopOverlayRowsBuilt && now >= coopOverlayRowsAtMillis
+                && now - coopOverlayRowsAtMillis < COOP_OVERLAY_REFRESH_MILLIS) {
+            return;
+        }
+        coopOverlayRowsBuilt = true;
+        coopOverlayRowsAtMillis = now;
+        coopOverlayRowBuilds++;
+        try {
+            feedCoopOverlayRows();
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop could not refresh the co-op panel's rows", ex);
+        }
+    }
+
+    /** How many times {@link #refreshCoopOverlayRows()} really rebuilt the rows; the cache, asserted. */
+    int coopOverlayRowBuilds() {
+        return coopOverlayRowBuilds;
+    }
+
+    /**
+     * The rows themselves: the partner tab (who, where, their fleet, their dialog, their battle) and
+     * the players tab (how many, and one removal row per guest). Every string is data read now —
+     * nothing is cached here, because the caller already throttles.
+     *
+     * <p>Solo: nothing is written. The model's shipped defaults are the honest rows for a session that
+     * does not exist yet, and overwriting them with "no data" would leave a player who opens the panel
+     * before connecting with a list of blanks.
+     */
+    private void feedCoopOverlayRows() {
+        if (!isGameplaySessionActive()) {
+            return;
+        }
+        coop.ui.CoopOverlayModel model = coop.ui.CoopOverlayHud.model();
+        boolean battle = partnerBattleJoinable();
+
+        List<coop.ui.CoopOverlayModel.Row> partner = new java.util.ArrayList<>();
+        coop.ui.CoopPartnerWhere where = partnerWhere();
+        String whereText = where == null
+                ? CoopUiLang.tr("no data", "нет данных")
+                : coop.ui.CoopPartnerWhere.format(where, null);
+        partner.add(new coop.ui.CoopOverlayModel.Row("partner.where",
+                "Напарник: " + whereText, "Partner: " + whereText, where != null, false, ""));
+        partner.add(new coop.ui.CoopOverlayModel.Row("partner.fleet", "Флот напарника",
+                "Partner fleet", isPartnerFleetInfoAvailable(), false, "F9"));
+        partner.add(new coop.ui.CoopOverlayModel.Row("partner.dialog", "Окно диалога напарника",
+                "Partner dialog", isDialogSpectatorRejoinAvailable(), false, "F6"));
+        if (battle) {
+            // The one row that only exists while the partner is fighting: the tab's primary button
+            // becomes the join, because that is the only thing worth pressing at that moment.
+            partner.add(new coop.ui.CoopOverlayModel.Row("battle.join", "Вступить в бой",
+                    "Join battle", true, true, ""));
+        } else {
+            partner.add(new coop.ui.CoopOverlayModel.Row("partner.mark", "Метка напарнику",
+                    "Mark for partner", true, true, "F10"));
+        }
+        model.setRows(coop.ui.CoopOverlayModel.Tab.PARTNER, partner);
+
+        List<coop.ui.CoopOverlayModel.Row> players = new java.util.ArrayList<>();
+        int total = Math.max(1, sessionState.totalPlayerCount());
+        players.add(new coop.ui.CoopOverlayModel.Row("players.roster",
+                "В сессии игроков: " + total, "Players in session: " + total, true, false, ""));
+        if (service.role() == CoopConnectionRole.HOST) {
+            for (coop.session.CoopSessionState.PeerSession guest : sessionState.guests()) {
+                if (players.size() >= coop.ui.CoopOverlayModel.MAX_LIST_ROWS - 1) {
+                    break;
+                }
+                players.add(new coop.ui.CoopOverlayModel.Row(
+                        COOP_OVERLAY_KICK_PREFIX + guest.playerId(),
+                        "Исключить: " + guest.name(), "Kick: " + guest.name(), true, false, "host"));
+            }
+        }
+        model.setRows(coop.ui.CoopOverlayModel.Tab.PLAYERS, players);
+    }
+
+    /**
+     * True when the partner's mirror in this system stands in a battle this player is not part of —
+     * the condition the panel's "join battle" row exists for. One read of the mirrors, no traffic:
+     * the battle id arrived with the fleet snapshot the partner already streams.
+     */
+    private boolean partnerBattleJoinable() {
+        try {
+            SectorAPI sector = Global.getSector();
+            CampaignFleetAPI player = sector == null ? null : sector.getPlayerFleet();
+            if (player == null) {
+                return false;
+            }
+            com.fs.starfarer.api.campaign.BattleAPI mine = player.getBattle();
+            for (String playerId : partnerPlayerIds()) {
+                CampaignFleetAPI mirror = findPartnerMirrorFleet(playerId);
+                if (mirror == null) {
+                    continue;
+                }
+                com.fs.starfarer.api.campaign.BattleAPI theirs = mirror.getBattle();
+                if (theirs != null && theirs != mine) {
+                    return true;
+                }
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            // A mirror that cannot answer for itself simply has no battle to join.
+            return false;
+        }
+        return false;
     }
 
     // ---- R10: the Colonies section --------------------------------------------------------------

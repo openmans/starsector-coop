@@ -106,6 +106,13 @@ public class CoopCampaignInputBlocker implements CampaignInputListener {
             // exactly like the chat and marker keys below.
             return false;
         }
+        if (overlayOwns(event)) {
+            // R13: the co-op panel's own keys and clicks. The panel is non-modal, so a click beside it
+            // is still world input and is still blocked here; only its toggle key and the events it
+            // claims while open are let through. Same priority argument as above: the panel's listener
+            // also sits at Integer.MAX_VALUE, so the blocker declining is a fact, not an ordering bet.
+            return false;
+        }
         if (isLockedControl(event)) {
             return true;
         }
@@ -147,6 +154,24 @@ public class CoopCampaignInputBlocker implements CampaignInputListener {
     private boolean chatWindowOwnsKeyboard() {
         try {
             return coop.ui.CoopChatWindow.ownsKeyboard();
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    /**
+     * True for the input the R13 co-op panel owns: its toggle key always, and — only while the panel
+     * is open — the keys it claims and the clicks that land on it.
+     *
+     * <p>The predicate is {@link coop.ui.CoopOverlayHud#isOverlayInput} itself rather than a copy of
+     * it, for the same reason the ping button's test lives next to the button: the blocker and the
+     * panel's listener must never disagree about which events are the panel's. While the panel is
+     * closed the predicate owns nothing but F4, so a locked-out guest's world clicks stay blocked
+     * rather than becoming a hole in the block.
+     */
+    private boolean overlayOwns(InputEventAPI event) {
+        try {
+            return coop.ui.CoopOverlayHud.isOverlayInput(event);
         } catch (RuntimeException | LinkageError ex) {
             return false;
         }
