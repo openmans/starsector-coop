@@ -4,6 +4,7 @@ import com.fs.starfarer.api.combat.CombatEngineAPI;
 import com.fs.starfarer.api.combat.CombatUIAPI;
 import com.fs.starfarer.api.combat.ShieldAPI;
 import com.fs.starfarer.api.combat.ShipAPI;
+import com.fs.starfarer.api.combat.ShipSystemAPI;
 import com.fs.starfarer.api.combat.ViewportAPI;
 import com.fs.starfarer.api.combat.WeaponGroupAPI;
 import com.fs.starfarer.api.input.InputEventAPI;
@@ -378,9 +379,14 @@ public final class CoopCombatInputCapture {
                 // intent instead of travelling as USE_SYSTEM: two writers on one cloak meant the
                 // level-triggered intent toggled straight back what F had just switched on, and the
                 // cloak flashed every retry window (see CoopPhasePresentation.systemIsPhaseCloak).
-                boolean cloakIsSystem = pilotedShip.getPhaseCloak() != null
-                        && (pilotedShip.getSystem() == null
-                        || pilotedShip.getPhaseCloak() == pilotedShip.getSystem());
+                boolean cloakIsSystem = false;
+                try {
+                    ShipSystemAPI cloak = pilotedShip.getPhaseCloak();
+                    ShipSystemAPI system = pilotedShip.getSystem();
+                    cloakIsSystem = cloak != null && (system == null || cloak == system);
+                } catch (RuntimeException | LinkageError ignored) {
+                    // A hull that cannot answer keeps F as its own USE_SYSTEM.
+                }
                 boolean phaseKeyHeld = cloakIsSystem && safeKeyDown(Keyboard.KEY_F);
                 shieldIntent.setDesired(rmbNow || phaseKeyHeld);
                 if (cloakIsSystem) {
