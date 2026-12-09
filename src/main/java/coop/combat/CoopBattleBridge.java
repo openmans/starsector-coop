@@ -438,7 +438,16 @@ public final class CoopBattleBridge {
         deployRequestsByPlayer = java.util.Map.of();
     }
 
-    /** Forgets which mirror hulls this process has already spawned; a new battle deploys afresh. */
+    /**
+     * Forgets which mirror hulls this process has already spawned; a new battle deploys afresh.
+     *
+     * <p>Deliberately does <em>not</em> clear {@link CoopAuthoritySpawnGate}: that gate is keyed to
+     * the authority's netId table (it is only useful while the engine still streams the hulls it
+     * admitted), and clearing it on a begin edge is exactly the hole 0.5.2 left open - a spurious
+     * begin/end edge reset the deploy latch while the engine still held the fleet, and the next
+     * deploy pass spawned it a second time. The gate is reset by
+     * {@code CoopLiveCombatAuthority.resetState()}, i.e. together with the netIds it describes.
+     */
     public static void resetMirrorDeployLatch() {
         deployGuard.reset();
         reportedDeployRefusals = java.util.Set.of();
@@ -901,6 +910,17 @@ public final class CoopBattleBridge {
     }
 
     /**
+     * {@link #deployPartnerMirrorIfMissing(CombatEngineAPI, String)} on a named path: the per-second
+     * drop-in retry passes {@link CoopAuthoritySpawnGate.Source#HOTDEPLOY}, the invitation's own
+     * begin edge keeps {@code DEPLOY}. Diagnostic only - the one-hull rule is the same either way.
+     */
+    public static int deployPartnerMirrorIfMissing(CombatEngineAPI engine, String playerId,
+                                                   CoopAuthoritySpawnGate.Source source) {
+        return deployPartnerMirrorIfMissing(engine, playerId, CoopAllyDeployFilter.configuredMode(),
+                deployScopeFor(playerId), deployFlagshipHullFor(playerId), source);
+    }
+
+    /**
      * {@link #deployPartnerMirrorIfMissing(CombatEngineAPI, String)} with the deployment mode handed
      * in: {@link CoopAllyDeployFilter.Mode#COMBAT} keeps the partner's civilian hulls (freighters,
      * tankers) in their campaign fleet, {@link CoopAllyDeployFilter.Mode#ALL} deploys the whole
@@ -928,9 +948,27 @@ public final class CoopBattleBridge {
                                             CoopAllyDeployFilter.Mode mode,
                                             CoopAllyDeployFilter.ShipScope scope,
                                             String flagshipHullId) {
+        return deployPartnerMirrorIfMissing(engine, playerId, mode, scope, flagshipHullId,
+                CoopAuthoritySpawnGate.Source.DEPLOY);
+    }
+
+    /**
+     * {@link #deployPartnerMirrorIfMissing(CombatEngineAPI, String, CoopAllyDeployFilter.Mode,
+     * CoopAllyDeployFilter.ShipScope, String)} with the calling path named, so the authority's spawn
+     * audit can tell an invitation's deploy ({@code deploy}) from the once-a-second drop-in retry
+     * ({@code hotdeploy}).
+     */
+    static int deployPartnerMirrorIfMissing(CombatEngineAPI engine, String playerId,
+                                            CoopAllyDeployFilter.Mode mode,
+                                            CoopAllyDeployFilter.ShipScope scope,
+                                            String flagshipHullId,
+                                            CoopAuthoritySpawnGate.Source source) {
         if (engine == null) {
             return 0;
         }
+        CoopAuthoritySpawnGate spawnGate = CoopAuthoritySpawnGate.instance();
+        CoopAuthoritySpawnGate.Source from =
+                source == null ? CoopAuthoritySpawnGate.Source.DEPLOY : source;
         CoopAllyDeployFilter.Mode effectiveMode =
                 mode == null ? CoopAllyDeployFilter.Mode.COMBAT : mode;
         CoopAllyDeployFilter.ShipScope effectiveScope =
@@ -1000,7 +1038,24 @@ public final class CoopBattleBridge {
                 if (member == null) {
                     continue;
                 }
+                // The second, reset-proof latch: has this fleet member already been announced into
+                // this battle by ANY path (an earlier deploy, a vanilla join, a sandbox spawn)? The
+                // deploy guard answers "did *I* spawn it under this owner key"; this gate answers
+                // "is the hull in the fight", which survives `deployGuard.reset()` and a second
+                // owner key. Refusing here is what stops the second copy from being spawned at all.
+                CoopAuthoritySpawnGate.Admission live =
+                        spawnGate.refusalFor(decision.memberId(), 0, decision.hullId(), from);
+                if (live != null) {
+                    if (live.firstReport()) {
+                        CoopLog.info(CoopBattleBridge.class, live.refusalLine()
+                                + " reason=deploy-member-live");
+                    }
+                    // Count it so the once-a-second retry stops asking about a hull the battle has.
+                    deployGuard.noteSpawned(ownerKey, decision);
+                    continue;
+                }
                 float spawnX = (deployed - 2) * 320f;
+                spawnGate.expect(decision.memberId(), from);
                 ShipAPI spawned = fm.spawnFleetMember(member,
                         new org.lwjgl.util.vector.Vector2f(spawnX, spawnY), 90f, 0f);
                 if (spawned != null) {

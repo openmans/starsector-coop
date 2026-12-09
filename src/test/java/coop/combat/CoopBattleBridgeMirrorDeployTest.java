@@ -50,12 +50,14 @@ class CoopBattleBridgeMirrorDeployTest {
     @BeforeEach
     void setUp() {
         CoopBattleBridge.clearPartnerMirrorFleet();
+        CoopAuthoritySpawnGate.instance().reset();
     }
 
     @AfterEach
     void tearDown() {
         Global.setSector(null);
         CoopBattleBridge.clearPartnerMirrorFleet();
+        CoopAuthoritySpawnGate.instance().reset();
     }
 
     @Test
@@ -410,6 +412,55 @@ class CoopBattleBridgeMirrorDeployTest {
         assertEquals(0, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a"),
                 "an unreadable engine plus a rebuilt id is exactly the hole this closes");
         assertEquals(List.of("m-1"), spawnedMemberIds);
+    }
+
+    @Test
+    void aHullTheAuthorityAlreadyStreamsIsNotDeployedAgainAfterTheLatchWasReset() {
+        // The 0.5.2 report: the fleet came back a second time even though the deploy guard knew it.
+        // The guard is reset by every begin/end edge (and keyed per owner), so it forgets a fleet the
+        // engine still holds; the spawn gate is fed by the authority's own discovery and does not.
+        CoopBattleBridge.notePartnerMirrorFleet("guest-a", fleet("guest-a",
+                List.of(memberOfHull("m-1", "hammerhead"), memberOfHull("m-2", "mule"))));
+        reserves.add(memberOfHull("m-1", "hammerhead"));
+        reserves.add(memberOfHull("m-2", "mule"));
+
+        CombatEngineAPI engine = engine();
+
+        assertEquals(2, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a"));
+
+        // What the authority did next: it streamed both hulls, so its gate has them under netIds.
+        CoopAuthoritySpawnGate gate = CoopAuthoritySpawnGate.instance();
+        gate.admit("m-1", 0, "hammerhead", 1, CoopAuthoritySpawnGate.Source.SESSION, false, false);
+        gate.admit("m-2", 0, "mule", 2, CoopAuthoritySpawnGate.Source.SESSION, false, false);
+
+        // A begin/end edge resets the deploy latch, and the engine stops naming its own hulls - the
+        // two conditions that used to spawn the whole mirror again.
+        CoopBattleBridge.resetMirrorDeployLatch();
+        hideSpawnedShips = true;
+
+        assertEquals(0, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a"),
+                "the battle already streams these fleet members: no second copy");
+        assertEquals(List.of("m-1", "m-2"), spawnedMemberIds,
+                "one hull, one ship, one netId - across a latch reset");
+        assertEquals(2, gate.refusedCount(), "and each refusal is booked against the deploy path");
+    }
+
+    @Test
+    void theHotDeployRetryNamesItsOwnPathInTheAudit() {
+        CoopBattleBridge.notePartnerMirrorFleet("guest-a",
+                fleet("guest-a", List.of(memberOfHull("m-1", "hammerhead"))));
+        reserves.add(memberOfHull("m-1", "hammerhead"));
+
+        CombatEngineAPI engine = engine();
+        CoopAuthoritySpawnGate gate = CoopAuthoritySpawnGate.instance();
+        gate.admit("m-1", 0, "hammerhead", 1, CoopAuthoritySpawnGate.Source.SESSION, false, false);
+        CoopBattleBridge.resetMirrorDeployLatch();
+
+        assertEquals(0, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a",
+                CoopAuthoritySpawnGate.Source.HOTDEPLOY));
+        String audit = gate.auditLine();
+        assertTrue(audit.contains("refusedBySource={deploy=0 hotdeploy=1 session=0 resync=0 sandbox=0}"),
+                audit);
     }
 
     @Test

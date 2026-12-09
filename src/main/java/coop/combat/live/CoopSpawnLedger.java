@@ -77,10 +77,26 @@ public final class CoopSpawnLedger {
      * with the parent by design.
      */
     private final Map<String, Integer> netIdByMemberId = new LinkedHashMap<>();
+    /**
+     * NetIds refused because this arena already has their fleet member. Their state samples keep
+     * arriving, and counting those as "hulls I never got a spawn for" used to make the client ask
+     * for a full spawn replay every three seconds — a replay that re-delivers the refused frames,
+     * which are refused again. That loop is 231 duplicate frames and six replays in one battle, and
+     * it never resolves anything: a refused duplicate is a known netId, not a lost frame.
+     */
+    private final Set<Integer> refusedDuplicateNetIds = new LinkedHashSet<>();
 
     private int received;
     private int duplicates;
     private int duplicateHulls;
+    /** Duplicate frames that arrived before this client had a seat (buffer re-applied on upgrade). */
+    private int dupesPreSeat;
+    /** Duplicate frames that arrived inside a spawn-replay window the client itself asked for. */
+    private int dupesResync;
+    /** Duplicate frames that are neither: the same netId delivered again on its own. */
+    private int dupesRedeliver;
+    /** True while this arena has no pilot seat yet: frames are buffered by the session, not applied. */
+    private boolean preSeat;
     private String lastDuplicateHull = "";
     private int created;
     private int failedAttempts;
@@ -107,6 +123,7 @@ public final class CoopSpawnLedger {
         Entry existing = entries.get(spawn.netId());
         if (existing != null) {
             duplicates++;
+            classifyDuplicate(nowMillis);
             if (existing.live || existing.gone) {
                 return Decision.SKIP;
             }
@@ -124,6 +141,7 @@ public final class CoopSpawnLedger {
             Integer already = netIdByMemberId.get(spawn.fleetMemberId());
             if (already != null && already != spawn.netId()) {
                 duplicateHulls++;
+                refusedDuplicateNetIds.add(spawn.netId());
                 lastDuplicateHull = "member=" + spawn.fleetMemberId()
                         + " hull=" + spawn.hullId()
                         + " netIds=" + already + "," + spawn.netId();
@@ -214,8 +232,40 @@ public final class CoopSpawnLedger {
             }
             return;
         }
+        if (refusedDuplicateNetIds.contains(netId)) {
+            // A hull this arena deliberately refused as a second copy of one it already has. Its
+            // samples are expected and prove nothing missing: asking for a replay over them only
+            // re-delivers the same refused frames.
+            return;
+        }
         unknownNetIds.add(netId);
         statesForUnknownShips++;
+    }
+
+    /**
+     * Splits one duplicate frame by where it came from, which is the question a report asks: a
+     * duplicate before the seat is the session buffer being applied, one inside a replay window is
+     * this client's own resync request coming back, and anything else is a frame delivered twice on
+     * its own. See {@link #healthLine()}.
+     */
+    private void classifyDuplicate(long nowMillis) {
+        if (preSeat) {
+            dupesPreSeat++;
+        } else if (replayInFlight(nowMillis)) {
+            dupesResync++;
+        } else {
+            dupesRedeliver++;
+        }
+    }
+
+    /** True while the client's own replay request is still expected to be in flight. */
+    private boolean replayInFlight(long nowMillis) {
+        return replayRequestedOnce && nowMillis < nextReplayAtMillis;
+    }
+
+    /** The arena has a pilot seat now / does not have one yet: it decides the duplicate split. */
+    public void setPreSeat(boolean preSeat) {
+        this.preSeat = preSeat;
     }
 
     /** States accepted for a live puppet, by the owner its spawn frame declared. */
@@ -292,6 +342,21 @@ public final class CoopSpawnLedger {
         return duplicates;
     }
 
+    /** Duplicate frames received before this arena had a seat: the session buffer being re-applied. */
+    public int dupesPreSeat() {
+        return dupesPreSeat;
+    }
+
+    /** Duplicate frames received inside a replay window this client asked for. */
+    public int dupesResync() {
+        return dupesResync;
+    }
+
+    /** Duplicate frames that are neither: the same netId delivered again on its own. */
+    public int dupesRedeliver() {
+        return dupesRedeliver;
+    }
+
     /**
      * Spawn frames refused because this arena already has that fleet member under another netId.
      * Non-zero means the authority announced a hull twice — a duplicate deployment — and every one
@@ -347,9 +412,14 @@ public final class CoopSpawnLedger {
         entries.clear();
         unknownNetIds.clear();
         netIdByMemberId.clear();
+        refusedDuplicateNetIds.clear();
         received = 0;
         duplicates = 0;
         duplicateHulls = 0;
+        dupesPreSeat = 0;
+        dupesResync = 0;
+        dupesRedeliver = 0;
+        preSeat = false;
         lastDuplicateHull = "";
         created = 0;
         failedAttempts = 0;
@@ -372,6 +442,11 @@ public final class CoopSpawnLedger {
                 + " duplicates=" + duplicates + " duplicateHulls=" + duplicateHulls
                 + " failed=" + failedAttempts
                 + " gone=" + total(goneByOwner) + " replays=" + replaysRequested
+                + " unique=" + received
+                + " dupesPreSeat=" + dupesPreSeat
+                + " dupesResync=" + dupesResync
+                + " dupesRedeliver=" + dupesRedeliver
+                + " refusedDuplicates=" + refusedDuplicateNetIds.size()
                 + " byOwner=" + ownerLine(receivedByOwner, createdByOwner, goneByOwner)
                 + "; states byOwner=" + ownerLine(statesByOwner)
                 + " unknownShips=" + unknownNetIds.size()

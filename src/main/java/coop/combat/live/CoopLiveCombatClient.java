@@ -297,6 +297,9 @@ public final class CoopLiveCombatClient {
             // 1. Spawn any newly arrived ships/fighters/modules, and retry the ones the engine refused.
             //    R9.1: the whole batch is drained first and ordered parents-before-modules, so a module
             //    frame can bind to the station the same frame created instead of waiting for the next.
+            //    The ledger is told whether this arena has a seat yet: without a seat the session
+            //    buffers frames, so a duplicate here is the buffer being applied, not a redelivery.
+            spawns.setPreSeat(session.pilotedShipNetId() <= 0);
             List<ShipSpawn> arrived = new ArrayList<>();
             ShipSpawn sp;
             while ((sp = session.pollSpawn()) != null) {

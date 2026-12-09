@@ -15648,7 +15648,8 @@ public class CoopNetPump implements EveryFrameScript {
             nextMirrorDeployAtMillis = nowMillis + MIRROR_DEPLOY_RETRY_MILLIS;
             int spawned = 0;
             for (String owner : owners) {
-                spawned += coop.combat.CoopBattleBridge.deployPartnerMirrorIfMissing(engine, owner);
+                spawned += coop.combat.CoopBattleBridge.deployPartnerMirrorIfMissing(engine, owner,
+                        coop.combat.CoopAuthoritySpawnGate.Source.HOTDEPLOY);
             }
             return spawned;
         } catch (RuntimeException | LinkageError ex) {
