@@ -1,5 +1,41 @@
 # Changelog
 
+## Не выпущено — арена живого боя больше не становится вторым боем
+
+**Вступая в бой всеми кораблями, игрок мог «вызвать весь флот ещё раз».** Клиентская арена живого
+боя — это настоящий кампанийный бой (`createEmptyFleet` + `ui.startBattle`), и от кампанийной половины
+бриджа её удерживал только флаг сессии `isClientArenaActive()`. Сессия закрывается раньше, чем движок
+выходит из боя (входящий `BATTLE_END` приходит в бою, обрыв связи, таймаут арены), и оставшиеся кадры
+арены проходили `isCampaignBattle()`, после чего бридж объявлял локальный бой игрока: второй
+`BATTLE_BEGIN` того же сражения с новым battleId, `BATTLE_STATUS ships=5`, `BATTLE_END outcome=UNKNOWN`
+через полсекунды и `battle result ... destroyed=1 survivors=0` по dummy-флоту арены
+(`enemy=Пираты Opposing`, `npcFleetIds=378d4`). Пока фантом жил, флот игрока числился «в бою» дважды.
+
+**Классификация кадра больше не зависит от сессии.** `CoopArenaMarker` теперь ставит тег
+`$coopArenaFleet` на оба временных флота арены (живой бой, PvP-дуэль, песочница), а бридж читает его из
+`CombatEngineAPI.getContext()` — то есть из самого движка, который переживает сессию. Решение вынесено
+в чистую функцию `CoopArenaGuard.shouldAnnounceLocalBattle(arenaTagged, arenaNamed, localBattleActive,
+campaignBattle)` с таблицей: арена-по-тегу и арена-по имени (`Opposing`/`Co-op Live` как fallback на
+случай отказа памяти), настоящий бой с двумя живыми флотами, кадр после закрытия сессии, повторный
+кадр уже объявленного боя, PvP. Арена выигрывает у «уже объявлено»: её кадры не кормят и поток
+статуса идущего боя. Настоящий кампанийный бой объявляется как раньше — регрессия закрыта тестом на
+ровно один `BATTLE_BEGIN` за два кадра.
+
+**Регрессия, которую это же и лечит:** `endLocalBattle()` звал `clearPartnerMirrorFleet()`, поэтому
+фантомный бой пересоздавал зеркало партнёра посреди кампании (`roster refreshed to 6 of 6`). Фантома
+нет — нет и пересоздания.
+
+**Логи одним grep:** `Coop combat frame: localBattleActive=... arenaGuard=... arenaTag=...
+inCampaign=... inCampaignSim=... isSim=... ctxOther=... battle=... -> BEGIN/IGNORED` (на ребре решения,
+потом раз в 5 с, а не 60 раз в секунду), `Coop live combat arena tagged fleets allies=... enemies=...
+battle=...` (и то же для PvP/sandbox), `Coop live combat: client arena session closed while the engine
+battle was still up (role->NONE); remaining arena frames must not be classified as a campaign battle
+battleId=... reason=...`, плюс `fromArena= ctxOtherFleetId= engineIsInCampaign=` в `Coop BATTLE_BEGIN
+sent` и `fromArena=` в `Coop BATTLE_END sent`.
+
+Тесты: 6169, 0 падений, 1 пропуск (+17 новых: `CoopArenaGuardTest` 9, `CoopArenaMarkerTest` +5,
+`CoopBattleBridgeTest` +3).
+
 ## Не выпущено — phase-корабли и time flow в живом бою
 
 **Фазовый корпус на клиенте останавливал снаряды.** Предсказание попадания
