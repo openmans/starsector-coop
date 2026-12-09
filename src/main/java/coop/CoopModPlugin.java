@@ -40,6 +40,7 @@ import coop.stats.CoopSessionStats;
 import coop.stats.CoopSessionStatsStore;
 import coop.ui.CoopCampaignNotice;
 import coop.ui.CoopLinkHud;
+import coop.ui.CoopOverlayHud;
 import coop.ui.CoopSessionIntel;
 import coop.config.CoopOptionsPolicy;
 import coop.ui.CoopOptionsPage;
@@ -488,6 +489,11 @@ public class CoopModPlugin extends BaseModPlugin {
         // Phase 20.6 milestone 0: the always-on link status line. Cosmetic and self-disabling, so it
         // goes in right after the pump it reads from and before anything that could fail on its own.
         CoopLinkHud.install(Global.getSector(), pump);
+        // R13: the translucent co-op panel (F4) — the same listener slot the link HUD uses, over a
+        // world that keeps ticking. Registered after the pump because its actions are the pump's
+        // existing mechanics; with no pump there is nothing to switch on, so it is installed only
+        // here rather than on the title screen.
+        CoopOverlayHud.install(Global.getSector(), pump::onCoopOverlayAction);
         // Phase 20.6: the "Coop Session" intel page. Registered after the pump because the pump's
         // constructor installs the feed the page reads. Transient since Phase 21: removed before
         // every save and recreated here and after one, so no instance of it ever reaches XStream and
