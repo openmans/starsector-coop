@@ -402,6 +402,22 @@ public final class CoopMessages {
          */
         ALLY_JOIN_RESULT,
         /**
+         * R12: mid-battle reinforcement, either direction. Body {@code R1|state|reason|member|hull|
+         * battle} — see {@link coop.combat.CoopReinforcement}. A guest that joined with one hull
+         * sends {@code state=requested} naming a fleet member of its own mirror; the authority
+         * answers {@code granted} / {@code refused} / {@code already-present} for that member. One
+         * type for the whole exchange because the verdict has no meaning without the request it
+         * answers.
+         *
+         * <p><b>Reliable and one-shot, and it survives the drop edge.</b> A press is a player's
+         * decision that nothing re-derives: a lost request is a key that did nothing, and a lost
+         * grant is a hull the player paid for but never saw. A retransmit after a reconnect still
+         * names a hull that exists in the campaign fleet, so the authority answers it again - a
+         * battle that ended in the gap is refused with {@code no-battle}, which the client's feed
+         * says out loud. A duplicate request is absorbed by the authority's per-battle grant latch.
+         */
+        COMBAT_REINFORCE,
+        /**
          * R5: the PvP duel invitation, both directions. Body {@code PVP1|<kind>|...} - see
          * {@link coop.pvp.CoopPvpInvite}: an {@code O}ffer from the host, an {@code A}ccept or
          * {@code D}ecline from the guest, or a {@code C}ancel. One type for the whole exchange
@@ -610,7 +626,10 @@ public final class CoopMessages {
                   CONTACT_MISSION,
                   // R8.8: one press, one request. Nothing re-derives "the player asked the host to
                   // re-send its colonies", and a lost request leaves the button looking broken.
-                  CANONICAL_REQUEST -> true;
+                  CANONICAL_REQUEST,
+                  // R12: one press, one request. A lost reinforcement is a key that did nothing and
+                  // a hull that never joined; the authority's grant latch absorbs a replay.
+                  COMBAT_REINFORCE -> true;
              case LOBBY_HELLO, LOBBY_CHALLENGE, LOBBY_ACCEPT, LOBBY_REJECT, LOBBY_STATUS,
                   HANDSHAKE_MANIFEST, HANDSHAKE_RESULT,
                   SEED_LOCK_REQUEST, SEED_LOCK_ACK, SEED_LOCK_REJECT,
@@ -3382,6 +3401,14 @@ public final class CoopMessages {
      */
     public static Message allyJoinResult(String sessionId, long seq, long sentAtMillis, String body) {
         return bodyMessage(Type.ALLY_JOIN_RESULT, sessionId, seq, sentAtMillis, body);
+    }
+
+    /**
+     * R12: one {@code R1|state|reason|member|hull|battle} reinforcement frame, either direction.
+     * See {@link coop.combat.CoopReinforcement}.
+     */
+    public static Message combatReinforce(String sessionId, long seq, long sentAtMillis, String body) {
+        return bodyMessage(Type.COMBAT_REINFORCE, sessionId, seq, sentAtMillis, body);
     }
 
     /** R5: one {@code PVP1|...} invitation frame, in either direction. */

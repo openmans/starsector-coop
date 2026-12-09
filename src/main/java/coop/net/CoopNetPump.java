@@ -6456,6 +6456,10 @@ public class CoopNetPump implements EveryFrameScript {
                  // resume rebroadcasts anyway; honouring it costs one duplicate send, and a reliable
                  // one-shot may not be dropped at the edge.
                  CANONICAL_REQUEST,
+                 // R12: the hull a reinforcement names exists in the campaign fleet before and
+                 // after the drop. The authority answers again; a battle that ended in the gap is
+                 // refused no-battle, which the client's feed says out loud.
+                 COMBAT_REINFORCE,
                  // 0.1.1, and the one member of isConnectionScopedControl that survives: a pre-drop
                  // ack is the partner saying it applied those seqs, which stays true after the drop.
                  // Honouring it is what stops the resume replaying messages that already landed.
@@ -6910,6 +6914,10 @@ public class CoopNetPump implements EveryFrameScript {
                 if (wrapped != null && !wrapped.isEmpty()) {
                     ingestStateDatagram(wrapped);
                 }
+            } else if (type == CoopMessages.Type.COMBAT_REINFORCE) {
+                // R12: a guest's reinforcement request (and the authority's verdict) belongs to the
+                // running arena, not to the campaign pump, which is stopped while the battle lasts.
+                handleCombatReinforce(msg);
             } else if (isLiveCombatMessageType(type)) {
                 handleLiveCombatMessage(msg);
             } else if (type == CoopMessages.Type.SANDBOX_OP
@@ -7381,6 +7389,7 @@ public class CoopNetPump implements EveryFrameScript {
             case ALLY_JOIN_OFFER -> handleAllyJoinOffer(message);
             case ALLY_JOIN_REPLY -> handleAllyJoinReply(message);
             case ALLY_JOIN_RESULT -> handleAllyJoinResult(message);
+            case COMBAT_REINFORCE -> handleCombatReinforce(message);
             case PVP_INVITE -> handlePvpInvite(message);
             case SANDBOX_INVITE -> handleSandboxInvite(message);
             case SANDBOX_OP -> handleSandboxOp(message);
@@ -13387,6 +13396,134 @@ public class CoopNetPump implements EveryFrameScript {
     // ---- R5: PvP training arena --------------------------------------------------------------
 
     /**
+     * R12: one mid-battle reinforcement frame, in either direction.
+     *
+     * <p>A {@code requested} frame is a guest asking the authority to put one more hull of its
+     * mirror into the running battle: the authority validates that the sender is a client of this
+     * battle and that the body names this battle, then hands the decision to
+     * {@link coop.combat.CoopBattleBridge#reinforcePartnerMirrorMember} (roster, latch, spawn gate)
+     * and sends the verdict back. Any other state is the authority's verdict for this client: it is
+     * logged, shown in the feed, and handed to the arena client so its in-flight latch is released.
+     *
+     * <p>The line both sides print is {@link coop.combat.CoopReinforcement#diagnosticLine} - the
+     * fixed {@code Coop reinforcement: client requests member=… hull=… battle=… state=…
+     * reason=…} shape the report greps. Package-private so the tests can drive it directly.
+     */
+    void handleCombatReinforce(CoopMessages.Message message) {
+        if (droppedBeforeTheSession(message.type())) {
+            return;
+        }
+        try {
+            coop.combat.CoopReinforcement.Request request =
+                    coop.combat.CoopReinforcement.Request.decode(CoopMessages.parseBody(message));
+            if (request == null) {
+                return;
+            }
+            liveCombatSession.noteRx(message.type().name());
+            if (request.state() != coop.combat.CoopReinforcement.State.REQUESTED) {
+                // The authority's verdict for this client: both the log line and the player's feed
+                // must carry it, and the arena releases the in-flight latch so the next press works.
+                CoopLog.info(CoopNetPump.class, coop.combat.CoopReinforcement.diagnosticLine(
+                        request.memberId(), request.hullId(), request.battleId(),
+                        request.state(), request.reason()));
+                postReinforcementFeed(request.state(), request.memberId(), request.hullId(),
+                        request.reason().logName());
+                if (liveCombatClient != null) {
+                    liveCombatClient.noteReinforcementVerdict(request);
+                }
+                return;
+            }
+            if (liveCombatSession.role()
+                    != coop.combat.live.CoopLiveCombatSession.Role.AUTHORITY) {
+                // A client that receives a request has nothing to answer: it is not this battle's
+                // authority. Say it once in the log rather than leaving a silent no-op.
+                CoopLog.info(CoopNetPump.class, coop.combat.CoopReinforcement.diagnosticLine(
+                        request.memberId(), request.hullId(), request.battleId(),
+                        coop.combat.CoopReinforcement.State.REFUSED,
+                        coop.combat.CoopReinforcement.Reason.NOT_A_CLIENT));
+                return;
+            }
+            String battleId = liveCombatSession.battleId();
+            String requester = reinforcementRequester(message);
+            coop.combat.CoopReinforcement.Result result;
+            com.fs.starfarer.api.combat.CombatEngineAPI engine = null;
+            try {
+                engine = com.fs.starfarer.api.Global.getCombatEngine();
+            } catch (RuntimeException | LinkageError ignored) {
+                // no engine, no battle
+            }
+            if (engine == null || battleId == null || battleId.isBlank()
+                    || !battleId.equals(request.battleId())) {
+                result = coop.combat.CoopReinforcement.Result.refused(
+                        coop.combat.CoopReinforcement.Reason.NO_BATTLE,
+                        request.memberId(), request.hullId());
+            } else if (requester.isEmpty()) {
+                result = coop.combat.CoopReinforcement.Result.refused(
+                        coop.combat.CoopReinforcement.Reason.NOT_A_CLIENT,
+                        request.memberId(), request.hullId());
+            } else {
+                result = coop.combat.CoopBattleBridge.reinforcePartnerMirrorMember(
+                        engine, battleId, requester, request.memberId(), request.hullId());
+            }
+            CoopLog.info(CoopNetPump.class, coop.combat.CoopReinforcement.diagnosticLine(
+                    result.memberId(), result.hullId(), battleId, result.state(), result.reason()));
+            postReinforcementFeed(result.state(), result.memberId(), result.hullId(),
+                    result.reason().logName());
+            liveCombatTransport().sendTcp(message.senderId(),
+                    CoopMessages.Type.COMBAT_REINFORCE,
+                    result.toRequest(battleId).encode());
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Failed to handle COMBAT_REINFORCE", ex);
+        }
+    }
+
+    /**
+     * Which player a reinforcement request is for. The sender token is the identity when it is a
+     * client this battle knows; the 1:1 path (one client, or the pre-R5 partner id) falls back to
+     * that single id, and a multi-client battle refuses a sender it cannot place rather than
+     * handing one guest's hull to another's mirror.
+     */
+    private String reinforcementRequester(CoopMessages.Message message) {
+        java.util.Set<String> clients = liveCombatSession.clients();
+        String sender = message.senderId() == null ? "" : message.senderId().trim();
+        if (!sender.isEmpty() && clients.contains(sender)) {
+            return sender;
+        }
+        String partner = liveCombatSession.partnerPlayerId();
+        if (clients.size() <= 1 && partner != null && !partner.isBlank()) {
+            return partner.trim();
+        }
+        if (clients.size() == 1) {
+            return clients.iterator().next().trim();
+        }
+        return "";
+    }
+
+    /** One feed line per reinforcement verdict, in both languages, on both sides. */
+    private void postReinforcementFeed(coop.combat.CoopReinforcement.State state,
+                                       String memberId, String hullId, String reason) {
+        String hull = hullId == null || hullId.isBlank() ? "hull" : hullId;
+        switch (state) {
+            case GRANTED -> coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                            "Co-op: reinforcement in — " + hull + " joined the battle.",
+                            "Кооп: подкрепление пришло — " + hull + " в бою."),
+                    FEED_GOOD_COLOR, coop.ui.CoopFeed.Severity.IMPORTANT);
+            case ALREADY_PRESENT -> coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                            "Co-op: reinforcement: " + hull + " is already in the battle.",
+                            "Кооп: подкрепление: " + hull + " уже в бою."),
+                    null, coop.ui.CoopFeed.Severity.INFO);
+            case REFUSED -> coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
+                            "Co-op: reinforcement refused (" + hull + "): " + reason + ".",
+                            "Кооп: подкрепление отклонено (" + hull + "): " + reason + "."),
+                    FEED_WARN_COLOR, coop.ui.CoopFeed.Severity.IMPORTANT);
+            default -> {
+                // REQUESTED is logged by the arena client; the feed has nothing to add.
+            }
+        }
+    }
+
+
+    /**
      * Host side: whether the Intel page should offer a duel right now. A live gameplay session, a
      * connected host, exactly one guest (a duel is two players by definition) and no battle on either
      * side. Derived every frame rather than cached, so the button cannot outlive the state it needs.
@@ -17910,7 +18047,7 @@ public class CoopNetPump implements EveryFrameScript {
         return switch (type) {
             case COMBAT_INIT, COMBAT_SPAWN, COMBAT_STATE, COMBAT_INPUT, COMBAT_ARMOR_DELTA,
                  COMBAT_PROJ_SPAWN, COMBAT_PROJ_HIT, COMBAT_MISSILE_STATE, COMBAT_BEAMS,
-                 COMBAT_EVENT -> true;
+                 COMBAT_EVENT, COMBAT_REINFORCE -> true;
             default -> false;
         };
     }
@@ -18092,6 +18229,7 @@ public class CoopNetPump implements EveryFrameScript {
             case COMBAT_MISSILE_STATE -> CoopMessages.combatMissileState(sid, seq, now, body);
             case COMBAT_BEAMS -> CoopMessages.combatBeams(sid, seq, now, body);
             case COMBAT_EVENT -> CoopMessages.combatEvent(sid, seq, now, body);
+            case COMBAT_REINFORCE -> CoopMessages.combatReinforce(sid, seq, now, body);
             default -> null;
         };
     }
