@@ -6397,6 +6397,9 @@ public class CoopNetPump implements EveryFrameScript {
         return switch (type) {
             // Campaign deltas and events: the world moved, and it stays moved.
             case WORLD_DELTA, MARKET_OPEN, MARKET_SNAPSHOT, MARKET_TXN,
+                 // R13: a verdict on a transaction that already happened is as true after the drop
+                 // as before it, and dropping one leaves the guest holding goods nobody sold it.
+                 MARKET_TXN_RESULT,
                  RAID_RESULT, SHIP_LOST,
                  COLONY_FOUNDED, COLONY_ABANDONED, COLONY_MGMT, COLONY_INCOME, EXPEDITION_WARNING,
                  BOUNTY_SET,
@@ -7457,6 +7460,7 @@ public class CoopNetPump implements EveryFrameScript {
                     ingestStateDatagram(CoopMessages.parseStateDatagram(message));
                 }
             }
+            case MARKET_TXN_RESULT -> handleMarketTxnResult(message);
             default -> {
                 // Session-scoped campaign traffic (snapshots, deltas) must not touch the engine or
                 // the world ledger unless the full lobby/handshake/seed-lock pipeline has run on
@@ -7473,6 +7477,26 @@ public class CoopNetPump implements EveryFrameScript {
                 campaignReplicator.handle(message);
             }
         }
+    }
+
+    /**
+     * R13: the host's verdict on one guest market transaction (see
+     * {@link CoopMessages.Type#MARKET_TXN_RESULT}).
+     *
+     * <p>Named here rather than left to the campaign default branch so the gameplay-session gate is
+     * explicit: a refusal makes the guest undo a purchase against its own cargo and wallet, and
+     * pre-session traffic must never reach that.
+     */
+    private void handleMarketTxnResult(CoopMessages.Message message) {
+        if (!isGameplaySessionActive()) {
+            if (!preSessionCampaignDropWarned) {
+                preSessionCampaignDropWarned = true;
+                CoopLog.warn(CoopNetPump.class,
+                        "Coop ignoring pre-session campaign message type=" + message.type());
+            }
+            return;
+        }
+        campaignReplicator.handle(message);
     }
 
     private void maybeSendLobbyHello() {

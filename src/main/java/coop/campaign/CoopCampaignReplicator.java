@@ -288,6 +288,44 @@ public final class CoopCampaignReplicator
     /** How many {@code (senderId, seq)} pairs the duplicate-transaction ledger remembers. */
     private static final int MARKET_TXN_LEDGER_MAX = 512;
 
+    /**
+     * Guest, R13: the purchase lines this engine has already applied to its <em>own</em> cargo and
+     * wallet and is still waiting for the host's verdict on, keyed by {@code txnId}.
+     *
+     * <p>With the market screen no longer pausing the world, the guest's engine has charged the
+     * player and handed over the goods before the host has ruled on the line. A refusal therefore
+     * has to be undone locally, and this journal is what says what to undo: the shelf (market,
+     * submarket), the listing, the signed quantity, and the credits the line moved. The entry is
+     * removed when the verdict arrives, which is also what makes a repeated verdict for the same
+     * {@code txnId} a no-op rather than a second refund.
+     *
+     * <p>Bounded to {@link #MARKET_TXN_JOURNAL_MAX} in insertion order. A peer that is old (never
+     * answers) or a verdict lost to a socket that died would otherwise pin one entry per trade for
+     * the length of the campaign; the cost of eviction is one un-refundable purchase, which is the
+     * pre-R13 behaviour anyway.
+     */
+    private final Map<String, PendingMarketTxn> pendingMarketTxns = new LinkedHashMap<>();
+
+    /** How many un-answered guest purchase lines the rollback journal remembers. */
+    static final int MARKET_TXN_JOURNAL_MAX = 256;
+
+    /**
+     * One guest line awaiting a verdict, in the local ids its sender used.
+     *
+     * @param credits what this line did to the player's wallet: <b>negative</b> when the player paid
+     *                (a buy), positive when the player was paid (a sale). Rollback is
+     *                {@code credits.add(-credits)}.
+     */
+    private record PendingMarketTxn(String txnId, String marketId, String submarketId,
+                                    CoopMarketSync.ItemKind kind, String itemId, int qty,
+                                    long credits, String detail) {
+        @Override
+        public String toString() {
+            return kind + ":" + itemId + " qty=" + qty + " credits=" + credits
+                    + " market=" + marketId + " submarket=" + submarketId;
+        }
+    }
+
     private final CoopStorageUnlockSync storageUnlockSync =
             new CoopStorageUnlockSync(CoopStorageUnlockSync.liveEngine());
     private final CoopCommissionSync commissionSync =
@@ -749,6 +787,9 @@ public final class CoopCampaignReplicator
         // next session; keeping the ledger would only pin memory (seqs restart with the service).
         marketOpenRequestedFor = null;
         appliedMarketTxns.clear();
+        // R13: one verdict can no longer arrive for a line sent last session, so the rollback
+        // journal is session-scoped like the ledger above.
+        pendingMarketTxns.clear();
         // Same rule as tickMarketSyncGate: put the trade options back before forgetting the gate,
         // or a teardown mid-dock leaves them greyed out with nothing left to re-enable them.
         if (marketSyncGate.pendingMarketId() != null) {
@@ -793,6 +834,7 @@ public final class CoopCampaignReplicator
             case MARKET_OPEN -> handleMarketOpen(message);
             case MARKET_SNAPSHOT -> applyMarketSnapshot(message);
             case MARKET_TXN -> handleMarketTxn(message);
+            case MARKET_TXN_RESULT -> handleMarketTxnResult(message);
             case WORLD_DELTA -> handleWorldDelta(message);
             case RAID_RESULT -> handleRaidResult(message);
             case COLONY_FOUNDED, COLONY_ABANDONED -> handleColonyLifecycle(message);
@@ -2363,10 +2405,27 @@ public final class CoopCampaignReplicator
             // Bought: item leaves the market (+qty removed from stock). Sold: it returns (-qty).
             // Storage reads the same two directions: taking a ship out of the locker is "bought"
             // (by member id), leaving one there is "sold" (with its full CoopShipDetail).
-            reportCargoDeltas(marketId, submarketId, transaction.getBought(), +1);
-            reportCargoDeltas(marketId, submarketId, transaction.getSold(), -1);
-            reportShipDeltas(marketId, submarketId, transaction.getShipsBought(), +1);
-            reportShipDeltas(marketId, submarketId, transaction.getShipsSold(), -1);
+            //
+            // R13: the price each reported line moved at, for the rollback. The transaction carries
+            // one net credit figure for the whole trade, so it is spread over the units of the
+            // side that figure belongs to: a pure buy divides over what was bought, a pure sell
+            // over what was sold, and a mixed trade divides its net over the dominant side. That is
+            // exact for every single-sided transaction (the trade screen confirms one direction at a
+            // time in the ordinary case) and is what the refund is sized from; the authority's own
+            // price rides back on the verdict.
+            float creditValue = transaction.getCreditValue();
+            int boughtUnits = reportedUnits(transaction.getBought())
+                    + (transaction.getShipsBought() == null ? 0 : transaction.getShipsBought().size());
+            int soldUnits = reportedUnits(transaction.getSold())
+                    + (transaction.getShipsSold() == null ? 0 : transaction.getShipsSold().size());
+            float boughtUnitPrice = boughtUnits > 0 && creditValue < 0f
+                    ? -creditValue / boughtUnits : 0f;
+            float soldUnitPrice = soldUnits > 0 && creditValue > 0f
+                    ? creditValue / soldUnits : 0f;
+            reportCargoDeltas(marketId, submarketId, transaction.getBought(), +1, boughtUnitPrice);
+            reportCargoDeltas(marketId, submarketId, transaction.getSold(), -1, soldUnitPrice);
+            reportShipDeltas(marketId, submarketId, transaction.getShipsBought(), +1, boughtUnitPrice);
+            reportShipDeltas(marketId, submarketId, transaction.getShipsSold(), -1, soldUnitPrice);
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopCampaignReplicator.class, "Failed to report market transaction", ex);
         }
@@ -2388,6 +2447,17 @@ public final class CoopCampaignReplicator
 
     /** Report commodity/weapon/fighter deltas from one side of a transaction (sign +1 bought, -1 sold). */
     private void reportCargoDeltas(String marketId, String submarketId, CargoAPI cargo, int sign) {
+        reportCargoDeltas(marketId, submarketId, cargo, sign, 0f);
+    }
+
+    /**
+     * As above, with the price each line moved at on this engine (R13).
+     *
+     * @param unitPrice only used to size the guest's rollback refund; the wire still carries
+     *                  {@code 0f} and the host answers with the price its own shelf applied.
+     */
+    private void reportCargoDeltas(String marketId, String submarketId, CargoAPI cargo, int sign,
+                                   float unitPrice) {
         if (cargo == null) {
             return;
         }
@@ -2398,9 +2468,23 @@ public final class CoopCampaignReplicator
             }
             int qty = Math.round(stack.getSize()) * sign;
             if (qty != 0) {
-                sendMarketTxn(marketId, submarketId, ref.kind(), ref.id(), qty);
+                sendMarketTxn(marketId, submarketId, ref.kind(), ref.id(), qty, "", unitPrice);
             }
         }
+    }
+
+    /** How many units of a transaction side this build actually reports (unclassified stacks are skipped). */
+    private int reportedUnits(CargoAPI cargo) {
+        if (cargo == null) {
+            return 0;
+        }
+        int units = 0;
+        for (CargoStackAPI stack : cargo.getStacksCopy()) {
+            if (classify(stack) != null) {
+                units += Math.abs(Math.round(stack.getSize()));
+            }
+        }
+        return units;
     }
 
     /**
@@ -2417,6 +2501,13 @@ public final class CoopCampaignReplicator
      */
     private void reportShipDeltas(String marketId, String submarketId,
                                   List<PlayerMarketTransaction.ShipSaleInfo> ships, int sign) {
+        reportShipDeltas(marketId, submarketId, ships, sign, 0f);
+    }
+
+    /** As {@link #reportShipDeltas(String, String, List, int)}, with the R13 rollback price. */
+    private void reportShipDeltas(String marketId, String submarketId,
+                                  List<PlayerMarketTransaction.ShipSaleInfo> ships, int sign,
+                                  float unitPrice) {
         if (ships == null) {
             return;
         }
@@ -2427,7 +2518,7 @@ public final class CoopCampaignReplicator
                 continue;
             }
             sendMarketTxn(marketId, submarketId, CoopMarketSync.ItemKind.SHIP, detail.memberId(), sign,
-                    sign < 0 ? detail.encode() : "");
+                    sign < 0 ? detail.encode() : "", unitPrice);
         }
     }
 
@@ -2453,23 +2544,77 @@ public final class CoopCampaignReplicator
         sendMarketTxn(marketId, submarketId, kind, itemId, qty, "");
     }
 
+    private void sendMarketTxn(String marketId, String submarketId, CoopMarketSync.ItemKind kind,
+                               String itemId, int qty, String detail) {
+        sendMarketTxn(marketId, submarketId, kind, itemId, qty, detail, 0f);
+    }
+
     /**
      * The one place a {@code MARKET_TXN} is put on the wire, and therefore the one place the local
      * market id is translated to the host's (Phase 32 addition A). Every caller passes the id its own
      * engine knows the market by; identity for everything but a mirrored hidden base.
+     *
+     * <p><b>R13.</b> A guest line carries a fresh {@code txnId} and is journalled against it, so the
+     * host's {@code MARKET_TXN_RESULT} can be matched back to exactly this purchase when the guest
+     * has to undo it. The host's own lines are not journalled and carry no id: its engine is the
+     * authority and nobody answers it.
+     *
+     * @param unitPrice the price this line moved at <em>on this engine</em>, used only to size the
+     *                  rollback's credit refund. The wire keeps sending {@code 0f} — the host prices
+     *                  off its own shelf and its verdict carries the number it actually applied.
      */
     private void sendMarketTxn(String marketId, String submarketId, CoopMarketSync.ItemKind kind,
-                               String itemId, int qty, String detail) {
+                               String itemId, int qty, String detail, float unitPrice) {
         if (holdUntilBasePaired(marketId)) {
             holdMarketTxn(new HeldMarketTxn(marketId, submarketId, kind, itemId, qty, detail));
             return;
         }
         String wireMarketId = marketIds.toWire(marketId);
-        send(CoopMessages.marketTxn(session.sessionId(), service.nextSeq(), now(),
-                wireMarketId, submarketId, kind.name(), itemId, qty, 0f, session.localPlayerId(), detail));
+        long seq = service.nextSeq();
+        String txnId = isGuest() ? mintMarketTxnId(seq) : CoopMessages.TXN_ID_NONE;
+        send(CoopMessages.marketTxn(session.sessionId(), seq, now(),
+                wireMarketId, submarketId, kind.name(), itemId, qty, 0f, session.localPlayerId(), detail,
+                txnId));
+        if (!txnId.isEmpty()) {
+            journalPendingMarketTxn(txnId, marketId, submarketId, kind, itemId, qty, detail, unitPrice);
+        }
         CoopLog.info(CoopCampaignReplicator.class, "Coop MARKET_TXN sent market=" + wireMarketId
                 + localSuffix(marketId, wireMarketId)
-                + " submarket=" + submarketId + " " + kind + ":" + itemId + " qty=" + qty);
+                + " submarket=" + submarketId + " " + kind + ":" + itemId + " qty=" + qty
+                + (txnId.isEmpty() ? "" : " txn=" + txnId));
+    }
+
+    /**
+     * The id a verdict is correlated by: this player's id plus the line's own sequence number.
+     *
+     * <p>Both halves matter. The sequence alone would collide with the <em>peer's</em> numbering (the
+     * same counter runs in both directions and the journal is per engine, but a verdict names one
+     * line and must never match a different one), and the player id alone would not distinguish two
+     * lines. Prefixing with the player id also makes a replayed {@code MARKET_TXN_RESULT} from a
+     * previous session obviously foreign.
+     */
+    private String mintMarketTxnId(long seq) {
+        return session.localPlayerId() + "#" + seq;
+    }
+
+    /**
+     * Remembers one already-applied guest line for a possible rollback (R13). Idempotent on
+     * {@code txnId}, so a re-send under the same id replaces rather than duplicates.
+     */
+    private void journalPendingMarketTxn(String txnId, String marketId, String submarketId,
+                                         CoopMarketSync.ItemKind kind, String itemId, int qty,
+                                         String detail, float unitPrice) {
+        long credits = unitPrice == 0f ? 0L : -Math.round((double) qty * unitPrice);
+        pendingMarketTxns.put(txnId, new PendingMarketTxn(txnId, marketId, submarketId, kind, itemId,
+                qty, credits, detail));
+        while (pendingMarketTxns.size() > MARKET_TXN_JOURNAL_MAX) {
+            Iterator<String> oldest = pendingMarketTxns.keySet().iterator();
+            String evicted = oldest.next();
+            oldest.remove();
+            CoopLog.warn(CoopCampaignReplicator.class, "Coop MARKET_TXN verdict journal is full ("
+                    + MARKET_TXN_JOURNAL_MAX + "); dropping the oldest un-answered line txn=" + evicted
+                    + ", which can no longer be rolled back");
+        }
     }
 
     /**
@@ -2634,6 +2779,220 @@ public final class CoopCampaignReplicator
     }
 
     /**
+     * Guest, R13: the host's verdict on one of this engine's own transaction lines.
+     *
+     * <p>{@code accepted} keeps the purchase (and takes the authority's price/remainder into the
+     * local model); a refusal undoes the local half exactly, and says so in the feed with one line.
+     * Idempotent by construction: the journal entry is removed as it is claimed, so a repeated
+     * verdict finds nothing to undo and is logged rather than refunded twice.
+     */
+    private void handleMarketTxnResult(CoopMessages.Message message) {
+        if (!isGuest() || !isActive()) {
+            // The authority never receives one of these, and a stale role ignores it.
+            return;
+        }
+        CoopMessages.Payload payload = CoopMessages.payload(message);
+        CoopMarketTxnResult result;
+        try {
+            result = CoopMarketTxnResult.decode(payload.optionalString("result", ""));
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopCampaignReplicator.class,
+                    "Coop MARKET_TXN_RESULT unreadable; ignored", ex);
+            return;
+        }
+        PendingMarketTxn pending = pendingMarketTxns.remove(result.txnId());
+        // R13 gate: a verdict is the host saying it is alive and ruling on a market this client is
+        // trading at, so it releases the trade options the snapshot gate is holding. Waiting for a
+        // MARKET_SNAPSHOT that is not coming used to cost the full timeout at every dock whose
+        // transaction raced the snapshot.
+        String gateMarketId = pending == null ? marketSyncGate.pendingMarketId() : pending.marketId();
+        if (gateMarketId != null && marketSyncGate.onResolved(gateMarketId)) {
+            releaseMarketSyncGate("txn result");
+        }
+        if (pending == null) {
+            CoopLog.info(CoopCampaignReplicator.class, "Coop MARKET_TXN_RESULT for a line this engine"
+                    + " is not waiting on (" + result.describe() + "); nothing to undo -- a repeated"
+                    + " verdict, or one for a transaction that was never journalled");
+            return;
+        }
+        if (result.accepted()) {
+            // Keep the purchase. The authority's price and remainder are the canonical numbers: a
+            // second trader may have moved the same shelf in the same tick, and this verdict is the
+            // freshest statement either engine has.
+            marketSync.reconcile(pending.marketId(), pending.submarketId(), pending.kind(),
+                    pending.itemId(), result.remaining(), result.unitPrice());
+            CoopLog.info(CoopCampaignReplicator.class, "Coop MARKET_TXN accepted " + pending
+                    + " (" + result.describe() + ")");
+            return;
+        }
+        rollbackLocalMarketTxn(pending, result);
+    }
+
+    /**
+     * Guest, R13: undo exactly the acting player's half of a refused line — the goods, the hull and
+     * the credits. The market's own stock never moved on either engine (the host refused, and the
+     * guest's model is only corrected by the next snapshot), so nothing here touches a shelf.
+     *
+     * <p>A refusal always speaks, even when nothing could be restored: the player is holding goods
+     * the authority says they do not own, and that is the one fact they must not have to find in a
+     * log file.
+     */
+    private void rollbackLocalMarketTxn(PendingMarketTxn pending, CoopMarketTxnResult result) {
+        CargoAPI cargo = localPlayerCargo();
+        boolean restored = false;
+        if (cargo == null) {
+            CoopLog.warn(CoopCampaignReplicator.class, "Coop cannot roll back a refused MARKET_TXN:"
+                    + " this engine has no player cargo right now (" + pending + ")");
+        } else {
+            replayGuard.begin();
+            try {
+                restored = rollbackItem(cargo, pending);
+                if (pending.credits() != 0L && cargo.getCredits() != null) {
+                    // credits is negative when the player paid, so this is the refund.
+                    cargo.getCredits().add((float) -pending.credits());
+                }
+            } catch (RuntimeException | LinkageError ex) {
+                CoopLog.warn(CoopCampaignReplicator.class,
+                        "Coop could not roll back a refused MARKET_TXN " + pending, ex);
+            } finally {
+                replayGuard.end();
+            }
+        }
+        CoopFeed.post("Coop: " + marketLabel(pending.marketId()) + " refused "
+                        + pending.kind() + ":" + pending.itemId() + " x" + Math.abs(pending.qty())
+                        + " (" + result.reason() + ") — your purchase was rolled back",
+                coop.ui.CoopColors.negativeHighlight(), CoopFeed.Severity.IMPORTANT);
+        CoopLog.warn(CoopCampaignReplicator.class, "Coop rolled back a refused MARKET_TXN " + pending
+                + ": " + result.describe()
+                + (restored ? "" : " (nothing was restored locally)"));
+    }
+
+    /**
+     * The goods half of a rollback: a bought line gives its units back to the shelf, a sold line takes
+     * its units back out of it, i.e. the inverse of what the engine did locally when the trade was
+     * confirmed.
+     *
+     * @return false when this kind has no local half to undo (a hire: the officer manager owns that),
+     *         or a hull could not be addressed.
+     */
+    private boolean rollbackItem(CargoAPI cargo, PendingMarketTxn pending) {
+        int magnitude = Math.abs(pending.qty());
+        if (magnitude == 0) {
+            return false;
+        }
+        boolean playerHolds = pending.qty() > 0;
+        switch (pending.kind()) {
+            case COMMODITY -> {
+                if (playerHolds) {
+                    cargo.removeCommodity(pending.itemId(), magnitude);
+                } else {
+                    cargo.addCommodity(pending.itemId(), magnitude);
+                }
+            }
+            case WEAPON -> {
+                if (playerHolds) {
+                    cargo.removeWeapons(pending.itemId(), magnitude);
+                } else {
+                    cargo.addWeapons(pending.itemId(), magnitude);
+                }
+            }
+            case FIGHTER -> {
+                if (playerHolds) {
+                    cargo.removeFighters(pending.itemId(), magnitude);
+                } else {
+                    cargo.addFighters(pending.itemId(), magnitude);
+                }
+            }
+            case SPECIAL -> {
+                if (playerHolds) {
+                    removeSpecial(cargo, pending.itemId(), magnitude);
+                } else {
+                    addSpecial(cargo, pending.itemId(), magnitude);
+                }
+            }
+            case SHIP -> {
+                return rollbackShip(pending);
+            }
+            // A refused hire: the officer manager owns that pool and this engine has already taken
+            // the person on. The credits still come back (the caller's refund), and the feed line
+            // names what could not be undone.
+            default -> {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Ships are fleet members, not cargo stacks. A refused purchase takes the hull back out of the
+     * fleet by its wire id; a refused sale rebuilds the hull the player handed over and returns it,
+     * which is why the line carries its {@link CoopShipDetail} blob.
+     */
+    private boolean rollbackShip(PendingMarketTxn pending) {
+        CampaignFleetAPI fleet = localPlayerFleet();
+        if (fleet == null || fleet.getFleetData() == null) {
+            return false;
+        }
+        if (pending.qty() > 0) {
+            for (FleetMemberAPI member : fleet.getFleetData().getMembersListCopy()) {
+                if (member != null && CoopMemberIds.matchesLocal(pending.itemId(), member.getId(),
+                        session.localPlayerId())) {
+                    fleet.getFleetData().removeFleetMember(member);
+                    return true;
+                }
+            }
+            CoopLog.warn(CoopCampaignReplicator.class, "Coop rollback found no player fleet member="
+                    + pending.itemId() + " to take back");
+            return false;
+        }
+        if (pending.detail().isEmpty()) {
+            CoopLog.warn(CoopCampaignReplicator.class, "Coop rollback has no ship detail for member="
+                    + pending.itemId() + "; the sold hull cannot be rebuilt");
+            return false;
+        }
+        try {
+            CoopShipDetail detail = CoopShipDetail.decode(pending.detail());
+            FleetMemberAPI member = createBaseMember(detail);
+            if (member == null) {
+                return false;
+            }
+            applyShipDetail(member, detail);
+            fleet.getFleetData().addFleetMember(member);
+            return true;
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopCampaignReplicator.class,
+                    "Coop rollback could not rebuild the sold hull member=" + pending.itemId(), ex);
+            return false;
+        }
+    }
+
+    /** This engine's own player fleet, or null outside a campaign. */
+    private static CampaignFleetAPI localPlayerFleet() {
+        try {
+            SectorAPI sector = Global.getSector();
+            return sector == null ? null : sector.getPlayerFleet();
+        } catch (RuntimeException | LinkageError ex) {
+            return null;
+        }
+    }
+
+    /** The local player's cargo, which is where a rollback lands; null outside a campaign. */
+    private static CargoAPI localPlayerCargo() {
+        try {
+            CampaignFleetAPI fleet = localPlayerFleet();
+            return fleet == null ? null : fleet.getCargo();
+        } catch (RuntimeException | LinkageError ex) {
+            return null;
+        }
+    }
+
+    /** The market named in a feed line, or a phrase when this engine cannot resolve the id. */
+    private String marketLabel(String marketId) {
+        String name = marketDisplayName(findMarket(marketId));
+        return name == null || name.isBlank() ? "the market" : name;
+    }
+
+    /**
      * Host: apply one guest transaction line to the canonical submarket it happened in.
      *
      * <p><b>Ordering (Phase 32).</b> {@code MARKET_TXN} and {@code MARKET_OPEN} both ride the one
@@ -2657,6 +3016,10 @@ public final class CoopCampaignReplicator
             return;
         }
         CoopMessages.Payload payload = CoopMessages.payload(message);
+        // R13: absent (or empty) on a line from a peer that predates the field, which is exactly
+        // "no correlation asked for" -- such a sender gets no verdict. Read before every refusal
+        // below, so that each one can answer.
+        String txnId = payload.optionalString("txnId", CoopMessages.TXN_ID_NONE);
         // Identity on the host (its table is always empty), translated at the boundary all the same
         // so the direction of every market id in this class is stated rather than assumed.
         String marketId = marketIds.toLocal(payload.requiredString("marketId"));
@@ -2668,6 +3031,8 @@ public final class CoopCampaignReplicator
             // is a delta finding some other submarket to land on.
             CoopLog.warn(CoopCampaignReplicator.class, "Coop MARKET_TXN refused: submarket="
                     + submarketId + " at market=" + marketId + " is not a shared inventory");
+            sendMarketTxnResult(txnId, refused(CoopMarketSync.Rejection.UNKNOWN_ITEM,
+                    "submarket " + submarketId + " is not a shared inventory"));
             return;
         }
         CoopMarketSync.ItemKind kind = CoopMarketSync.ItemKind.valueOf(
@@ -2686,6 +3051,8 @@ public final class CoopCampaignReplicator
             CoopLog.warn(CoopCampaignReplicator.class, "Coop MARKET_TXN refused: a " + kind
                     + " hire can only happen at " + Submarkets.SUBMARKET_OPEN + ", not submarket="
                     + submarketId + " at market=" + marketId);
+            sendMarketTxnResult(txnId, refused(CoopMarketSync.Rejection.UNKNOWN_ITEM,
+                    "a hire cannot happen at submarket " + submarketId));
             return;
         }
         // Phase 21 stats. Dedup is the (senderId, seq) ledger at the top of this method (Phase 32
@@ -2699,48 +3066,102 @@ public final class CoopCampaignReplicator
         // but contributes nothing to best-single-trade. Filling that in needs a price on the wire,
         // which is a protocol change this phase is not allowed to make.
         long netCredits = (long) (qty * payload.requiredFloat("unitPrice"));
-        // Parking cargo in a locker is not a trade with the market; the host's own storage moves are
-        // already excluded from the stats in onPlayerMarketTransaction, and the guest's must be too.
-        if (!Submarkets.SUBMARKET_STORAGE.equals(submarketId)) {
-            tally(sink -> sink.onTrade(actingPlayerId, marketId, netCredits));
-        }
-        // Keep the in-memory model in step (used by tests / future assertions).
-        marketSync.applyTransaction(new CoopMarketSync.Transaction(marketId, submarketId, kind, itemId,
-                qty, payload.requiredFloat("unitPrice"), detail));
         // Phase 32 (P0-1): a market this engine cannot resolve -- an unmapped mirrored hidden base
         // is the case that produced this finding. The guest holds a deposit until the base is
         // mapped, but a line that gets here anyway is a real loss, so it is named in full (submarket,
         // kind, item, quantity) rather than dying two frames later inside a cargo accessor. No
         // parking: replaying a stale cargo delta against a locker that has since been snapshotted is
         // its own way to lose a ship.
+        //
+        // R13: resolved before the model is ruled on, so a refusal here leaves the canonical stock
+        // exactly as it was -- nothing moved anywhere.
         MarketAPI targetMarket = findMarket(marketId);
         if (targetMarket == null) {
             CoopLog.warn(CoopCampaignReplicator.class, "Coop MARKET_TXN dropped: no host-side market"
                     + " for id=" + marketId + " submarket=" + submarketId + " " + kind + ":" + itemId
                     + " qty=" + qty + (detail.isEmpty() ? "" : " (carrying a ship detail)")
                     + "; the line is lost");
+            // Nothing moved on a market this engine does not have, so the guest must undo rather
+            // than keep goods nobody sold it (R13).
+            sendMarketTxnResult(txnId, refused(CoopMarketSync.Rejection.UNKNOWN_ITEM,
+                    "no host-side market " + marketId));
             return;
         }
-        // Phase 32 (P2-6): the guest paid for the locker and the STORAGE_UNLOCK poll has not caught
-        // up yet. The host accepting a storage line while snapshotTargets still hides storage is
-        // what puts the same hull in both lockers at once, so the acceptance itself is the unlock.
-        if (Submarkets.SUBMARKET_STORAGE.equals(submarketId)
-                && CoopStorageUnlock.unlock(Global.getSector(), targetMarket)) {
-            CoopLog.info(CoopCampaignReplicator.class, "Coop storage unlocked at market=" + marketId
-                    + " by a guest transaction arriving before the STORAGE_UNLOCK poll");
+        // R13: the authority rules on the line before anything else touches the shelf. With the
+        // screen no longer pausing the world, two clients can reach the same listing in one tick,
+        // and the second one must be told no rather than silently shrinking stock it never had.
+        CoopMarketSync.TransactionResult result = marketSync.applyTransactionChecked(
+                new CoopMarketSync.Transaction(marketId, submarketId, kind, itemId,
+                        qty, payload.requiredFloat("unitPrice"), detail));
+        boolean applied = false;
+        if (result.accepted()) {
+            // Phase 32 (P2-6): the guest paid for the locker and the STORAGE_UNLOCK poll has not
+            // caught up yet. The host accepting a storage line while snapshotTargets still hides
+            // storage is what puts the same hull in both lockers at once, so the acceptance itself
+            // is the unlock.
+            if (Submarkets.SUBMARKET_STORAGE.equals(submarketId)
+                    && CoopStorageUnlock.unlock(Global.getSector(), targetMarket)) {
+                CoopLog.info(CoopCampaignReplicator.class, "Coop storage unlocked at market=" + marketId
+                        + " by a guest transaction arriving before the STORAGE_UNLOCK poll");
+            }
+            // A hire is an availability removal on a second engine structure (the officer manager's
+            // pools), not a cargo delta, so it routes past applyItemDeltaToEngine entirely. No credit
+            // deduction: credits are per-player and the guest's own engine already charged the
+            // hiring bonus.
+            applied = isHire
+                    ? applyHireToEngine(marketId, itemId)
+                    : applyItemDeltaToEngine(marketId, submarketId, kind, itemId, qty, detail);
+            if (isHire && !applied) {
+                // The officer manager is the hire authority, and it says this person is no longer
+                // available -- the other trader got there first. The model listing is corrected by
+                // the next snapshot either way, so the verdict is what matters.
+                result = refused(CoopMarketSync.Rejection.UNKNOWN_ITEM,
+                        "no longer hireable at this market");
+            }
         }
-        // A hire is an availability removal on a second engine structure (the officer manager's pools),
-        // not a cargo delta, so it routes past applyItemDeltaToEngine entirely. No credit deduction:
-        // credits are per-player and the guest's own engine already charged the hiring bonus.
-        boolean applied = isHire
-                ? applyHireToEngine(marketId, itemId)
-                : applyItemDeltaToEngine(marketId, submarketId, kind, itemId, qty, detail);
-        // Only claim "applied" when the engine mutation ran; the previous unconditional log asserted
-        // success over a silent no-op, which is how the propagation bug stayed invisible.
-        if (applied) {
-            CoopLog.info(CoopCampaignReplicator.class, "Coop applied MARKET_TXN market=" + marketId
-                    + " submarket=" + submarketId + " " + kind + ":" + itemId + " qty=" + qty);
+        if (result.rejected()) {
+            // Phase 21 stats are not touched on this path: a refused line is not a trade, and
+            // putting the market into the player's history for it was the R13 defect.
+            CoopLog.warn(CoopCampaignReplicator.class, "Coop MARKET_TXN refused market=" + marketId
+                    + " submarket=" + submarketId + " " + kind + ":" + itemId + " qty=" + qty
+                    + " reason=" + result.reason() + " " + result.describe());
+        } else {
+            // Parking cargo in a locker is not a trade with the market; the host's own storage moves
+            // are already excluded from the stats in onPlayerMarketTransaction, and the guest's must
+            // be too.
+            if (!Submarkets.SUBMARKET_STORAGE.equals(submarketId)) {
+                tally(sink -> sink.onTrade(actingPlayerId, marketId, netCredits));
+            }
+            // Only claim "applied" when the engine mutation ran; the previous unconditional log
+            // asserted success over a silent no-op, which is how the propagation bug stayed
+            // invisible.
+            if (applied) {
+                CoopLog.info(CoopCampaignReplicator.class, "Coop applied MARKET_TXN market=" + marketId
+                        + " submarket=" + submarketId + " " + kind + ":" + itemId + " qty=" + qty);
+            }
         }
+        sendMarketTxnResult(txnId, result);
+    }
+
+    /**
+     * R13: tells the guest what the authority did with the line it sent.
+     *
+     * <p>Silent when the line carried no {@code txnId}: a pre-R13 sender holds no journal and cannot
+     * name the line, so there is nothing to correlate and its engine applies no verdict anyway.
+     * Every other outcome — accepted, refused, or refused because this engine has no such market —
+     * is answered, because a guest that hears nothing keeps a purchase nobody sold it.
+     */
+    private void sendMarketTxnResult(String txnId, CoopMarketSync.TransactionResult result) {
+        if (!isHost() || txnId == null || txnId.isEmpty()) {
+            return;
+        }
+        send(CoopMessages.marketTxnResult(session.sessionId(), service.nextSeq(), now(),
+                CoopMarketTxnResult.of(txnId, result).encode()));
+    }
+
+    private static CoopMarketSync.TransactionResult refused(CoopMarketSync.Rejection reason,
+                                                           String detail) {
+        return new CoopMarketSync.TransactionResult(false, 0, 0, 0f, reason, detail);
     }
 
     /**

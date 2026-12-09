@@ -48,6 +48,7 @@ class CoopMessageTypePolicyTest {
             CoopMessages.Type.CONTACT_SYNC, CoopMessages.Type.CONTACT_MISSION,
             CoopMessages.Type.MARKET_OPEN,
             CoopMessages.Type.MARKET_SNAPSHOT, CoopMessages.Type.MARKET_TXN,
+            CoopMessages.Type.MARKET_TXN_RESULT,
             CoopMessages.Type.WORLD_DELTA, CoopMessages.Type.RAID_RESULT,
             CoopMessages.Type.COLONY_FOUNDED, CoopMessages.Type.COLONY_ABANDONED,
             CoopMessages.Type.COLONY_MGMT, CoopMessages.Type.COLONY_INCOME,
@@ -158,7 +159,11 @@ class CoopMessageTypePolicyTest {
     // acknowledges and replays them across a socket replacement. Everything else is either resent
     // by its producer, scoped to a connection or a moment, or version-based.
     private static final EnumSet<CoopMessages.Type> RELIABLE_ONE_SHOT = EnumSet.of(
-            CoopMessages.Type.MARKET_TXN, CoopMessages.Type.CREDITS_GRANT,
+            CoopMessages.Type.MARKET_TXN,
+            // R13: a verdict nothing re-derives. A lost one leaves the guest holding goods the
+            // authority never sold it, which is precisely the divergence the message exists to close.
+            CoopMessages.Type.MARKET_TXN_RESULT,
+            CoopMessages.Type.CREDITS_GRANT,
             CoopMessages.Type.WORLD_DELTA, CoopMessages.Type.RAID_RESULT,
             CoopMessages.Type.SHIP_LOST, CoopMessages.Type.COLONY_FOUNDED,
             CoopMessages.Type.COLONY_ABANDONED, CoopMessages.Type.COLONY_MGMT,
@@ -207,6 +212,9 @@ class CoopMessageTypePolicyTest {
     private static final EnumSet<CoopMessages.Type> SURVIVES_DROP_EDGE = EnumSet.of(
             CoopMessages.Type.WORLD_DELTA, CoopMessages.Type.MARKET_OPEN,
             CoopMessages.Type.MARKET_SNAPSHOT, CoopMessages.Type.MARKET_TXN,
+            // R13: the verdict answers a transaction that already happened, so the drop edge does
+            // not un-make it -- and the guest's rollback is what is waiting on it.
+            CoopMessages.Type.MARKET_TXN_RESULT,
             CoopMessages.Type.RAID_RESULT, CoopMessages.Type.SHIP_LOST,
             CoopMessages.Type.COLONY_FOUNDED, CoopMessages.Type.COLONY_ABANDONED,
             CoopMessages.Type.COLONY_MGMT, CoopMessages.Type.COLONY_INCOME,
@@ -561,6 +569,26 @@ class CoopMessageTypePolicyTest {
             assertTrue(CoopNetPump.survivesTheDropEdge(type),
                     type + " is reliable and must still apply after the drop edge");
         }
+    }
+
+    /**
+     * R13: {@code MARKET_TXN_RESULT} is the verdict half of the market-transaction pair, so it has
+     * to travel like the transaction itself - reliable, replayable across a drop, never coalesced -
+     * while staying ordinary session traffic (not control plane, not a reconnect-grace utterance,
+     * not a stream).
+     */
+    @Test
+    void theMarketTxnVerdictTravelsLikeTheTransactionItAnswers() {
+        assertTrue(CoopMessages.isReliableOneShot(CoopMessages.Type.MARKET_TXN_RESULT));
+        assertTrue(CoopNetPump.survivesTheDropEdge(CoopMessages.Type.MARKET_TXN_RESULT));
+        assertNull(CoopNetService.coalesceKey(message(CoopMessages.Type.MARKET_TXN_RESULT)),
+                "a coalesced verdict would supersede a different transaction's answer");
+        assertFalse(CoopNetService.isConnectionScopedControl(CoopMessages.Type.MARKET_TXN_RESULT));
+        assertFalse(CoopNetPump.isControlPlane(CoopMessages.Type.MARKET_TXN_RESULT));
+        assertFalse(CoopNetPump.allowedDuringReconnectGrace(CoopMessages.Type.MARKET_TXN_RESULT),
+                "an unproven peer must not be able to hand a guest a rollback order");
+        assertFalse(CoopNetPump.isHighFrequency(CoopMessages.Type.MARKET_TXN_RESULT),
+                "one verdict per transaction is an event, not a stream");
     }
 
     @Test

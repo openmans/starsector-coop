@@ -83,6 +83,25 @@ public final class CoopMessages {
         MARKET_OPEN,
         MARKET_SNAPSHOT,
         MARKET_TXN,
+        /**
+         * R13: host &rarr; guest, the authority's verdict on one {@code MARKET_TXN}, correlated by
+         * the optional trailing {@code txnId} that transaction carried.
+         *
+         * <p>R13 removed the screen pause, so two clients can trade against the same shelf at once
+         * and a guest purchase is applied to its own engine <em>before</em> the host has ruled on
+         * it. This message is how the guest learns whether to keep that optimistic purchase or undo
+         * it: {@code accepted}, how much moved, what is left on the shelf, and the price the shelf
+         * actually applies.
+         *
+         * <p>Reliable one-shot: nothing re-derives a verdict, and a lost one leaves the guest
+         * holding goods the host never sold. It survives the drop edge for the same reason
+         * {@code MARKET_TXN} does — the verdict is about a transaction that already happened.
+         *
+         * <p>A line that carried no {@code txnId} (an older guest) is never answered: with nothing
+         * to correlate the verdict would be a broadcast, and the guest that sent it does not expect
+         * one. See {@link #marketTxnResult}.
+         */
+        MARKET_TXN_RESULT,
         WORLD_DELTA,
         RAID_RESULT,
         COLONY_FOUNDED,
@@ -601,7 +620,7 @@ public final class CoopMessages {
      */
     public static boolean isReliableOneShot(Type type) {
         return switch (type) {
-            case MARKET_TXN, CREDITS_GRANT, WORLD_DELTA, RAID_RESULT, SHIP_LOST,
+            case MARKET_TXN, MARKET_TXN_RESULT, CREDITS_GRANT, WORLD_DELTA, RAID_RESULT, SHIP_LOST,
                  COLONY_FOUNDED, COLONY_ABANDONED, COLONY_MGMT,
                  REP_DELTA, GUEST_REP_DELTA, FACTION_REL_DELTA,
                  // A marker no producer ever sends again, whose point is to be in both logs.
@@ -1425,15 +1444,58 @@ public final class CoopMessages {
     public static Message marketTxn(String sessionId, long seq, long sentAtMillis,
                                     String marketId, String submarketId, String kind, String itemId,
                                     int qty, float unitPrice, String actingPlayerId, String detail) {
+        return marketTxn(sessionId, seq, sentAtMillis, marketId, submarketId, kind, itemId, qty,
+                unitPrice, actingPlayerId, detail, "");
+    }
+
+    /**
+     * R13: as above, plus the <b>trailing optional</b> {@code txnId} the host correlates its
+     * {@link Type#MARKET_TXN_RESULT} by.
+     *
+     * <p>Appended last on purpose. A peer built before R13 parses this payload with a plain JSON
+     * object read and drops the key it does not know, so the field costs an old client nothing; and
+     * a sender that passes {@link #TXN_ID_NONE} produces a body byte-identical to the pre-R13 one,
+     * which is what "works with no correlation" has to mean on the wire. The receiver reads it with
+     * {@code optionalString}, so a pre-R13 body parses without it and simply gets no verdict back.
+     */
+    public static Message marketTxn(String sessionId, long seq, long sentAtMillis,
+                                    String marketId, String submarketId, String kind, String itemId,
+                                    int qty, float unitPrice, String actingPlayerId, String detail,
+                                    String txnId) {
+        StringBuilder body = new StringBuilder(160);
+        body.append("{\"marketId\":\"").append(escapeJson(requireText(marketId, "marketId")))
+                .append("\",\"submarketId\":\"").append(escapeJson(requireText(submarketId, "submarketId")))
+                .append("\",\"kind\":\"").append(escapeJson(requireText(kind, "kind")))
+                .append("\",\"itemId\":\"").append(escapeJson(requireText(itemId, "itemId")))
+                .append("\",\"qty\":").append(qty)
+                .append(",\"unitPrice\":\"").append(unitPrice)
+                .append("\",\"actingPlayerId\":\"").append(escapeJson(actingPlayerId == null ? "" : actingPlayerId))
+                .append("\",\"detail\":\"").append(escapeJson(detail == null ? "" : detail)).append('"');
+        if (txnId != null && !txnId.isEmpty()) {
+            // Omitted entirely when nobody is asking to be answered, so the pre-R13 body shape is
+            // preserved byte for byte rather than carrying an empty key.
+            body.append(",\"txnId\":\"").append(escapeJson(txnId)).append('"');
+        }
+        body.append('}');
         return new Message(Type.MARKET_TXN, requireText(sessionId, "sessionId"), seq, sentAtMillis,
-                "{\"marketId\":\"" + escapeJson(requireText(marketId, "marketId")) + "\","
-                        + "\"submarketId\":\"" + escapeJson(requireText(submarketId, "submarketId")) + "\","
-                        + "\"kind\":\"" + escapeJson(requireText(kind, "kind")) + "\","
-                        + "\"itemId\":\"" + escapeJson(requireText(itemId, "itemId")) + "\","
-                        + "\"qty\":" + qty + ","
-                        + "\"unitPrice\":\"" + unitPrice + "\","
-                        + "\"actingPlayerId\":\"" + escapeJson(actingPlayerId == null ? "" : actingPlayerId) + "\","
-                        + "\"detail\":\"" + escapeJson(detail == null ? "" : detail) + "\"}");
+                body.toString());
+    }
+
+    /** {@code MARKET_TXN.txnId} of a line that asks for no correlation (a pre-R13 sender). */
+    public static final String TXN_ID_NONE = "";
+
+    /**
+     * R13: the host's verdict on one {@code MARKET_TXN} (see {@link Type#MARKET_TXN_RESULT}).
+     *
+     * @param body the delimited
+     *             {@link coop.campaign.CoopMarketTxnResult#encode() result body} —
+     *             {@code txnId|accepted|appliedQty|remaining|unitPrice|reason|detail} — carried as
+     *             one opaque string, the same shape {@link #raidResult} uses for its outcome blob:
+     *             the envelope parser is flat, and the body's own nesting is the mod's business.
+     */
+    public static Message marketTxnResult(String sessionId, long seq, long sentAtMillis, String body) {
+        return new Message(Type.MARKET_TXN_RESULT, requireText(sessionId, "sessionId"), seq, sentAtMillis,
+                "{\"result\":\"" + escapeJson(body == null ? "" : body) + "\"}");
     }
 
     public static Message worldDelta(String sessionId, long seq, long sentAtMillis,

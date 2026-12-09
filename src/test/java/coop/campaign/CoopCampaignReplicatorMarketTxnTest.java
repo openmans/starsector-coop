@@ -57,8 +57,16 @@ class CoopCampaignReplicatorMarketTxnTest {
     void unmaterializedCargoWarnsAndDoesNotClaimApplied() {
         Global.setSector(sectorWithOpenMarketCargo(null));
         attachAppender();
+        // R13: the host's model must hold the listing for the line to reach the engine at all - an
+        // unknown item is refused by applyTransactionChecked before any cargo is touched. The state
+        // this test is about is the next one down: the model has the shelf, the engine's cargo was
+        // never materialized.
+        CoopCampaignReplicator replicator = hostReplicator();
+        replicator.marketSync().applySnapshot("sindria", Submarkets.SUBMARKET_OPEN,
+                List.of(new CoopMarketSync.StockItem(CoopMarketSync.ItemKind.COMMODITY, "fuel",
+                        100, 2f)));
 
-        hostReplicator().handle(CoopMessages.marketTxn(
+        replicator.handle(CoopMessages.marketTxn(
                 "session-a", 7L, 5000L, "sindria", Submarkets.SUBMARKET_OPEN,
                 "COMMODITY", "fuel", 50, 0f, "guest-player"));
 
@@ -72,8 +80,13 @@ class CoopCampaignReplicatorMarketTxnTest {
     void warnNamesTheMarketAndItemSoTheGapIsDiagnosable() {
         Global.setSector(sectorWithOpenMarketCargo(null));
         attachAppender();
+        // Same R13 fixture as above: the model holds the shelf, the engine cargo does not exist.
+        CoopCampaignReplicator replicator = hostReplicator();
+        replicator.marketSync().applySnapshot("sindria", Submarkets.SUBMARKET_OPEN,
+                List.of(new CoopMarketSync.StockItem(CoopMarketSync.ItemKind.COMMODITY, "fuel",
+                        100, 2f)));
 
-        hostReplicator().handle(CoopMessages.marketTxn(
+        replicator.handle(CoopMessages.marketTxn(
                 "session-a", 7L, 5000L, "sindria", Submarkets.SUBMARKET_OPEN,
                 "COMMODITY", "fuel", 50, 0f, "guest-player"));
 

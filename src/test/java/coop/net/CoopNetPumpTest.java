@@ -7495,6 +7495,18 @@ class CoopNetPumpTest {
         RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
         CoopSessionState session = activeHostSession();
         CoopNetPump pump = livePump(service, session, () -> 1000L);
+        // R13: the host tallies only what it accepted, and it can only accept a line against a
+        // market it can resolve and a shelf its canonical model holds. In play both are true before
+        // trading opens (MARKET_OPEN -> snapshot); here the sector and the model say the same.
+        RecordingSector sector = new RecordingSector(false, null);
+        sector.markets.put("jangala", bareMarket("jangala"));
+        Global.setSector(sector.proxy());
+        // One warm-up frame first: the session-start edge inside syncNpcReplication resets the
+        // campaign replicator, and with it the market model.
+        pump.advance(0f);
+        pump.campaignReplicatorForBridge().marketSync().applySnapshot("jangala", "open_market",
+                List.of(new coop.campaign.CoopMarketSync.StockItem(
+                        coop.campaign.CoopMarketSync.ItemKind.COMMODITY, "supplies", 100, 0f)));
 
         service.inbound.add(CoopMessages.marketTxn("session-a", 9L, 1000L, "jangala", "open_market",
                 "COMMODITY", "supplies", 10, 0f, "guest-player"));

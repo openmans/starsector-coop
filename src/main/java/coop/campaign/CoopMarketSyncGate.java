@@ -39,6 +39,13 @@ import java.util.Set;
  * its own: the gate only arms for a market with an open submarket, i.e. one with stock to be wrong
  * about.
  *
+ * <p><b>R13: a transaction verdict also ends it.</b> The host answers every correlated
+ * {@code MARKET_TXN} with a {@code MARKET_TXN_RESULT}, which is a statement about this market's shelf
+ * from the authority itself. A dock whose trade raced the snapshot would otherwise sit out the whole
+ * timeout whenever the host decided no snapshot was owed, and the options are released on
+ * {@link #onResolved(String)} for exactly the same reason a snapshot releases them: the shop is
+ * canonical enough to trade in.
+ *
  * <p>Pure state plus the option-id list; {@code CoopCampaignReplicator} owns every engine call.
  */
 public final class CoopMarketSyncGate {

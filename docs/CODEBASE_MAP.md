@@ -500,7 +500,7 @@ depth-2 redundancy on a lossy floor (`CoopDatagramRedundancy`).
 - **Cadence:** `CoopCadenceTier` is the set of certified rates; `CoopCadenceController` picks 5 or
   10 Hz per link from p50 RTT, loss, backlog and fallback state, with a 30 s clean window before a
   rate rise and the fallback pinning the floor.
-- **Reliable one-shots:** `MARKET_TXN`, `CREDITS_GRANT`, `WORLD_DELTA`, `RAID_RESULT`, `SHIP_LOST`,
+- **Reliable one-shots:** `MARKET_TXN`, `MARKET_TXN_RESULT`, `CREDITS_GRANT`, `WORLD_DELTA`, `RAID_RESULT`, `SHIP_LOST`,
   `COLONY_FOUNDED`, `COLONY_ABANDONED`, `COLONY_MGMT`, `REP_DELTA`, `GUEST_REP_DELTA`,
   `FACTION_REL_DELTA`, `MARK`, `SAVE_STATUS`, `ALLY_BATTLE_RESULT`. Campaign events with no producer that would resend them, so the
   transport acks (`RELIABLE_ACK`) and replays them across a socket replacement. Credit grants are
