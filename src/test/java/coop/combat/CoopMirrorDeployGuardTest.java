@@ -178,6 +178,36 @@ class CoopMirrorDeployGuardTest {
     }
 
     @Test
+    void aOneShipRequestDoesNotPromoteAHeldBackHullAfterARebuild() {
+        CoopMirrorDeployGuard guard = new CoopMirrorDeployGuard();
+        List<CoopAllyDeployFilter.Candidate> roster =
+                roster("m-1", "hammerhead", "m-2", "hammerhead");
+        Decision only = guard.plan("guest-a", roster, List.of("m-1"), Set.of()).get(0);
+        assertEquals(Refusal.NONE, only.refusal());
+        guard.noteSpawned("guest-a", only);
+
+        List<CoopAllyDeployFilter.Candidate> rebuilt =
+                roster("n-1", "hammerhead", "n-2", "hammerhead");
+        List<Decision> again = guard.plan("guest-a", rebuilt, List.of("n-1"), Set.of());
+
+        assertEquals(Refusal.HULL_COUNT_MET, again.get(0).refusal(),
+                "the one ship the guest asked for is already in: the roster must not promote the second");
+    }
+
+    @Test
+    void aHullTheEngineHoldsOutsideTheSelectionDoesNotBlockTheSelection() {
+        CoopMirrorDeployGuard guard = new CoopMirrorDeployGuard();
+        List<CoopAllyDeployFilter.Candidate> roster =
+                roster("m-1", "hammerhead", "m-2", "hammerhead");
+
+        // The engine already holds m-1 (some other path deployed it); the guest asked for m-2 only.
+        List<Decision> planned = guard.plan("guest-a", roster, List.of("m-2"), Set.of("m-1"));
+
+        assertEquals(Refusal.NONE, planned.get(0).refusal(),
+                "an already-present hull outside the request must not stand in for the requested one");
+    }
+
+    @Test
     void resetLetsTheNextBattleDeployTheSameFleetAgain() {
         CoopMirrorDeployGuard guard = new CoopMirrorDeployGuard();
         List<CoopAllyDeployFilter.Candidate> roster = roster("m-1", "hammerhead");

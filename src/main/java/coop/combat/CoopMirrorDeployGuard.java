@@ -119,7 +119,10 @@ public final class CoopMirrorDeployGuard {
         }
         List<CoopAllyDeployFilter.Candidate> effectiveRoster = roster == null ? List.of() : roster;
         Set<String> presentNow = present == null ? Set.of() : present;
-        Map<String, Integer> wanted = countByHull(effectiveRoster, false);
+        // The wanted count is over the hulls the caller is asking about *now* (the scope's
+        // selection), not the whole mirror: a one-ship request that already has its one ship selected
+        // must not be able to promote the next hull just because the roster still lists it.
+        Map<String, Integer> wanted = countSelectedByHull(effectiveRoster, selected);
         Map<String, Integer> held = new LinkedHashMap<>();
         for (Map.Entry<String, Integer> entry : wanted.entrySet()) {
             Integer already = heldByOwnerHull.get(countKey(ownerId, entry.getKey()));
@@ -130,18 +133,16 @@ public final class CoopMirrorDeployGuard {
         // A hull the engine already holds is this battle's hull, whoever put it there: count it so
         // the rebuilt roster reconciles against the truth instead of the other way round. A hull we
         // spawned ourselves is already counted; adopting it again would double its own count.
-        for (CoopAllyDeployFilter.Candidate candidate : effectiveRoster) {
-            if (candidate == null || candidate.memberId().isEmpty()) {
+        for (String rawId : selected) {
+            String memberId = rawId == null ? "" : rawId.trim();
+            if (memberId.isEmpty() || !presentNow.contains(memberId)
+                    || spawnedIds.contains(memberId)) {
                 continue;
             }
-            if (!presentNow.contains(candidate.memberId())
-                    || spawnedIds.contains(candidate.memberId())) {
+            if (!adoptedIds.add(ownerKey(ownerId, memberId))) {
                 continue;
             }
-            if (!adoptedIds.add(ownerKey(ownerId, candidate.memberId()))) {
-                continue;
-            }
-            String bucket = bucketOf(candidate.hullId());
+            String bucket = bucketOf(hullIdOf(effectiveRoster, memberId));
             held.merge(bucket, 1, Integer::sum);
             heldByOwnerHull.merge(countKey(ownerId, bucket), 1, Integer::sum);
         }
@@ -214,11 +215,6 @@ public final class CoopMirrorDeployGuard {
         return Set.copyOf(spawnedIds);
     }
 
-    /** Every member id deliberately left at home this battle. */
-    public Set<String> skippedMemberIds() {
-        return Set.copyOf(skippedIds);
-    }
-
     /** How many hulls of {@code hullId} this battle holds for {@code ownerId} (0 when none). */
     public int heldCount(String ownerId, String hullId) {
         Integer count = heldByOwnerHull.get(countKey(ownerId, bucketOf(hullId)));
@@ -251,6 +247,23 @@ public final class CoopMirrorDeployGuard {
                 continue;
             }
             counts.merge(bucketOf(candidate.hullId()), 1, Integer::sum);
+        }
+        return counts;
+    }
+
+    /** The hulls the caller asked for this pass, counted per hull id. */
+    private static Map<String, Integer> countSelectedByHull(
+            List<CoopAllyDeployFilter.Candidate> roster, List<String> selected) {
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        if (selected == null) {
+            return counts;
+        }
+        for (String rawId : selected) {
+            String memberId = rawId == null ? "" : rawId.trim();
+            if (memberId.isEmpty()) {
+                continue;
+            }
+            counts.merge(bucketOf(hullIdOf(roster, memberId)), 1, Integer::sum);
         }
         return counts;
     }
