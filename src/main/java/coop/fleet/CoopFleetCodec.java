@@ -20,6 +20,32 @@ import java.util.List;
 final class CoopFleetCodec {
     static final char FIELD_SEPARATOR = '|';
     /**
+     * Header fields of the {@code NPC_FLEET_SET} frame body: the declared fleet count and the set
+     * hash. <b>Unchanged by R13</b> ({@code count|setHash}, 2), deliberately: the send scope rides a
+     * <em>trailing optional group line</em> after the fleet lines rather than a third header field,
+     * because a pre-R13 decoder requires exactly these two and would throw on a third. A frame from
+     * before R13 simply has no trailing group; a pre-R13 receiver reads a frame that has one as if it
+     * did not — the extra line sits past the declared fleet count and is never read. See
+     * {@link CoopNpcFleetSetSnapshot#decode(String)}.
+     */
+    static final int SET_HEADER_FIELD_COUNT = 2;
+
+    /**
+     * Trailing optional groups a pre-R13 frame carries: none. Named so the compatibility rule is
+     * spelled out in the code rather than implied — R13's scope group is the first trailing group,
+     * and it may only ever be appended <em>after</em> the last fleet line.
+     */
+    static final int SET_TRAILING_GROUPS_PRE_SCOPE = 0;
+
+    /**
+     * First field of the scope group line (R13, {@code #scope|locationId|locationId...}): the
+     * locations this frame is authoritative for. The {@code #} makes the line unmistakable in a log
+     * or a wiretap; position (past the declared fleet count) is what actually disambiguates it, so no
+     * escaped fleet id can be mistaken for it. Each id is escaped like every other field.
+     */
+    static final String SET_SCOPE_GROUP_TAG = "#scope";
+
+    /**
      * Bumped 7 -&gt; 10 by Phase 16 for the replicated permanent hullmods ({@code dmodIds},
      * {@code sModIds}, {@code sModdedBuiltInIds}), 10 -&gt; 11 on 2026-09-14 (S4-B) for
      * {@code mothballed}, 11 -&gt; 14 by Phase 33 for the officer ({@code captainLevel},

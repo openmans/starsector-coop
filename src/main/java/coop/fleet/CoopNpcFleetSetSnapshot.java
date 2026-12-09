@@ -63,21 +63,81 @@ import java.util.Set;
  * 1206/1217). Without it a mirror kept whatever transponder state it had at the last structural change
  * and rendered at the wrong tier indefinitely.
  *
+ * <p><b>Revised R13: the frame is scoped, and the scope rides a trailing optional group.</b>
+ * The payload used to be sector-wide on every send. It is now the fleets of the <em>cells</em> the two
+ * players are in — a cell being a whole star system (any distance inside it is shared) or a
+ * 3000&nbsp;su radius in hyperspace — carried as {@link #scope()}, a group line
+ * ({@code #scope|locationId|...}) appended <b>after</b> the last fleet line. Two consequences:
+ * <ul>
+ *   <li><b>Reconcile is scoped.</b> A scoped frame is authoritative only for the locations it names,
+ *       so {@link CoopFleetMirrorRegistry} disposes a mirror the frame omits only when that mirror
+ *       sits in one of those locations; mirrors of other cells are left alone, frozen at their last
+ *       replicated state until a frame for their own cell arrives. Without this, cutting the payload
+ *       down to two systems would have deleted every other system's mirrors on arrival.</li>
+ *   <li><b>Safe for a pre-R13 peer.</b> The header stays {@code count|setHash}
+ *       ({@link CoopFleetCodec#SET_HEADER_FIELD_COUNT}) and the group is past the declared fleet
+ *       count, so an old decoder reads the frame as one without a scope — i.e. as the whole world,
+ *       exactly its own behaviour — instead of throwing. A frame from before R13 has no group at all
+ *       and decodes to a null scope, which the receiver also treats as the whole world.</li>
+ * </ul>
+ *
  * <p>Encoding packs each (multi-line) per-fleet encoding onto a single line via
  * {@link CoopFleetCodec#escape}, joined by newlines, so the flat envelope can carry the whole set as
  * one body string.
  */
-public record CoopNpcFleetSetSnapshot(List<CoopNpcFleetSnapshot> fleets, String setHash) {
+public record CoopNpcFleetSetSnapshot(List<CoopNpcFleetSnapshot> fleets, String setHash,
+                                     Set<String> scope) {
 
     public CoopNpcFleetSetSnapshot {
         fleets = fleets == null ? List.of() : List.copyOf(fleets);
         setHash = setHash == null ? "" : setHash;
+        scope = canonicalScope(scope);
     }
 
-    /** Builds a set, computing the order-independent {@link #setHash()}. */
+    /**
+     * The pre-R13 shape: a set with no scope, which every receiver treats as authoritative for the
+     * whole world. Kept because every sender that has no better answer (a test fixture, a recorded
+     * body, a host that cannot read either player's location) must still be able to say "this is
+     * everything", and because that is exactly what the field's absence means.
+     */
+    public CoopNpcFleetSetSnapshot(List<CoopNpcFleetSnapshot> fleets, String setHash) {
+        this(fleets, setHash, null);
+    }
+
+    /**
+     * Sorted and de-duplicated so two frames naming the same locations encode to identical bytes
+     * (the group is compared, logged and round-tripped) no matter what order the caller's set holds.
+     * An empty set means "no scope", never "a scope of nothing": a frame that is authoritative for no
+     * location at all would freeze the guest's entire mirror population, which is the one reading
+     * nothing on the sending side ever intends.
+     */
+    private static Set<String> canonicalScope(Set<String> scope) {
+        if (scope == null || scope.isEmpty()) {
+            return null;
+        }
+        List<String> ids = new ArrayList<>(scope);
+        ids.removeIf(id -> id == null || id.isEmpty());
+        if (ids.isEmpty()) {
+            return null;
+        }
+        ids.sort(null);
+        return java.util.Collections.unmodifiableSet(new java.util.LinkedHashSet<>(ids));
+    }
+
+    /** Whether this frame names the locations it is authoritative for (R13). */
+    public boolean hasScope() {
+        return scope != null && !scope.isEmpty();
+    }
+
+    /** Builds a set with no scope (whole world), computing the order-independent {@link #setHash()}. */
     public static CoopNpcFleetSetSnapshot create(List<CoopNpcFleetSnapshot> fleets) {
+        return create(fleets, null);
+    }
+
+    /** Builds a scoped set, computing the order-independent {@link #setHash()}. */
+    public static CoopNpcFleetSetSnapshot create(List<CoopNpcFleetSnapshot> fleets, Set<String> scope) {
         List<CoopNpcFleetSnapshot> safe = fleets == null ? List.of() : fleets;
-        return new CoopNpcFleetSetSnapshot(safe, computeSetHash(safe));
+        return new CoopNpcFleetSetSnapshot(safe, computeSetHash(safe), scope);
     }
 
     /**
@@ -228,6 +288,12 @@ public record CoopNpcFleetSetSnapshot(List<CoopNpcFleetSnapshot> fleets, String 
      * <p>A far fleet despawning, spawning, jumping or toggling its transponder therefore costs one
      * full set per 10 s no matter how many of them do it, and the guest still gets the complete
      * picture on that set — the payload never shrank.
+     *
+     * <p><b>R13:</b> the replicator now passes only the fleets of the frame's scope, and a fleet in a
+     * system no observer is in is not among them, so {@code farRecords} comes back empty there and
+     * this form is exactly the health/action-text hash over what is on the wire. The overload is kept
+     * for the unscoped fallback (an unreadable observer set, where every fleet is near by the rule
+     * above) and for the hash-semantics tests.
      */
     public static String computeSoftHash(List<CoopNpcFleetSnapshot> fleets,
                                          Set<String> observerLocationIds) {
@@ -287,7 +353,24 @@ public record CoopNpcFleetSetSnapshot(List<CoopNpcFleetSnapshot> fleets, String 
         for (CoopNpcFleetSnapshot fleet : fleets) {
             out.append('\n').append(CoopFleetCodec.escape(fleet.encode()));
         }
+        appendScopeGroup(out);
         return out.toString();
+    }
+
+    /**
+     * Appends the R13 scope group <em>past</em> the declared fleet count, which is the whole
+     * compatibility trick: a pre-R13 decoder stops at {@code count} fleet lines and never looks here,
+     * so it reads a scoped frame as the unscoped (whole-world) set it knows. {@link #canonicalScope}
+     * already sorted the ids, so the same scope always produces the same bytes.
+     */
+    private void appendScopeGroup(StringBuilder out) {
+        if (!hasScope()) {
+            return;
+        }
+        out.append('\n').append(CoopFleetCodec.SET_SCOPE_GROUP_TAG);
+        for (String locationId : scope) {
+            out.append('|').append(CoopFleetCodec.escape(locationId));
+        }
     }
 
     public static CoopNpcFleetSetSnapshot decode(String encoded) {
@@ -297,10 +380,14 @@ public record CoopNpcFleetSetSnapshot(List<CoopNpcFleetSnapshot> fleets, String 
             throw new IllegalArgumentException("Empty NPC fleet set");
         }
         List<String> header = CoopFleetCodec.split(lines[0]);
-        if (header.size() != 2) {
-            throw new IllegalArgumentException("Expected 2 set header fields, got " + header.size());
+        if (header.size() != CoopFleetCodec.SET_HEADER_FIELD_COUNT) {
+            throw new IllegalArgumentException("Expected " + CoopFleetCodec.SET_HEADER_FIELD_COUNT
+                    + " set header fields, got " + header.size());
         }
         int count = Integer.parseInt(header.get(0));
+        if (count < 0) {
+            throw new IllegalArgumentException("Negative fleet count: " + count);
+        }
         if (lines.length - 1 < count) {
             throw new IllegalArgumentException("Declared " + count + " fleets but only "
                     + (lines.length - 1) + " fleet lines present");
@@ -309,6 +396,42 @@ public record CoopNpcFleetSetSnapshot(List<CoopNpcFleetSnapshot> fleets, String 
         for (int i = 0; i < count; i++) {
             fleets.add(CoopNpcFleetSnapshot.decode(CoopFleetCodec.unescape(lines[i + 1])));
         }
-        return new CoopNpcFleetSetSnapshot(fleets, header.get(1));
+        return new CoopNpcFleetSetSnapshot(fleets, header.get(1), decodeTrailingGroups(lines, count));
+    }
+
+    /**
+     * Reads the optional groups that follow the fleet lines (R13: the scope, the first of them).
+     *
+     * <p>Tolerant in both directions on purpose. An <b>absent</b> group means a pre-R13 sender, and
+     * the frame is then authoritative for the whole world — the sender's own behaviour, and the only
+     * reading under which an old body cannot delete live mirrors. An <b>unrecognised</b> group is
+     * skipped rather than rejected: this is the one place a later phase can append another trailing
+     * group without every peer having to be upgraded in lockstep. A repeated scope line or a repeated
+     * id inside one is idempotent (set semantics), so a re-sent or duplicated group changes nothing.
+     */
+    private static Set<String> decodeTrailingGroups(String[] lines, int count) {
+        Set<String> scope = null;
+        // Start past the declared fleet count: a pre-R13 frame (SET_TRAILING_GROUPS_PRE_SCOPE == 0)
+        // has nothing here, and the loop body simply never runs for it.
+        for (int i = count + 1; i < lines.length; i++) {
+            String line = lines[i];
+            if (line == null || line.isEmpty()) {
+                continue;
+            }
+            List<String> group = CoopFleetCodec.split(line);
+            if (group.isEmpty() || !CoopFleetCodec.SET_SCOPE_GROUP_TAG.equals(group.get(0))) {
+                continue;
+            }
+            if (scope == null) {
+                scope = new java.util.LinkedHashSet<>(4);
+            }
+            for (int field = 1; field < group.size(); field++) {
+                String locationId = group.get(field);
+                if (locationId != null && !locationId.isEmpty()) {
+                    scope.add(locationId);
+                }
+            }
+        }
+        return scope;
     }
 }

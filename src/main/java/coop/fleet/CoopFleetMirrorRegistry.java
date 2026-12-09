@@ -75,7 +75,25 @@ import java.util.function.Supplier;
  * mirror holds, only snapshots whose {@code fleetHash} differs from the last applied one hold
  * (health/CR/hull/position updates still land, because they are what keeps the dialog honest), and
  * the hold breaks after {@link #DIALOG_HOLD_CAP_MILLIS} whatever the dialog is doing. The latest held
- * snapshot is applied the moment the dialog closes, so a mirror can never be left behind the host.
+ * snapshot is applied when the dialog closes, so a mirror can never be left behind the host.
+ *
+ * <h2>R13: a set is authoritative for its scope, not for the whole world</h2>
+ * The host sends the fleets of the cells its two players are in, named by the frame's {@code scope}
+ * (a location id per cell; see {@link CoopNpcFleetSetSnapshot#scope()}). Reconcile therefore has to
+ * answer two different questions with the same walk:
+ * <ul>
+ *   <li><b>present in the frame</b> — apply, as always;</li>
+ *   <li><b>absent from the frame</b> — dispose only if the mirror belongs to a location the frame is
+ *       authoritative for ({@link #isDisposableByScope}). Every other mirror is left exactly as it
+ *       is: frozen at its last replicated state, which is the documented R13 behaviour for a system
+ *       no player is in, and the reason shrinking the payload did not delete the rest of the
+ *       guest's world on the first scoped frame.</li>
+ * </ul>
+ *
+ * <p>The mirror's cell is the {@code locationId} of the last snapshot applied to it, which is also
+ * the only thing that could have moved it between cells. A frame with no scope (a pre-R13 sender, or
+ * a host that cannot read either player's location) stays authoritative for the whole world, which
+ * is exactly this registry's pre-R13 behaviour — absence-means-dispose, unchanged.
  */
 public final class CoopFleetMirrorRegistry {
 
@@ -101,6 +119,12 @@ public final class CoopFleetMirrorRegistry {
     private final Map<String, CoopNpcMirror> mirrors = new LinkedHashMap<>();
     /** The {@code fleetHash} of the last snapshot actually applied per fleet (freeze release test). */
     private final Map<String, String> lastAppliedHash = new HashMap<>();
+    /**
+     * The cell each mirror belongs to: the {@code locationId} of the last snapshot applied to it
+     * (R13). This is what {@link #isDisposableByScope} reads, so a scoped frame can dispose the fleets
+     * of its own cells without touching any other cell's mirrors.
+     */
+    private final Map<String, String> mirrorLocationId = new HashMap<>();
     private final Map<String, PendingReconcile> pendingReconcile = new LinkedHashMap<>();
     /** The mirror the local player's open dialog is interacting with, or null. One at a time. */
     private String dialogMirrorId;
@@ -180,19 +204,25 @@ public final class CoopFleetMirrorRegistry {
             }
             mirror.applySnapshot(snapshot, sampleTimeSeconds);
             lastAppliedHash.put(id, snapshot.fleetHash());
+            mirrorLocationId.put(id, snapshot.locationId());
         }
 
-        // Dispose mirrors the host no longer reports.
+        // Dispose mirrors the host no longer reports — within the frame's scope only (R13).
         List<String> removed = new ArrayList<>();
         for (String id : mirrors.keySet()) {
-            if (!incoming.contains(id)) {
-                removed.add(id);
+            if (incoming.contains(id)) {
+                continue;
             }
+            if (!isDisposableByScope(mirrorLocationId.get(id), set.scope())) {
+                continue;
+            }
+            removed.add(id);
         }
         for (String id : removed) {
             CoopNpcMirror mirror = mirrors.remove(id);
             pendingReconcile.remove(id);
             lastAppliedHash.remove(id);
+            mirrorLocationId.remove(id);
             if (id.equals(dialogMirrorId)) {
                 // The host says the fleet is gone: there is nothing left to hold a rebuild for, and
                 // keeping the id would let a later mirror reusing it inherit the hold.
@@ -207,6 +237,30 @@ public final class CoopFleetMirrorRegistry {
             }
         }
         pendingReconcile.keySet().retainAll(mirrors.keySet());
+    }
+
+    /**
+     * Whether a mirror the incoming frame did not mention may be disposed (R13).
+     *
+     * <p>A frame with no scope is authoritative for the whole world — the pre-R13 rule, unchanged, and
+     * the reason an old body still reconciles exactly as it used to. A scoped frame is authoritative
+     * only for the locations it names, so an absent mirror outside them is left alone: that is a fleet
+     * in a system no player is in, frozen at its last replicated state until someone travels there and
+     * a frame for that cell arrives.
+     *
+     * <p>A mirror with no recorded cell is disposed even under a scope. It cannot have come from a
+     * scoped frame (those only carry fleets whose location is in the scope), so it is a leftover from
+     * before this rule existed or from a snapshot whose location the engine could not answer — and
+     * keeping it would be an unreferenced mirror nothing would ever update again.
+     */
+    static boolean isDisposableByScope(String mirrorLocationId, Set<String> scope) {
+        if (scope == null || scope.isEmpty()) {
+            return true;
+        }
+        if (mirrorLocationId == null || mirrorLocationId.isEmpty()) {
+            return true;
+        }
+        return scope.contains(mirrorLocationId);
     }
 
     /**
@@ -477,6 +531,7 @@ public final class CoopFleetMirrorRegistry {
         mirrors.clear();
         pendingReconcile.clear();
         lastAppliedHash.clear();
+        mirrorLocationId.clear();
         dialogMirrorId = null;
         dialogHoldStartedAtMillis = 0L;
         dialogDeferredSnapshot = null;
