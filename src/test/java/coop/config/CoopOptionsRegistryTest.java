@@ -170,6 +170,23 @@ class CoopOptionsRegistryTest {
         }
     }
 
+    /**
+     * P3 preparation: the one cell-ownership lever the guest has. Off by default, so this build ships
+     * exactly the "the guest runs no NPC simulation" behaviour, and IMMEDIATE so a host's flip is not
+     * held pending on a boundary nobody crosses.
+     */
+    @Test
+    void theP3CellOwnershipOptionIsPolicyTierImmediateAndOffByDefault() {
+        Option option = CoopOptionsRegistry.require(CoopOptionsRegistry.NPC_GUEST_OWNS_CELLS);
+
+        assertEquals(Tier.POLICY, option.tier());
+        assertEquals(Type.BOOL, option.type());
+        assertEquals("false", option.defaultValue());
+        assertEquals(CoopOptionsRegistry.ApplyBoundary.IMMEDIATE, option.boundary());
+        assertFalse(option.dOnly());
+        assertEquals("false", option.coerce("").value(), "blank reads as the default, never as on");
+    }
+
     @Test
     void tiersMatchThePlan() {
         assertEquals(Tier.LAUNCH, CoopOptionsRegistry.require("coop.hostPort").tier());

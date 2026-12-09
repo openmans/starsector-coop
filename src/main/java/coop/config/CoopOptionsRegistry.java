@@ -250,6 +250,15 @@ public final class CoopOptionsRegistry {
     public static final String ALLOW_GUEST_PAUSE = "coop.allowGuestPause";
     public static final String PAUSE_ON_GUEST_SCREENS = "coop.pauseOnGuestScreens";
     public static final String LIVE_WORLD_IN_COMBAT = "coop.liveWorldInCombat";
+    /**
+     * P3 preparation (R13): the guest stops culling NPC fleets in the one cell it owns - the
+     * location its local player fleet is standing in - and keeps culling every other cell. Off by
+     * default, which is exactly the shipped "the guest runs no native NPC simulation" behaviour.
+     * Read once per session by {@code coop.fleet.CoopNpcFleetSuppressor}; no cell ownership is
+     * agreed with the host over the wire, so with a second player in the same system both engines
+     * still see their own copy of that cell's NPCs.
+     */
+    public static final String NPC_GUEST_OWNS_CELLS = "coop.npcGuestOwnsCells";
     /** Interactive partner battle reinforcement radius in space units (700..10000 su, default 3000). */
     public static final String ALLY_JOIN_RANGE = "coop.allyJoinRange";
     public static final String ALLOW_MID_SESSION_JOIN = "coop.allowMidSessionJoin";
@@ -396,6 +405,17 @@ public final class CoopOptionsRegistry {
                 "Bannerlord Combat Mode", "immediately", ApplyBoundary.IMMEDIATE,
                 "true keeps the shared campaign world running at 1x speed (disabling fast-forward)"
                         + " while a player is in combat so partners can fly, trade, or join fights."));
+        options.add(boolOption(NPC_GUEST_OWNS_CELLS, Tier.POLICY, "false", "P3 (R13)",
+                "immediately", ApplyBoundary.IMMEDIATE,
+                "P3 preparation, off by default. false is the shipped behaviour: the guest culls"
+                        + " every native NPC fleet, everywhere, because it runs no NPC simulation of"
+                        + " its own. true stops the guest culling fleets in the one cell it owns -"
+                        + " the location its local player fleet is in - and keeps culling every other"
+                        + " cell. Not a knob on the suppressor itself, which stays on the correctness"
+                        + " list: the guest's spawner scripts and the session-start intel cleanups"
+                        + " remain global, and no cell ownership is agreed with the host over the"
+                        + " wire yet, so a partner standing in the same system still sees its own copy"
+                        + " of that cell's NPCs."));
         options.add(boolOption(COLONY_SHARED, Tier.POLICY, "false", "R10.1", "immediately",
                 ApplyBoundary.IMMEDIATE,
                 "true drops per-colony governance: both players may edit every colony directly,"
@@ -614,7 +634,9 @@ public final class CoopOptionsRegistry {
                                 + " -D-only."),
                 new NotConfigurable("the NPC fleet suppressor",
                         "The guest's own spawners must stay off or both sectors populate"
-                                + " independently."),
+                                + " independently. Cell ownership under the P3 cell model is"
+                                + " coop.npcGuestOwnsCells and changes only which cells the guest"
+                                + " culls in; suppression itself is not optional."),
                 new NotConfigurable("iron-mode refusal",
                         "Ironman's single-save contract cannot be honoured across two installs;"
                                 + " allowing it would silently corrupt one of them."),

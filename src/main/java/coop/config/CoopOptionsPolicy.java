@@ -60,6 +60,8 @@ import java.util.function.Supplier;
  * {@code CoopCampaignReplicator.onColonyMonthEnd} (monthly colony income),
  * {@code coop.allowMidSessionJoin} in {@code CoopNetPump}'s lobby gate, and
  * {@code coop.allowGuestPause} in {@code CoopSharedPauseCoordinator}'s manual-pause path.
+ * {@code CoopNpcFleetSuppressor.sweep} reads {@code coop.npcGuestOwnsCells} once per session, which
+ * is the one policy key a guest itself acts on rather than merely displaying.
  * {@code CoopOptionsView.INERT_KEYS} is empty for the same reason: the page has no row that does
  * nothing.
  *
