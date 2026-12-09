@@ -827,7 +827,7 @@ public final class CoopLiveCombatClient {
                 if (spawned != null) {
                     noteModuleAttachedOnce(parent, sp);
                 } else {
-                    spawned = spawnProjectedHull(engine, fm, sp, loc);
+                    spawned = spawnProjectedHull(engine, fm, sp, loc, localSide);
                     if (spawned == null) {
                         return parent == null
                                 ? "module-parent-missing-and-hull-refused"
@@ -846,17 +846,25 @@ public final class CoopLiveCombatClient {
                     }
                 }
             } else if (sp.fighter()) {
-                spawned = spawnSingleFighterCraft(fm, sp, loc);
+                spawned = spawnSingleFighterCraft(fm, sp, loc, localSide);
                 if (spawned == null) {
                     return "fighter-refused";
                 }
             } else {
-                spawned = spawnProjectedHull(engine, fm, sp, loc);
+                spawned = spawnProjectedHull(engine, fm, sp, loc, localSide);
                 if (spawned == null) {
                     return "engine-refused";
                 }
             }
             configurePuppetShip(spawned, sp);
+            // The stream says which side a hull belongs to, but the engine deploys a projected member
+            // on the *player's* side unless it is told otherwise: a member made by createFleetMember
+            // has owner 0, and spawnFleetMember keeps that owner even when it is asked through the
+            // other fleet manager. Left alone, every enemy the client draws is an ally - it renders
+            // green instead of red, and the player's own ships treat it as one of theirs. The live
+            // log says it plainly: "the engine put streamed hull netId=1 (...) on side 0 while the
+            // stream says side 1".
+            applyPuppetSide(spawned, localSide);
             shipsByNetId.put(sp.netId(), spawned);
             ownerPlayerIdByNetId.put(sp.netId(), sp.ownerPlayerId());
             teamByNetId.put(sp.netId(), session.localEngineSideFor(sp.owner() == 1 ? 1 : 0));
@@ -902,8 +910,9 @@ public final class CoopLiveCombatClient {
      * not the one the engine expects).
      */
     private ShipAPI spawnProjectedHull(CombatEngineAPI engine, CombatFleetManagerAPI fm,
-                                       ShipSpawn sp, Vector2f loc) {
+                                       ShipSpawn sp, Vector2f loc, int side) {
         FleetMemberAPI member = buildSyncedMember(sp);
+        stampSide(member, side);
         if (member != null) {
             ShipAPI spawned = fm.spawnFleetMember(member, loc, sp.facing(), 0f);
             if (spawned != null) {
@@ -947,8 +956,14 @@ public final class CoopLiveCombatClient {
      * read), the old wing call still puts something in the arena: the wing's leader is the hull the
      * netId then drives, and the line says the wing shape stayed.
      */
-    private ShipAPI spawnSingleFighterCraft(CombatFleetManagerAPI fm, ShipSpawn sp, Vector2f loc) {
-        return spawnSingleFighterCraft(fm, sp, loc, CoopLiveCombatClient::buildSyncedMember,
+    private ShipAPI spawnSingleFighterCraft(CombatFleetManagerAPI fm, ShipSpawn sp, Vector2f loc,
+                                            int side) {
+        return spawnSingleFighterCraft(fm, sp, loc,
+                spawn -> {
+                    FleetMemberAPI built = buildSyncedMember(spawn);
+                    stampSide(built, side);
+                    return built;
+                },
                 fighterWingFallbackLogged);
     }
 
@@ -1344,6 +1359,56 @@ public final class CoopLiveCombatClient {
             member.getRepairTracker().setCR(Math.max(MIN_DEPLOYABLE_CR, Math.min(1f, streamedCr)));
         } catch (RuntimeException | LinkageError ignored) {
             // Same: the streamed CR is written over this right after the ship exists.
+        }
+    }
+
+    /**
+     * Tells the engine which side a projected member belongs to <em>before</em> it is deployed.
+     *
+     * <p>A member built by {@code createFleetMember} carries {@code owner 0} and {@code isAlly true},
+     * and {@code spawnFleetMember} does not overwrite either - it keeps the member's owner even when
+     * it is called through the other fleet manager. So every enemy the client created was deployed
+     * on the player's side: drawn green instead of red, and ignored by the player's own guns. The
+     * live log named it on four sessions: "the engine put streamed hull netId=1 (...) on side 0 while
+     * the stream says side 1".
+     */
+    static void stampSide(FleetMemberAPI member, int side) {
+        if (member == null || side < 0) {
+            return;
+        }
+        try {
+            member.setOwner(side);
+        } catch (RuntimeException | LinkageError ignored) {
+            // A member that refuses the owner is corrected again on the spawned hull.
+        }
+        try {
+            member.setAlly(side == 0);
+        } catch (RuntimeException | LinkageError ignored) {
+            // Same: isAlly is cosmetic plus the deployment pass, and the hull gets it below.
+        }
+    }
+
+    /**
+     * The same side, written on the hull that actually exists. {@code isAlly} is what the renderer
+     * and the HUD read for the red/green distinction, and {@code setOwner} re-files the ship on the
+     * engine's side so hostile targeting agrees with the colour.
+     */
+    static void applyPuppetSide(ShipAPI ship, int side) {
+        if (ship == null || side < 0) {
+            return;
+        }
+        try {
+            if (ship.getOwner() != side) {
+                ship.setOwner(side);
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopLiveCombatClient.class,
+                    "Coop puppet arena: could not put netId side " + side + " on the hull", ex);
+        }
+        try {
+            ship.setAlly(side == 0);
+        } catch (RuntimeException | LinkageError ignored) {
+            // Cosmetic: a hull that refuses the flag is still simulated on the right owner.
         }
     }
 
