@@ -1584,6 +1584,11 @@ public class CoopNetPump implements EveryFrameScript {
                         npcFleetReplicator::forceResendSet,
                         coopFleetId -> npcThreatWatcher.noteBattleConcluded(
                                 coopFleetId, clockMillis.getAsLong())));
+        // "Destroyed is final": the replicator is the only thing that puts a fleet into the guest's
+        // world, and this is the list of fleets this host despawned on a battle report. Without the
+        // wiring a kill could still ride the next set (or a capture taken before the despawn) and the
+        // partner would rebuild it at full strength — live 2026-12-10, four battles running.
+        this.npcFleetReplicator.setDestroyedFleetFilter(battleResultReconciler::isDestroyedByBattle);
         this.battleBridge.setBattleResultSink(this::onLocalBattleResult);
         this.battleBridge.setBattleFleetSink(new CoopBattleBridge.BattleFleetListener() {
             @Override

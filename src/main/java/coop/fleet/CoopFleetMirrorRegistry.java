@@ -36,8 +36,8 @@ import java.util.function.Supplier;
  * <ul>
  *   <li>the id is <b>absent</b> from an incoming set — the host confirmed the kill, so the entry is
  *       disposed like any other departure;</li>
- *   <li>the id arrives with a <b>different {@code fleetHash}</b> than it had when the mark went on —
- *       the host applied the reported post-battle roster, so this snapshot is the truth and is
+ *   <li>the id arrives with <b>strictly fewer ships and no new hulls</b> ({@link #isLossReconciliation})
+ *       — the host applied the reported post-battle losses, so this snapshot is the truth and is
  *       applied;</li>
  *   <li>{@link #PENDING_RECONCILE_TIMEOUT_MILLIS} elapses since the <em>last</em> mark — the result
  *       was lost (disconnect), and the host's authoritative state legitimately resurrects the
@@ -53,6 +53,20 @@ import java.util.function.Supplier;
  *       (if any) is applied, so the mirror lands on the host's state immediately instead of waiting
  *       for the host's set to change.</li>
  * </ul>
+ *
+ * <p><b>Why "fewer ships and no new hulls" and not "a different hash" (fix, live 2026-12-10).</b> The
+ * release test used to be any changed {@code fleetHash}, on the reading that a changed hash means the
+ * host reconciled. It does not: the structural hash carries variant ids, d-mods and hullmods, and
+ * vanilla <em>inflates</em> an NPC fleet the moment a player fleet commits to an encounter with it
+ * ({@code DefaultFleetInflater} autofits every ship onto a new variant). That flip is a changed hash
+ * with the same ships in it, so a guest that killed a host fleet had its freeze released by the
+ * post-battle {@code NPC_FLEET_SET} backlog and the mirror recreated at full strength — the kill
+ * became a full-roster "survivor" in the {@code BATTLE_RESULT}, so the host despawned nothing
+ * ({@code despawned=0}) and the next set rebroadcast the fleet again. A reconciliation of losses can
+ * only ever <em>remove</em> ships, and inflation never changes a hull id, so a strictly smaller hull
+ * multiset is the only snapshot that proves the host applied this battle. Anything else keeps the
+ * freeze standing, which is what makes "destroyed is final, the set only ever shrinks it" true on
+ * this side of the wire too.
  *
  * <p>The freeze costs nothing visually: the 10 Hz {@code NPC_FLEET_MOTION} datagrams are deliberately
  * <em>not</em> gated by it, and they carry position/velocity without touching the roster, so a
@@ -120,6 +134,12 @@ public final class CoopFleetMirrorRegistry {
     /** The {@code fleetHash} of the last snapshot actually applied per fleet (freeze release test). */
     private final Map<String, String> lastAppliedHash = new HashMap<>();
     /**
+     * The hull multiset of the last snapshot actually applied, per fleet: the freeze's release test
+     * ({@link #isLossReconciliation}) needs the pre-battle ships, not just their hash, because a
+     * hash also moves when vanilla re-fits the fleet and the ships stay the same.
+     */
+    private final Map<String, List<String>> lastAppliedHulls = new HashMap<>();
+    /**
      * The cell each mirror belongs to: the {@code locationId} of the last snapshot applied to it
      * (R13). This is what {@link #isDisposableByScope} reads, so a scoped frame can dispose the fleets
      * of its own cells without touching any other cell's mirrors.
@@ -168,18 +188,19 @@ public final class CoopFleetMirrorRegistry {
             incoming.add(id);
             PendingReconcile pending = pendingReconcile.get(id);
             if (pending != null) {
-                if (shouldDeferReassert(pending.markHash(), pending.markedAtMillis(),
-                        snapshot.fleetHash(), nowMillis)) {
+                if (deferSnapshot(pending, snapshot, nowMillis)) {
                     // Frozen: the local battle changed this fleet and the host has not caught up yet.
                     // Keep the snapshot (replacing any older deferred one) so the timeout has
                     // something to apply if the host never sends another set.
                     pendingReconcile.put(id, new PendingReconcile(pending.markHash(),
-                            pending.markedAtMillis(), snapshot, sampleTimeSeconds));
+                            pending.markHulls(), pending.markedAtMillis(), snapshot,
+                            sampleTimeSeconds));
                     continue;
                 }
                 pendingReconcile.remove(id);
                 CoopLog.debug(CoopFleetMirrorRegistry.class, "Coop mirror released from post-battle"
-                        + " freeze coopFleetId=" + id + " fleetHash=" + snapshot.fleetHash());
+                        + " freeze coopFleetId=" + id + " fleetHash=" + snapshot.fleetHash()
+                        + " ships=" + snapshot.members().size());
             }
             if (shouldHoldForDialog(dialogMirrorId, dialogHoldStartedAtMillis, id,
                     lastAppliedHash.get(id), snapshot.fleetHash(), nowMillis)) {
@@ -204,6 +225,7 @@ public final class CoopFleetMirrorRegistry {
             }
             mirror.applySnapshot(snapshot, sampleTimeSeconds);
             lastAppliedHash.put(id, snapshot.fleetHash());
+            lastAppliedHulls.put(id, hullsOf(snapshot));
             mirrorLocationId.put(id, snapshot.locationId());
         }
 
@@ -222,6 +244,7 @@ public final class CoopFleetMirrorRegistry {
             CoopNpcMirror mirror = mirrors.remove(id);
             pendingReconcile.remove(id);
             lastAppliedHash.remove(id);
+            lastAppliedHulls.remove(id);
             mirrorLocationId.remove(id);
             if (id.equals(dialogMirrorId)) {
                 // The host says the fleet is gone: there is nothing left to hold a rebuild for, and
@@ -266,9 +289,9 @@ public final class CoopFleetMirrorRegistry {
     /**
      * Freezes a mirror the local battle just changed until the host's set reflects the outcome. See
      * the class doc for the release conditions. Re-marking an already-marked fleet only refreshes the
-     * clock — the hash recorded at the first mark is the one the release test compares against, and
-     * any snapshot already deferred by {@link #applySet} is carried over so the timeout still has the
-     * host's latest word to apply.
+     * clock — the hash and the roster recorded at the first mark are the ones the release test
+     * compares against, and any snapshot already deferred by {@link #applySet} is carried over so the
+     * timeout still has the host's latest word to apply.
      */
     public void markPendingReconcile(String coopFleetId, long nowMillis) {
         if (coopFleetId == null || coopFleetId.isEmpty() || !mirrors.containsKey(coopFleetId)) {
@@ -276,30 +299,109 @@ public final class CoopFleetMirrorRegistry {
         }
         PendingReconcile existing = pendingReconcile.get(coopFleetId);
         String markHash = existing != null ? existing.markHash() : lastAppliedHash.get(coopFleetId);
+        List<String> markHulls = existing != null ? existing.markHulls()
+                : lastAppliedHulls.getOrDefault(coopFleetId, List.of());
         CoopNpcFleetSnapshot deferred = existing != null ? existing.deferredSnapshot() : null;
         double deferredSample = existing != null ? existing.deferredSampleTimeSeconds() : 0.0;
         pendingReconcile.put(coopFleetId, new PendingReconcile(markHash == null ? "" : markHash,
-                nowMillis, deferred, deferredSample));
+                markHulls, nowMillis, deferred, deferredSample));
         if (existing == null) {
             // Only the first mark is worth a line: the freeze is refreshed on the battle's status
             // cadence so a long fight cannot outlive its wall-clock timeout.
             CoopLog.info(CoopFleetMirrorRegistry.class, "Coop mirror frozen pending host battle"
-                    + " reconciliation coopFleetId=" + coopFleetId);
+                    + " reconciliation coopFleetId=" + coopFleetId + " ships=" + markHulls.size());
         }
     }
 
     /**
-     * The freeze predicate, pure so it can be unit-tested: keep skipping this fleet's snapshots while
-     * the mark is inside its timeout <em>and</em> the host is still reporting the same roster it had
-     * before the battle.
+     * Whether {@link #applySet} must keep skipping this fleet's snapshot.
+     *
+     * <p>The equal-hash answer is the cheap, common one and allocates nothing; the interesting case is
+     * a changed hash, which is delegated to {@link #shouldDeferReassert} with both hull multisets
+     * built lazily — only a hash that actually moved pays for it.
      */
-    static boolean shouldDeferReassert(String markHash, long markedAtMillis, String incomingHash,
+    private static boolean deferSnapshot(PendingReconcile pending, CoopNpcFleetSnapshot snapshot,
+                                         long nowMillis) {
+        if (Objects.equals(normalizeHash(pending.markHash()), normalizeHash(snapshot.fleetHash()))) {
+            return nowMillis - pending.markedAtMillis() < PENDING_RECONCILE_TIMEOUT_MILLIS;
+        }
+        return shouldDeferReassert(pending.markHash(), pending.markHulls(), pending.markedAtMillis(),
+                snapshot.fleetHash(), hullsOf(snapshot), nowMillis);
+    }
+
+    /**
+     * The freeze predicate, pure so it can be unit-tested: keep skipping this fleet's snapshots while
+     * the mark is inside its timeout <em>and</em> the host has not reported a genuine post-battle loss.
+     *
+     * <p>A changed {@code fleetHash} is <b>not</b> evidence of a reconciled battle. Vanilla inflates
+     * an NPC fleet when a player commits to an encounter with it, which re-fits every ship onto a new
+     * variant and moves the structural hash while the roster is untouched; releasing the freeze on
+     * that is exactly how a killed fleet came back at full strength (live, 2026-12-10). Only
+     * {@link #isLossReconciliation} — strictly fewer ships, every remaining hull one the marked roster
+     * already had — proves the host removed what this client destroyed.
+     *
+     * @param markHash         the fleet hash recorded at the first mark
+     * @param markHulls        the marked roster's hull ids (see {@link #hullsOf})
+     * @param markedAtMillis   when the mark was last refreshed
+     * @param incomingHash     the hash of the snapshot being considered
+     * @param incomingHulls    that snapshot's hull ids
+     * @param nowMillis        the pump's wall clock
+     */
+    static boolean shouldDeferReassert(String markHash, List<String> markHulls, long markedAtMillis,
+                                       String incomingHash, List<String> incomingHulls,
                                        long nowMillis) {
         if (nowMillis - markedAtMillis >= PENDING_RECONCILE_TIMEOUT_MILLIS) {
             return false;
         }
-        return Objects.equals(markHash == null ? "" : markHash,
-                incomingHash == null ? "" : incomingHash);
+        if (Objects.equals(normalizeHash(markHash), normalizeHash(incomingHash))) {
+            return true;
+        }
+        return !isLossReconciliation(markHulls, incomingHulls);
+    }
+
+    /**
+     * True when {@code incoming} is exactly {@code marked} minus ships: strictly fewer members and
+     * every remaining hull one the marked roster already carried.
+     *
+     * <p>Hull ids, not variant ids, on purpose: {@code DefaultFleetInflater} autofits a fleet onto
+     * new variants (including D-hulled ones of the same hull) the moment a player fleet comes near,
+     * while a hull never changes identity outside a retrofit the wire cannot express anyway. A roster
+     * that gained a hull, or swapped one for another, is not a reconciliation of losses and keeps the
+     * freeze standing; so does a roster whose size went up (reinforcements are not this battle).
+     */
+    static boolean isLossReconciliation(List<String> marked, List<String> incoming) {
+        if (marked == null || marked.isEmpty() || incoming == null) {
+            return false;
+        }
+        if (incoming.size() >= marked.size()) {
+            return false;
+        }
+        List<String> pool = new ArrayList<>(marked);
+        for (String hull : incoming) {
+            if (!pool.remove(hull)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** One snapshot's hull multiset, sorted so two equal rosters compare equal whatever their order. */
+    static List<String> hullsOf(CoopNpcFleetSnapshot snapshot) {
+        if (snapshot == null || snapshot.members().isEmpty()) {
+            return List.of();
+        }
+        List<String> hulls = new ArrayList<>(snapshot.members().size());
+        for (CoopFleetSnapshot.Member member : snapshot.members()) {
+            if (member != null) {
+                hulls.add(member.hullId() == null ? "" : member.hullId());
+            }
+        }
+        hulls.sort(null);
+        return hulls;
+    }
+
+    private static String normalizeHash(String hash) {
+        return hash == null ? "" : hash;
     }
 
     // ---- 2026-09-13: the open-encounter-dialog structural hold ------------------------------------
@@ -386,13 +488,14 @@ public final class CoopFleetMirrorRegistry {
         PendingReconcile pending = pendingReconcile.get(id);
         if (pending != null) {
             pendingReconcile.put(id, new PendingReconcile(pending.markHash(),
-                    pending.markedAtMillis(), deferred, sample));
+                    pending.markHulls(), pending.markedAtMillis(), deferred, sample));
             CoopLog.info(CoopFleetMirrorRegistry.class, "Coop mirror roster rebuild released ("
                     + reason + ") into the post-battle freeze coopFleetId=" + id);
             return;
         }
         mirror.applySnapshot(deferred, sample);
         lastAppliedHash.put(id, deferred.fleetHash());
+        lastAppliedHulls.put(id, hullsOf(deferred));
         CoopLog.info(CoopFleetMirrorRegistry.class, "Coop mirror roster rebuild released ("
                 + reason + ") coopFleetId=" + id + " fleetHash=" + deferred.fleetHash());
     }
@@ -448,6 +551,7 @@ public final class CoopFleetMirrorRegistry {
             if (deferred != null && mirror != null) {
                 mirror.applySnapshot(deferred, pending.deferredSampleTimeSeconds());
                 lastAppliedHash.put(id, deferred.fleetHash());
+                lastAppliedHulls.put(id, hullsOf(deferred));
                 CoopLog.info(CoopFleetMirrorRegistry.class, "Coop mirror post-battle freeze timed"
                         + " out, applying the host's last snapshot coopFleetId=" + id
                         + " fleetHash=" + deferred.fleetHash());
@@ -531,6 +635,7 @@ public final class CoopFleetMirrorRegistry {
         mirrors.clear();
         pendingReconcile.clear();
         lastAppliedHash.clear();
+        lastAppliedHulls.clear();
         mirrorLocationId.clear();
         dialogMirrorId = null;
         dialogHoldStartedAtMillis = 0L;
@@ -568,7 +673,7 @@ public final class CoopFleetMirrorRegistry {
      * skipped for this fleet (null until one arrives), kept so {@link #expirePendingReconcile} can
      * apply the host's last word rather than waiting for a set that may never come.
      */
-    private record PendingReconcile(String markHash, long markedAtMillis,
+    private record PendingReconcile(String markHash, List<String> markHulls, long markedAtMillis,
                                     CoopNpcFleetSnapshot deferredSnapshot,
                                     double deferredSampleTimeSeconds) {
     }

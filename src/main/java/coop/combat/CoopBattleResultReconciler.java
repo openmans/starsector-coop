@@ -69,11 +69,29 @@ import java.util.function.Supplier;
  * {@link AuthoritativeFleets#exists}, and the survivor pass recomputes the removal set against the
  * host's <em>current</em> roster, so ships the first attempt already deleted are simply not deleted
  * again. A retry is therefore never worse than the first attempt.
+ *
+ * <h2>Destroyed is final: the kill tombstone</h2>
+ * Every id this reconciler successfully despawns is remembered in a bounded set
+ * ({@link #DESTROYED_CAPACITY}, {@link #isDestroyedByBattle}) that {@code CoopNpcFleetReplicator}
+ * consults before putting a fleet in an {@code NPC_FLEET_SET}. The set is the guest's only source of
+ * mirrors, and it is built from the host's world on a 1 s tick — so a fleet the engine still lists
+ * for a frame after the despawn (or a capture taken before it) would otherwise resurrect the kill on
+ * the guest. A tombstoned id is never sent again, which makes the set monotone in the one direction
+ * that matters: it can shrink a fleet away, never bring a destroyed one back. Engine ids are unique
+ * per fleet instance (a respawned fleet is a new fleet with a new id), so this can hide nothing real;
+ * the set is an insertion-ordered LRU so even a pathological id reuse ages out.
  */
 public final class CoopBattleResultReconciler {
 
     /** How many recent {@code battleId}s the idempotency guard remembers. Oldest are evicted. */
     static final int SEEN_BATTLE_CAPACITY = 64;
+
+    /**
+     * How many destroyed fleet ids the kill tombstone remembers. Oldest are evicted; see the class
+     * doc for why an evicted tombstone cannot resurrect anything in practice (engine ids are not
+     * recycled within a session).
+     */
+    static final int DESTROYED_CAPACITY = 256;
 
     /** The host's authoritative fleet population, as narrow as the reconciler needs it. */
     public interface AuthoritativeFleets {
@@ -109,6 +127,8 @@ public final class CoopBattleResultReconciler {
 
     private final AuthoritativeFleets fleets;
     private final LinkedHashSet<String> seenBattleIds = new LinkedHashSet<>();
+    /** Ids this reconciler despawned after a battle report; the set send filters them (class doc). */
+    private final LinkedHashSet<String> destroyedFleetIds = new LinkedHashSet<>();
 
     public CoopBattleResultReconciler(AuthoritativeFleets fleets) {
         this.fleets = Objects.requireNonNull(fleets, "fleets");
@@ -149,6 +169,18 @@ public final class CoopBattleResultReconciler {
             CoopLog.warn(CoopBattleResultReconciler.class, "Coop failed to force an NPC_FLEET_SET"
                     + " rebroadcast after battleId=" + result.battleId(), ex);
         }
+        if (namesNoKillAfterAWin(result)) {
+            // The one shape that turns into a resurrection: the fighting client says it won, names no
+            // fleet as destroyed, and reports survivors instead — so nothing here is despawned, the
+            // next set still carries the "survivor" at full strength, and the partner rebuilds the
+            // fleet it just killed. Live 2026-12-10: `outcome=WIN despawned=0 rosterUpdated=1` and a
+            // fleet that came back four battles running. Never silent again.
+            CoopLog.warn(CoopBattleResultReconciler.class, "Coop BATTLE_RESULT names no destroyed"
+                    + " fleet after a WIN battleId=" + result.battleId() + " by="
+                    + result.engagingPlayerId() + " survivors=" + survivorIds(result)
+                    + "; if the fighting client killed one, its kill was reported as a survivor and"
+                    + " this host will keep it alive until something else removes it");
+        }
         if (failedStep != null) {
             // Out of the ledger again: the world does not match the result, so a resend has to be let
             // through instead of being answered with "already applied".
@@ -187,6 +219,7 @@ public final class CoopBattleResultReconciler {
             if (!fleets.despawn(coopFleetId)) {
                 return "despawn of destroyed coopFleetId=" + coopFleetId;
             }
+            rememberDestroyed(coopFleetId);
             counts[0]++;
         }
         for (CoopBattleResult.SurvivingFleet survivor : result.survivingFleets()) {
@@ -200,6 +233,7 @@ public final class CoopBattleResultReconciler {
                 if (!fleets.despawn(coopFleetId)) {
                     return "despawn of crewless coopFleetId=" + coopFleetId;
                 }
+                rememberDestroyed(coopFleetId);
                 counts[0]++;
                 continue;
             }
@@ -214,6 +248,37 @@ public final class CoopBattleResultReconciler {
     /** Session (re)start: forget the applied-battle history along with the rest of the session. */
     public void reset() {
         seenBattleIds.clear();
+        // A tombstone must not outlive the world it was written against: a resume may be a different
+        // process, and an id is only meaningful within one campaign.
+        destroyedFleetIds.clear();
+    }
+
+    /**
+     * True when this reconciler despawned {@code coopFleetId} as a battle kill. {@code
+     * CoopNpcFleetReplicator} asks this before a fleet rides an {@code NPC_FLEET_SET}: the class doc's
+     * "destroyed is final" rule.
+     */
+    public boolean isDestroyedByBattle(String coopFleetId) {
+        return coopFleetId != null && !coopFleetId.isEmpty() && destroyedFleetIds.contains(coopFleetId);
+    }
+
+    /** How many kills the tombstone currently holds (diagnostics + tests). */
+    public int destroyedFleetCount() {
+        return destroyedFleetIds.size();
+    }
+
+    private void rememberDestroyed(String coopFleetId) {
+        if (coopFleetId == null || coopFleetId.isEmpty()) {
+            return;
+        }
+        if (!destroyedFleetIds.add(coopFleetId)) {
+            return;
+        }
+        while (destroyedFleetIds.size() > DESTROYED_CAPACITY) {
+            Iterator<String> oldest = destroyedFleetIds.iterator();
+            oldest.next();
+            oldest.remove();
+        }
     }
 
     public int seenBattleCount() {
@@ -280,6 +345,34 @@ public final class CoopBattleResultReconciler {
         }
         int maxRemovable = Math.max(0, hostKeys.size() - wanted.size());
         return remove.size() <= maxRemovable ? remove : new ArrayList<>(remove.subList(0, maxRemovable));
+    }
+
+    /**
+     * The resurrection shape the WARN exists for: a WIN whose result names survivors and no kill.
+     *
+     * <p>Deliberately narrow. A WIN with <em>nothing</em> in it is an ordinary no-loss disengage (and
+     * is sent on purpose, see {@link CoopBattleResult#isEmpty}); a LOSS, a retreat, or a battle the
+     * pipeline could not classify says nothing about who died. Only "won, reported survivors, named
+     * no killed fleet" is the pattern that means a kill went unreported.
+     */
+    static boolean namesNoKillAfterAWin(CoopBattleResult result) {
+        if (result == null || !"WIN".equalsIgnoreCase(result.outcome())) {
+            return false;
+        }
+        return result.destroyedFleetIds().isEmpty() && !result.survivingFleets().isEmpty();
+    }
+
+    /** The survivors' ids, for the WARN above; bounded so one bad result cannot flood the log. */
+    private static String survivorIds(CoopBattleResult result) {
+        List<String> ids = new ArrayList<>();
+        for (CoopBattleResult.SurvivingFleet survivor : result.survivingFleets()) {
+            if (ids.size() >= 8) {
+                ids.add("...");
+                break;
+            }
+            ids.add(survivor.coopFleetId());
+        }
+        return ids.toString();
     }
 
     /** Roster-matching key: the variant id, falling back to the hull id, falling back to empty. */

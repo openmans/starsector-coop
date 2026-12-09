@@ -93,6 +93,17 @@ class CoopFleetMirrorRegistryTest {
                         "Ship", "Cpt", 0.8f, 1.0f)));
     }
 
+    /** A fleet whose roster is the named hulls, in order: the freeze's release test counts ships. */
+    private static CoopNpcFleetSnapshot fleetOf(String id, String... hulls) {
+        List<CoopFleetSnapshot.Member> members = new ArrayList<>();
+        for (String hull : hulls) {
+            members.add(new CoopFleetSnapshot.Member("m-" + id + "-" + hull, hull, hull + "_Standard",
+                    "Ship", "Cpt", 0.8f, 1.0f));
+        }
+        return CoopNpcFleetSnapshot.create(id, "pirates", "Name " + id, "corvus", 0f, 0f, 0f, 0f, true,
+                sensors(150f, 90f), "", members);
+    }
+
     private static CoopNpcFleetSetSnapshot set(CoopNpcFleetSnapshot... fleets) {
         return CoopNpcFleetSetSnapshot.create(List.of(fleets));
     }
@@ -432,15 +443,72 @@ class CoopFleetMirrorRegistryTest {
     @Test
     void theFreezeReleasesWhenTheHostReportsTheNewRoster() {
         CoopFleetMirrorRegistry registry = newRegistry();
+        registry.applySet(set(fleetOf("a", "wolf", "lasher")), 0.0, 1000L);
+        FakeMirror mirror = creationOrder.get(0);
+        registry.markPendingReconcile("a", 2000L);
+
+        // Reconciled: the host lost a ship to this battle, so the roster is strictly smaller now.
+        registry.applySet(set(fleetOf("a", "wolf")), 0.0, 3000L);
+
+        assertEquals(2, mirror.snapshotApplies);
+        assertTrue(registry.pendingReconcileIds().isEmpty());
+        assertEquals(List.of("wolf"), mirror.lastSnapshot.members().stream()
+                .map(CoopFleetSnapshot.Member::hullId).toList());
+    }
+
+    @Test
+    void aRefitFlipDoesNotReleaseTheFreezeAndTheMirrorStaysDead() {
+        // The live 2026-12-10 shape: the guest kills a host fleet, and the host's post-battle set
+        // carries the SAME ships on newly inflated variants (vanilla autofits a fleet the moment a
+        // player commits to an encounter with it). That is a changed fleetHash, which used to be
+        // read as "the host reconciled" — so the freeze released, the mirror was rebuilt at full
+        // strength, and the BATTLE_RESULT reported the kill as a full-roster survivor.
+        CoopFleetMirrorRegistry registry = newRegistry();
         registry.applySet(set(fleet("a", "corvus", "wolf")), 0.0, 1000L);
         FakeMirror mirror = creationOrder.get(0);
         registry.markPendingReconcile("a", 2000L);
 
-        // Reconciled: the fleet lost a ship, so its roster hash is different now.
-        registry.applySet(set(fleet("a", "corvus", "lasher")), 0.0, 3000L);
+        CoopNpcFleetSnapshot inflated = CoopNpcFleetSnapshot.create("a", "pirates", "Name a", "corvus",
+                0f, 0f, 0f, 0f, true, sensors(150f, 90f), "",
+                List.of(new CoopFleetSnapshot.Member("m-a", "wolf", "905d_3", "Ship", "Cpt",
+                        0.8f, 1.0f)));
+        assertNotEquals(fleet("a", "corvus", "wolf").fleetHash(), inflated.fleetHash(),
+                "the inflation flip really does move the structural hash");
+        registry.applySet(set(inflated), 0.0, 3000L);
 
-        assertEquals(2, mirror.snapshotApplies);
-        assertTrue(registry.pendingReconcileIds().isEmpty());
+        assertEquals(1, mirror.snapshotApplies, "a re-fit is not a reconciliation: the kill stays dead");
+        assertEquals(List.of("a"), new ArrayList<>(registry.pendingReconcileIds()));
+    }
+
+    @Test
+    void aReinforcedRosterDoesNotReleaseTheFreeze() {
+        // Growth is not this battle either: a stale set must never be read as "the host caught up".
+        CoopFleetMirrorRegistry registry = newRegistry();
+        registry.applySet(set(fleetOf("a", "wolf")), 0.0, 1000L);
+        FakeMirror mirror = creationOrder.get(0);
+        registry.markPendingReconcile("a", 2000L);
+
+        registry.applySet(set(fleetOf("a", "wolf", "lasher")), 0.0, 3000L);
+
+        assertEquals(1, mirror.snapshotApplies);
+        assertEquals(List.of("a"), new ArrayList<>(registry.pendingReconcileIds()));
+    }
+
+    @Test
+    void aRosterThatSwapsAHullForAnotherIsNotALossReconciliation() {
+        // The pure half of the same rule, stated directly: fewer ships is not enough on its own, the
+        // ships that are left have to be the ones that were there.
+        assertTrue(CoopFleetMirrorRegistry.isLossReconciliation(
+                List.of("wolf", "lasher", "lasher"), List.of("lasher", "wolf")));
+        assertFalse(CoopFleetMirrorRegistry.isLossReconciliation(
+                List.of("wolf", "lasher"), List.of("hammerhead")),
+                "a hull that was never there is not a survivor of anything");
+        assertFalse(CoopFleetMirrorRegistry.isLossReconciliation(
+                List.of("wolf"), List.of("wolf")), "same size is not a loss");
+        assertFalse(CoopFleetMirrorRegistry.isLossReconciliation(
+                List.of("wolf"), List.of("wolf", "lasher")), "growth is not a loss");
+        assertFalse(CoopFleetMirrorRegistry.isLossReconciliation(List.of(), List.of()),
+                "an unknown pre-battle roster can never prove a loss");
     }
 
     @Test
@@ -617,11 +685,11 @@ class CoopFleetMirrorRegistryTest {
     void aReconciledSetStillReleasesTheFreezeImmediately() {
         // Regression: the per-frame expiry must not have displaced the fast path.
         CoopFleetMirrorRegistry registry = newRegistry();
-        registry.applySet(set(fleet("a", "corvus", "wolf")), 0.0, 1000L);
+        registry.applySet(set(fleetOf("a", "wolf", "lasher")), 0.0, 1000L);
         FakeMirror mirror = creationOrder.get(0);
         registry.markPendingReconcile("a", 2000L);
 
-        registry.applySet(set(fleet("a", "corvus", "lasher")), 0.0, 3000L);
+        registry.applySet(set(fleetOf("a", "lasher")), 0.0, 3000L);
 
         assertEquals(2, mirror.snapshotApplies);
         assertTrue(registry.pendingReconcileIds().isEmpty());
@@ -633,10 +701,16 @@ class CoopFleetMirrorRegistryTest {
 
     @Test
     void theFreezePredicateIsPureAndTimeBounded() {
-        assertTrue(CoopFleetMirrorRegistry.shouldDeferReassert("hash-1", 0L, "hash-1", 5000L));
-        assertFalse(CoopFleetMirrorRegistry.shouldDeferReassert("hash-1", 0L, "hash-2", 5000L),
-                "a changed roster means the host reconciled");
-        assertFalse(CoopFleetMirrorRegistry.shouldDeferReassert("hash-1", 0L, "hash-1",
+        assertTrue(CoopFleetMirrorRegistry.shouldDeferReassert("hash-1", List.of("wolf"), 0L,
+                "hash-1", List.of("wolf"), 5000L));
+        assertFalse(CoopFleetMirrorRegistry.shouldDeferReassert("hash-1", List.of("wolf", "lasher"), 0L,
+                        "hash-2", List.of("wolf"), 5000L),
+                "a strictly smaller roster means the host applied this battle's losses");
+        assertTrue(CoopFleetMirrorRegistry.shouldDeferReassert("hash-1", List.of("wolf"), 0L,
+                        "hash-2", List.of("wolf"), 5000L),
+                "a changed hash with the same ships is a re-fit, not a reconciliation");
+        assertFalse(CoopFleetMirrorRegistry.shouldDeferReassert("hash-1", List.of("wolf"), 0L,
+                        "hash-1", List.of("wolf"),
                         CoopFleetMirrorRegistry.PENDING_RECONCILE_TIMEOUT_MILLIS),
                 "the freeze expires so it can never diverge permanently");
     }

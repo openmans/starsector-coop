@@ -345,6 +345,43 @@ class CoopNpcFleetReplicatorTest {
         assertEquals("nameless_rock_location", decodeSet(service.sent.get(0)).fleets().get(0).locationId());
     }
 
+    /**
+     * "Destroyed is final": the set is the guest's only source of mirrors, and it is rebuilt from the
+     * host's live world every second. A fleet a {@code BATTLE_RESULT} had this host despawn must never
+     * ride it again, or the partner rebuilds the hulls it just destroyed at full strength (live
+     * 2026-12-10, four battles running).
+     */
+    @Test
+    void aTombstonedKillNeverRidesTheSetAgain() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        SectorAPI sector = sectorWithOneDamagedFleet(new MutableHealth(1f, 1f));
+        CoopNpcFleetReplicator replicator = new CoopNpcFleetReplicator(service,
+                TestSessions.activeHostSession(), () -> 0L, new CoopStreamClock(), sent::add);
+
+        replicator.sendSetIfChanged(sector, 0L);
+        assertEquals(1, decodeSet(service.sent.get(0)).fleets().size(),
+                "baseline: the live fleet does ride the set");
+
+        // The reconciler reports this kill; the pump wires isDestroyedByBattle into exactly this seam.
+        replicator.setDestroyedFleetFilter("fleet-1"::equals);
+        replicator.forceResendSet();
+        replicator.sendSetIfChanged(sector, 10_000L);
+
+        assertEquals(2, service.sent.size(), "the rebroadcast still goes out: the guest needs the set");
+        assertTrue(decodeSet(service.sent.get(1)).fleets().isEmpty(),
+                "a fleet this host despawned must never be in a set again");
+    }
+
+    @Test
+    void theTombstoneDefaultsToKeepingEveryFleet() {
+        CoopNpcFleetReplicator replicator = replicator();
+
+        assertFalse(replicator.destroyedFleetFilter().test("fleet-1"),
+                "no battle report, nothing suppressed");
+        replicator.setDestroyedFleetFilter(null);
+        assertFalse(replicator.destroyedFleetFilter().test("fleet-1"));
+    }
+
     @Test
     void aNativeLightManifestationNeverEntersTheHostNpcSet() {
         RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);

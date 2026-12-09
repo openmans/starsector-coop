@@ -2265,6 +2265,20 @@ public final class CoopBattleBridge {
                 survivors.add(new CoopBattleResult.SurvivingFleet(coopFleetId, members));
             }
         }
+        if (destroyed.isEmpty() && !survivors.isEmpty() && !parked.npcFleetIds().isEmpty()
+                && "WIN".equalsIgnoreCase(parked.outcome())) {
+            // The resurrection shape, caught at the sender. A win that names no killed fleet while
+            // naming survivors is either a bloodless disengage or — the live 2026-12-10 failure — a
+            // mirror that came back at full strength before this read, so the host despawns nothing
+            // and the next set hands the partner back the fleet it just destroyed. Reported rather
+            // than guessed at: nothing here may turn a real survivor into a kill.
+            CoopLog.warn(CoopBattleBridge.class, "Coop battle result for battleId="
+                    + parked.battleId() + " names no destroyed fleet after a WIN although it involved"
+                    + " " + parked.npcFleetIds().size() + " host fleet(s) and reports "
+                    + survivors.size() + " survivor(s): if a hostile was killed here, its kill was"
+                    + " read as a survivor and the host will keep the fleet alive. See"
+                    + " CoopFleetMirrorRegistry's post-battle freeze");
+        }
         return new CoopBattleResult(parked.battleId(), session.localPlayerId(), parked.outcome(),
                 localFleetSize(sector), destroyed, survivors);
     }

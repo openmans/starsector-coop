@@ -198,6 +198,114 @@ class CoopBattleResultReconcilerTest {
         assertFalse(seen.contains("battle-0"));
     }
 
+    // ---- destroyed is final: the kill tombstone ----------------------------------------------
+
+    @Test
+    void aDespawnedFleetIsTombstonedSoTheSetCanNeverBringItBack() {
+        FakeFleets fleets = new FakeFleets("fleet_alpha", "fleet_beta");
+        CoopBattleResultReconciler reconciler = new CoopBattleResultReconciler(fleets);
+
+        reconciler.apply(result("battle-1", List.of("fleet_alpha"), List.of()));
+
+        assertTrue(reconciler.isDestroyedByBattle("fleet_alpha"),
+                "the NPC_FLEET_SET send filters on this: a rebuilt set must not resurrect the kill");
+        assertFalse(reconciler.isDestroyedByBattle("fleet_beta"));
+        assertFalse(reconciler.isDestroyedByBattle(null));
+        assertFalse(reconciler.isDestroyedByBattle(""));
+    }
+
+    @Test
+    void aCrewlessSurvivorIsTombstonedToo() {
+        FakeFleets fleets = new FakeFleets("fleet_alpha");
+        CoopBattleResultReconciler reconciler = new CoopBattleResultReconciler(fleets);
+
+        reconciler.apply(result("battle-1", List.of(),
+                List.of(new CoopBattleResult.SurvivingFleet("fleet_alpha", List.of()))));
+
+        assertTrue(reconciler.isDestroyedByBattle("fleet_alpha"),
+                "reported alive with no ships left is still a despawn, so it is still final");
+    }
+
+    @Test
+    void aSurvivingFleetIsNeverTombstoned() {
+        FakeFleets fleets = new FakeFleets("fleet_alpha");
+        CoopBattleResultReconciler reconciler = new CoopBattleResultReconciler(fleets);
+
+        reconciler.apply(result("battle-1", List.of(),
+                List.of(new CoopBattleResult.SurvivingFleet("fleet_alpha",
+                        List.of(member("wolf", "wolf_Assault", 0.4f, 0.3f))))));
+
+        assertFalse(reconciler.isDestroyedByBattle("fleet_alpha"),
+                "a damaged survivor still has to ride the set, or the partner loses the fleet");
+    }
+
+    @Test
+    void aRefusedDespawnTombstonesNothing() {
+        FakeFleets fleets = new FakeFleets("fleet_alpha");
+        CoopBattleResultReconciler reconciler = new CoopBattleResultReconciler(fleets);
+        fleets.refuseNextDespawnOf("fleet_alpha");
+
+        reconciler.apply(result("battle-1", List.of("fleet_alpha"), List.of()));
+
+        assertFalse(reconciler.isDestroyedByBattle("fleet_alpha"),
+                "the fleet is still in the world: hiding it from the set would strand the partner");
+    }
+
+    @Test
+    void resetForgetsTheKillTombstone() {
+        // A tombstone is only meaningful inside the campaign it was written in; a resume may be a
+        // different process.
+        FakeFleets fleets = new FakeFleets("fleet_alpha");
+        CoopBattleResultReconciler reconciler = new CoopBattleResultReconciler(fleets);
+        reconciler.apply(result("battle-1", List.of("fleet_alpha"), List.of()));
+
+        reconciler.reset();
+
+        assertFalse(reconciler.isDestroyedByBattle("fleet_alpha"));
+        assertEquals(0, reconciler.destroyedFleetCount());
+    }
+
+    @Test
+    void theKillTombstoneIsBounded() {
+        FakeFleets fleets = new FakeFleets();
+        for (int i = 0; i < CoopBattleResultReconciler.DESTROYED_CAPACITY * 2; i++) {
+            fleets.present.add("fleet-" + i);
+        }
+        CoopBattleResultReconciler reconciler = new CoopBattleResultReconciler(fleets);
+        for (int i = 0; i < CoopBattleResultReconciler.DESTROYED_CAPACITY * 2; i++) {
+            reconciler.apply(result("battle-" + i, List.of("fleet-" + i), List.of()));
+        }
+
+        assertEquals(CoopBattleResultReconciler.DESTROYED_CAPACITY, reconciler.destroyedFleetCount());
+        assertTrue(reconciler.isDestroyedByBattle(
+                "fleet-" + (CoopBattleResultReconciler.DESTROYED_CAPACITY * 2 - 1)));
+        assertFalse(reconciler.isDestroyedByBattle("fleet-0"));
+    }
+
+    @Test
+    void aWinThatNamesNoKillIsTheOneShapeWorthAWarning() {
+        // Pure predicate behind the WARN: only "won, reported survivors, named no killed fleet" can
+        // be a kill read as a survivor. A clean disengage (nothing at all) is not, and neither is a
+        // loss or an unclassified battle.
+        assertTrue(CoopBattleResultReconciler.namesNoKillAfterAWin(win(List.of(),
+                List.of(new CoopBattleResult.SurvivingFleet("fleet_alpha",
+                        List.of(member("wolf", "wolf_Assault", 1f, 1f)))))));
+        assertFalse(CoopBattleResultReconciler.namesNoKillAfterAWin(win(List.of(), List.of())),
+                "an empty WIN is the ordinary no-loss disengage and is sent on purpose");
+        assertFalse(CoopBattleResultReconciler.namesNoKillAfterAWin(
+                win(List.of("fleet_alpha"), List.of())));
+        assertFalse(CoopBattleResultReconciler.namesNoKillAfterAWin(new CoopBattleResult(
+                "battle-1", "player-guest", "LOSS", 4, List.of(),
+                List.of(new CoopBattleResult.SurvivingFleet("fleet_alpha",
+                        List.of(member("wolf", "wolf_Assault", 1f, 1f)))))));
+        assertFalse(CoopBattleResultReconciler.namesNoKillAfterAWin(null));
+    }
+
+    private static CoopBattleResult win(List<String> destroyed,
+                                        List<CoopBattleResult.SurvivingFleet> survivors) {
+        return new CoopBattleResult("battle-1", "player-guest", "WIN", 4, destroyed, survivors);
+    }
+
     @Test
     void resetForgetsTheAppliedHistory() {
         FakeFleets fleets = new FakeFleets("fleet_alpha");
@@ -306,6 +414,11 @@ class CoopBattleResultReconcilerTest {
         private final java.util.Set<String> failRosterOf = new LinkedHashSet<>();
         private boolean throwOnDespawn;
         private int rebroadcasts;
+
+        /** Makes the next despawn of {@code id} answer false, like an engine that threw. */
+        private void refuseNextDespawnOf(String id) {
+            failDespawnOf.add(id);
+        }
 
         private FakeFleets(String... existing) {
             present.addAll(List.of(existing));

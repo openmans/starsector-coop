@@ -23,6 +23,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 
 /**
  * Host-side Phase 9 replicator: makes the entire non-player campaign fleet population
@@ -221,6 +222,16 @@ public final class CoopNpcFleetReplicator {
     private int lastFleetCount;
     /** S4-C: fleet ids actually sent in the previous {@code NPC_FLEET_SET}; empty before the first send. */
     private Set<String> lastSentFleetIds = Set.of();
+    /**
+     * Ids that must never ride another {@code NPC_FLEET_SET}: the kills a {@code BATTLE_RESULT} had
+     * this host despawn ({@code CoopBattleResultReconciler#isDestroyedByBattle}). The set is the
+     * guest's only source of mirrors and is rebuilt from the host's live world every second, so
+     * without this a destroyed fleet would be rebroadcast the moment anything else in its cell
+     * changed — and the partner would rebuild the hulls it just blew up, at full strength. Injected
+     * rather than depended on: this package knows nothing about battles. The default keeps every
+     * fleet.
+     */
+    private Predicate<String> destroyedFleets = id -> false;
     /** Per-fleet {@code fleetHash} last printed by the {@link CoopDebug} roster diagnostic. */
     private final Map<String, String> loggedFleetHashes = new HashMap<>();
 
@@ -281,6 +292,20 @@ public final class CoopNpcFleetReplicator {
     /** The motion stream's send interval in stream-time milliseconds; diagnostics and tests. */
     public long motionIntervalMillis() {
         return motionCadence.intervalMillis();
+    }
+
+    /**
+     * Installs the kill tombstone: any id this predicate accepts is left out of every
+     * {@code NPC_FLEET_SET} and {@code NPC_FLEET_MOTION} for the life of the session. See
+     * {@link #destroyedFleets}.
+     */
+    public void setDestroyedFleetFilter(Predicate<String> destroyedFleets) {
+        this.destroyedFleets = destroyedFleets == null ? id -> false : destroyedFleets;
+    }
+
+    /** The tombstone in force (diagnostics + tests). */
+    public Predicate<String> destroyedFleetFilter() {
+        return destroyedFleets;
     }
 
     /**
@@ -423,6 +448,12 @@ public final class CoopNpcFleetReplicator {
         int[] inflationBudget = {MAX_GUEST_INFLATIONS_PER_SET};
         expireRadiusCache(now);
         forEachReplicatedFleet(sector, fleet -> {
+            // A fleet a battle report had this host despawn is gone for good: the engine may still
+            // list it for a frame, and a capture taken before the despawn can be in hand, but the set
+            // is the guest's only source of mirrors and it may only ever shrink a fleet away.
+            if (destroyedFleets.test(safeId(fleet))) {
+                return;
+            }
             if (!inSendScope(fleet, scope, hyperspaceId, observers, lastSentFleetIds.contains(safeId(fleet)))) {
                 return;
             }
@@ -649,6 +680,9 @@ public final class CoopNpcFleetReplicator {
         LocationAPI hostLocation = hostCurrentLocation(sector);
         int[] filtered = new int[1];
         forEachReplicatedFleet(sector, fleet -> {
+            if (destroyedFleets.test(safeId(fleet))) {
+                return;
+            }
             LocationAPI loc = fleet.getContainingLocation();
             if (loc == null || !playerLocations.contains(CoopLocations.keyOf(loc))) {
                 return;
