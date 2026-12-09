@@ -68,9 +68,20 @@ public final class CoopSpawnLedger {
     private final Map<Integer, Entry> entries = new LinkedHashMap<>();
     /** netIds the state stream talks about but this client has no spawn frame for. */
     private final Set<Integer> unknownNetIds = new LinkedHashSet<>();
+    /**
+     * Member id -> the netId this client already built for it. The second half of "one hull, one
+     * puppet" (0.5.2): a spawn frame is normally announced once per netId, but the authority can
+     * announce the <em>same fleet member</em> twice under two netIds — that is what a duplicate
+     * deployment looks like from here, and building both is how a joiner ends up flying a screen
+     * with two of every ship. Fighters and station modules are exempt: their member ids are shared
+     * with the parent by design.
+     */
+    private final Map<String, Integer> netIdByMemberId = new LinkedHashMap<>();
 
     private int received;
     private int duplicates;
+    private int duplicateHulls;
+    private String lastDuplicateHull = "";
     private int created;
     private int failedAttempts;
     private int replaysRequested;
@@ -106,9 +117,25 @@ public final class CoopSpawnLedger {
             existing.attempts++;
             return Decision.CREATE;
         }
+        // A different netId for a hull this arena already has is a duplicate deployment, not a new
+        // ship: two puppets of one fleet member is what the player sees as "my fleet is here twice".
+        // Refused here as well as on the authority, because the invariant has to hold on both sides.
+        if (!spawn.fighter() && !spawn.module() && !spawn.fleetMemberId().isEmpty()) {
+            Integer already = netIdByMemberId.get(spawn.fleetMemberId());
+            if (already != null && already != spawn.netId()) {
+                duplicateHulls++;
+                lastDuplicateHull = "member=" + spawn.fleetMemberId()
+                        + " hull=" + spawn.hullId()
+                        + " netIds=" + already + "," + spawn.netId();
+                return Decision.SKIP;
+            }
+        }
         Entry entry = new Entry(spawn);
         entry.attempts = 1;
         entries.put(spawn.netId(), entry);
+        if (!spawn.fleetMemberId().isEmpty()) {
+            netIdByMemberId.putIfAbsent(spawn.fleetMemberId(), spawn.netId());
+        }
         received++;
         count(receivedByOwner, spawn.owner(), 1);
         return Decision.CREATE;
@@ -265,6 +292,20 @@ public final class CoopSpawnLedger {
         return duplicates;
     }
 
+    /**
+     * Spawn frames refused because this arena already has that fleet member under another netId.
+     * Non-zero means the authority announced a hull twice — a duplicate deployment — and every one
+     * of them was a second copy of a ship the player would otherwise have seen twice.
+     */
+    public int duplicateHulls() {
+        return duplicateHulls;
+    }
+
+    /** The last refused duplicate, {@code member=… hull=… netIds=…}, for the one WARN about it. */
+    public String lastDuplicateHull() {
+        return lastDuplicateHull;
+    }
+
     public int failedAttempts() {
         return failedAttempts;
     }
@@ -305,8 +346,11 @@ public final class CoopSpawnLedger {
     public void clear() {
         entries.clear();
         unknownNetIds.clear();
+        netIdByMemberId.clear();
         received = 0;
         duplicates = 0;
+        duplicateHulls = 0;
+        lastDuplicateHull = "";
         created = 0;
         failedAttempts = 0;
         replaysRequested = 0;
@@ -325,7 +369,8 @@ public final class CoopSpawnLedger {
      */
     public String healthLine() {
         return "spawns rx=" + received + " created=" + created + " pending=" + pendingCount()
-                + " duplicates=" + duplicates + " failed=" + failedAttempts
+                + " duplicates=" + duplicates + " duplicateHulls=" + duplicateHulls
+                + " failed=" + failedAttempts
                 + " gone=" + total(goneByOwner) + " replays=" + replaysRequested
                 + " byOwner=" + ownerLine(receivedByOwner, createdByOwner, goneByOwner)
                 + "; states byOwner=" + ownerLine(statesByOwner)

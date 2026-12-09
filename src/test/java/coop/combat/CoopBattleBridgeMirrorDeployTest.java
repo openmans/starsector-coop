@@ -26,6 +26,7 @@ import java.util.Set;
 
 import static coop.testing.ProxyDefaults.defaultValue;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -358,7 +359,97 @@ class CoopBattleBridgeMirrorDeployTest {
         assertEquals("", CoopBattleBridge.deployFlagshipHullFor("guest-a"));
     }
 
+    // ---- 0.5.2: the fleet must not be deployed twice ---------------------------------------------
+
+    @Test
+    void aMirrorRebuiltUnderNewMemberIdsIsNotDeployedASecondTime() {
+        // The player's report: joining a live battle with the whole fleet, the fleet could be
+        // "called" again and every hull appeared twice. CoopFleetMirror.rebuildRoster recreates each
+        // member, so the mirror comes back with new ids while the engine still reports the old ones:
+        // both halves of the old member-id check go blind at the same time.
+        CoopBattleBridge.notePartnerMirrorFleet("guest-a", fleet("guest-a",
+                List.of(memberOfHull("m-1", "hammerhead"), memberOfHull("m-2", "mule"))));
+        reserves.add(memberOfHull("m-1", "hammerhead"));
+        reserves.add(memberOfHull("m-2", "mule"));
+
+        CombatEngineAPI engine = engine();
+
+        assertEquals(2, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a"));
+        assertEquals(List.of("m-1", "m-2"), spawnedMemberIds);
+
+        // Same two hulls, brand new ids (a roster rebuild between two deploy passes).
+        CoopBattleBridge.notePartnerMirrorFleet("guest-a", fleet("guest-a",
+                List.of(memberOfHull("n-1", "hammerhead"), memberOfHull("n-2", "mule"))));
+        reserves.clear();
+        reserves.add(memberOfHull("n-1", "hammerhead"));
+        reserves.add(memberOfHull("n-2", "mule"));
+
+        assertEquals(0, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a"),
+                "the rebuilt roster describes the fleet this battle already has: nothing is spawned");
+        assertEquals(List.of("m-1", "m-2"), spawnedMemberIds,
+                "one hull, one ship: no second copy under a rebuilt member id");
+    }
+
+    @Test
+    void aSecondPassCannotDeployAHullWhoseMemberIdChanged() {
+        // Same story one layer down, with the engine unable to name its own ships: the per-hull
+        // count is what still refuses the rebuilt id.
+        CoopBattleBridge.notePartnerMirrorFleet("guest-a",
+                fleet("guest-a", List.of(memberOfHull("m-1", "hammerhead"))));
+        reserves.add(memberOfHull("m-1", "hammerhead"));
+        hideSpawnedShips = true;
+
+        CombatEngineAPI engine = engine();
+
+        assertEquals(1, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a"));
+        CoopBattleBridge.notePartnerMirrorFleet("guest-a",
+                fleet("guest-a", List.of(memberOfHull("n-1", "hammerhead"))));
+        reserves.clear();
+        reserves.add(memberOfHull("n-1", "hammerhead"));
+
+        assertEquals(0, CoopBattleBridge.deployPartnerMirrorIfMissing(engine, "guest-a"),
+                "an unreadable engine plus a rebuilt id is exactly the hole this closes");
+        assertEquals(List.of("m-1"), spawnedMemberIds);
+    }
+
+    @Test
+    void oneInvitationJoinsABattleOnce() {
+        assertTrue(CoopBattleBridge.noteDeployOfferJoined("guest-a", "ally-offer-1"),
+                "the first reply to an invitation joins it");
+        assertFalse(CoopBattleBridge.noteDeployOfferJoined("guest-a", "ally-offer-1"),
+                "a repeat of the same invitation joins nothing");
+        assertTrue(CoopBattleBridge.noteDeployOfferJoined("guest-a", "ally-offer-2"),
+                "a fresh invitation is a fresh join");
+        assertTrue(CoopBattleBridge.noteDeployOfferJoined("guest-b", "ally-offer-1"),
+                "the latch is per player");
+        assertTrue(CoopBattleBridge.hasDeployOfferJoined("guest-a", "ally-offer-1"));
+
+        CoopBattleBridge.clearPartnerMirrorFleet();
+        assertTrue(CoopBattleBridge.noteDeployOfferJoined("guest-a", "ally-offer-1"),
+                "the next battle starts with no answered invitations");
+        assertTrue(CoopBattleBridge.noteDeployOfferJoined("guest-a", ""),
+                "an unnamed offer is never evidence of a repeat");
+        assertFalse(CoopBattleBridge.hasDeployOfferJoined("guest-a", ""));
+    }
+
     // ---- fixtures -------------------------------------------------------------------------------
+
+    /** A member proxy that also names its hull: what the per-hull deploy count is kept by. */
+    private static FleetMemberAPI memberOfHull(String id, String hullId) {
+        return (FleetMemberAPI) Proxy.newProxyInstance(
+                CoopBattleBridgeMirrorDeployTest.class.getClassLoader(),
+                new Class<?>[]{FleetMemberAPI.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getId" -> id;
+                    case "getHullId" -> hullId;
+                    case "isMothballed", "isCivilian", "isFlagship" -> false;
+                    case "toString" -> "member:" + id + "/" + hullId;
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == args[0];
+                    default -> defaultValue(method.getReturnType());
+                });
+    }
+
 
     /** Records one mirror fleet's membership the way the pump does, and returns the fleet proxy. */
     private CampaignFleetAPI noteMirror(String playerId, String... memberIds) {
