@@ -103,6 +103,38 @@ public final class CoopUpdateInstaller {
     private CoopUpdateInstaller() {
     }
 
+    /**
+     * The name of a running process that holds this mod folder's jars, or {@code ""}.
+     *
+     * <p>Only {@code starsector.exe} is probed: it is the one holder whose name is unambiguous. The
+     * launcher's own lock cannot be detected this way (it is this very JVM), so a denied move is
+     * handled as a deferral instead - see {@link #applyStaged}.
+     */
+    static String busyProcess() {
+        try {
+            return ProcessHandle.allProcesses()
+                    .filter(p -> p.pid() != ProcessHandle.current().pid())
+                    .map(ProcessHandle::info)
+                    .map(ProcessHandle.Info::command)
+                    .filter(java.util.Optional::isPresent)
+                    .map(java.util.Optional::get)
+                    .map(CoopUpdateInstaller::fileNameOf)
+                    .filter(name -> name.equalsIgnoreCase("starsector.exe"))
+                    .findFirst()
+                    .orElse("");
+        } catch (RuntimeException ex) {
+            return "";
+        }
+    }
+
+    private static String fileNameOf(String command) {
+        if (command == null) {
+            return "";
+        }
+        int slash = Math.max(command.lastIndexOf('/'), command.lastIndexOf('\\'));
+        return slash < 0 ? command.trim() : command.substring(slash + 1).trim();
+    }
+
     /** True when {@code mods/coop.new} holds a complete staging folder for a later swap. */
     public static boolean isStaged(CoopInstallLayout layout) {
         if (layout == null) {
@@ -309,16 +341,37 @@ public final class CoopUpdateInstaller {
             return new UpdateResult(false, false, false, false, "", "", null, message, details);
         }
         boolean liveExists = Files.isDirectory(modDir);
-        if (liveExists && !liveVersion.isEmpty()
-                && CoopUpdateCheck.compare(toVersion, liveVersion) <= 0) {
+        boolean older = liveExists && !liveVersion.isEmpty()
+                && CoopUpdateCheck.compare(toVersion, liveVersion) < 0;
+        boolean sameVersion = liveExists && !liveVersion.isEmpty()
+                && CoopUpdateCheck.compare(toVersion, liveVersion) == 0;
+        String liveCommit = liveExists ? CoopBuildId.ofModFolder(modDir) : "";
+        String stagedCommit = CoopBuildId.ofModFolder(staging);
+        // Same version string is not the same program: two builds of 0.6.0 differ, and the launcher
+        // used to discard a legitimately newer staged build because the version matched ("The staged
+        // v0.6.0 is not newer than the installed v0.6.0; it was discarded" while the banner said an
+        // update was available). The commit decides; an unreadable commit never counts as "different".
+        boolean sameBuild = sameVersion
+                && (liveCommit.isEmpty() || stagedCommit.isEmpty() || liveCommit.equals(stagedCommit));
+        if (older || sameBuild) {
             deleteTree(staging);
             sweep(tempDir(layout));
-            String message = "The staged v" + toVersion + " is not newer than the installed v"
-                    + liveVersion + "; it was discarded and the mod is unchanged.";
+            String message = older
+                    ? "The staged v" + toVersion + " is not newer than the installed v" + liveVersion
+                            + " (older version); it was discarded and the mod is unchanged."
+                    : "The staged v" + toVersion + " is not newer than the installed v" + liveVersion
+                            + " (same build, commit " + (liveCommit.isEmpty() ? "unknown" : liveCommit)
+                            + "); it was discarded and the mod is unchanged.";
             details.add(message);
             LOG.warn(message);
             return new UpdateResult(false, false, false, false, liveVersion, toVersion, null,
                     message, details);
+        }
+        if (sameVersion) {
+            details.add("Same version v" + toVersion + " but a different build (installed "
+                    + (liveCommit.isEmpty() ? "unknown" : liveCommit) + ", staged "
+                    + (stagedCommit.isEmpty() ? "unknown" : stagedCommit) + "): installing.");
+            LOG.info(details.get(details.size() - 1));
         }
 
         Path modInfo = staging.resolve("mod_info.json");
@@ -346,6 +399,21 @@ public final class CoopUpdateInstaller {
             }
         }
 
+        // Preflight (live defect: "Could not move the current mod folder aside ... access denied"):
+        // a running starsector.exe holds the coop jars and the move fails with a raw Windows error.
+        // Say what is running instead, keep the staging folder, and let the next launcher start - the
+        // path that runs before the launcher's own jars are open - finish the swap.
+        String busy = busyProcess();
+        if (!busy.isEmpty()) {
+            String message = "The update is downloaded, but " + busy + " is still running."
+                    + " Nothing was changed: close it and start the Coop Launcher again, and the"
+                    + " update installs before the game window opens.";
+            details.add(message);
+            LOG.warn(message);
+            return new UpdateResult(false, true, false, false, liveVersion, toVersion, null,
+                    message, details);
+        }
+
         Path backup = liveExists ? uniqueBackup(modDir.resolveSibling(
                 modDir.getFileName() + CoopUpdatePlan.BACKUP_PREFIX
                         + CoopUpdatePlan.safeVersion(liveVersion))) : null;
@@ -368,7 +436,13 @@ public final class CoopUpdateInstaller {
                         LOG.error("Could not undo the half-made backup " + backup, undo);
                     }
                 }
-                String message = "Could not move the current mod folder aside: " + describe(ex)
+                boolean held = ex instanceof AccessDeniedException;
+                String message = held && restored
+                        ? "Windows would not let the launcher move " + modDir.getFileName()
+                                + " aside: the folder is still open (the Coop Launcher itself, or a"
+                                + " game/antivirus holding a jar). Nothing was changed - the update"
+                                + " installs on the next launcher start, before the window opens."
+                        : "Could not move the current mod folder aside: " + describe(ex)
                         + (restored ? ". Nothing was changed."
                         : ". The current version is intact in " + backup
                                 + "; rename it back to " + modDir.getFileName() + " by hand.");

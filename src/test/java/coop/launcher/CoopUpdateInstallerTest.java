@@ -232,6 +232,81 @@ class CoopUpdateInstallerTest {
     }
 
     @Test
+    void aStagedBuildOfTheSameVersionWithADifferentCommitIsInstalled(@TempDir Path temp)
+            throws Exception {
+        // Live defect: "The staged v0.6.0 is not newer than the installed v0.6.0; it was discarded"
+        // while the banner said an update was available. Two builds of one version are different
+        // programs; the commit in the jar manifest is what decides.
+        Path root = createInstall(temp, OLD_VERSION);
+        CoopInstallLayout layout = CoopInstallLayout.ofInstallRoot(root.toFile());
+        writeJar(root.resolve("mods/coop/jars/coop.jar"), "aaaa1111");
+        Path staging = root.resolve("mods/coop.new");
+        stageFolder(staging, OLD_VERSION);
+        writeJar(staging.resolve("jars/coop.jar"), "bbbb2222");
+        Files.writeString(staging.resolve("mod_info.json"),
+                "{\"id\":\"coop\",\"version\":\"" + OLD_VERSION + "\"}");
+        Files.writeString(staging.resolve(CoopUpdatePlan.MARKER_FILE),
+                "{\"fromVersion\":\"" + OLD_VERSION + "\",\"toVersion\":\"" + OLD_VERSION
+                        + "\",\"sha256\":\"" + "0".repeat(64) + "\"}");
+
+        CoopUpdateInstaller.UpdateResult result = CoopUpdateInstaller.applyStaged(layout, null);
+
+        assertTrue(result.ok(), result.summary());
+        assertEquals(OLD_VERSION, liveVersion(root));
+        assertEquals("bbbb2222", CoopBuildId.ofModFolder(root.resolve("mods/coop")),
+                "the staged build is the one in place now");
+        assertFalse(Files.exists(staging));
+    }
+
+    @Test
+    void aStagedBuildOfTheSameVersionAndCommitIsDiscarded(@TempDir Path temp) throws Exception {
+        Path root = createInstall(temp, OLD_VERSION);
+        CoopInstallLayout layout = CoopInstallLayout.ofInstallRoot(root.toFile());
+        writeJar(root.resolve("mods/coop/jars/coop.jar"), "aaaa1111");
+        Path staging = root.resolve("mods/coop.new");
+        stageFolder(staging, OLD_VERSION);
+        writeJar(staging.resolve("jars/coop.jar"), "aaaa1111");
+        Files.writeString(staging.resolve("mod_info.json"),
+                "{\"id\":\"coop\",\"version\":\"" + OLD_VERSION + "\"}");
+        Files.writeString(staging.resolve(CoopUpdatePlan.MARKER_FILE),
+                "{\"fromVersion\":\"" + OLD_VERSION + "\",\"toVersion\":\"" + OLD_VERSION
+                        + "\",\"sha256\":\"" + "0".repeat(64) + "\"}");
+
+        CoopUpdateInstaller.UpdateResult result = CoopUpdateInstaller.applyStaged(layout, null);
+
+        assertFalse(result.ok());
+        assertTrue(result.summary().contains("same build"), result.summary());
+        assertEquals("aaaa1111", CoopBuildId.ofModFolder(root.resolve("mods/coop")));
+        assertFalse(Files.exists(staging), "a stage that is the installed build is removed");
+    }
+
+    @Test
+    void aFolderWindowsWillNotLetGoIsADeferralRatherThanAFailure(@TempDir Path temp)
+            throws Exception {
+        // Live defect: "Could not move the current mod folder aside ... access denied" while the
+        // launcher or the game held a jar. The staging folder must survive for the next launcher
+        // start (which runs before the launcher's own jars are open), and the live mod must stay.
+        Path root = createInstall(temp, OLD_VERSION);
+        CoopInstallLayout layout = CoopInstallLayout.ofInstallRoot(root.toFile());
+        Path zip = writeReleaseZip(temp, NEW_VERSION);
+        assertTrue(stage(layout, zip, NEW_VERSION).ok());
+        Path staging = root.resolve("mods/coop.new");
+
+        CoopUpdateInstaller.Mover locked = (from, to) -> {
+            throw new java.nio.file.AccessDeniedException(from.toString());
+        };
+
+        CoopUpdateInstaller.UpdateResult result =
+                CoopUpdateInstaller.applyStaged(layout, null, locked);
+
+        assertFalse(result.ok());
+        assertTrue(result.accessDenied(), "the caller must be able to say 'close it and retry'");
+        assertTrue(result.summary().contains("next launcher start"), result.summary());
+        assertEquals(OLD_VERSION, liveVersion(root), "the live mod is untouched");
+        assertTrue(Files.isDirectory(staging), "the staged update waits for the next start");
+    }
+
+    @Test
     void aStagedReleaseIsPromotedWhenTheLiveFolderIsGone(@TempDir Path temp) throws Exception {
         Path root = createInstall(temp, OLD_VERSION);
         CoopInstallLayout layout = CoopInstallLayout.ofInstallRoot(root.toFile());
@@ -335,6 +410,25 @@ class CoopUpdateInstallerTest {
         Files.writeString(mod.resolve("jars/coop.jar"), "old-coop");
         Files.writeString(mod.resolve("jars/coop-forks.jar"), "old-forks");
         return root;
+    }
+
+    private static void stageFolder(Path staging, String version) throws IOException {
+        Files.createDirectories(staging.resolve("jars"));
+        Files.writeString(staging.resolve("jars/coop-forks.jar"), "staged-forks");
+    }
+
+    /** A minimal real jar carrying the build commit the launcher compares. */
+    private static void writeJar(Path jar, String commit) throws IOException {
+        Files.createDirectories(jar.getParent());
+        java.util.jar.Manifest manifest = new java.util.jar.Manifest();
+        manifest.getMainAttributes().put(java.util.jar.Attributes.Name.MANIFEST_VERSION, "1.0");
+        manifest.getMainAttributes().putValue(CoopBuildId.MANIFEST_KEY, commit);
+        try (java.util.jar.JarOutputStream out =
+                     new java.util.jar.JarOutputStream(Files.newOutputStream(jar), manifest)) {
+            out.putNextEntry(new java.util.zip.ZipEntry("placeholder.txt"));
+            out.write("built".getBytes(StandardCharsets.UTF_8));
+            out.closeEntry();
+        }
     }
 
     private static Path writeReleaseZip(Path temp, String version) throws IOException {
