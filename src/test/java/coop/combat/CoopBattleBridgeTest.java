@@ -18,6 +18,7 @@ import com.fs.starfarer.api.impl.campaign.ids.Factions;
 import com.fs.starfarer.api.fleet.FleetGoal;
 import com.fs.starfarer.api.util.Misc;
 import coop.ambient.CoopLightBridge;
+import coop.combat.live.CoopArenaMarker;
 import coop.fleet.CoopMirrorTags;
 import coop.net.CoopConnectionRole;
 import coop.net.CoopMessages;
@@ -74,6 +75,57 @@ class CoopBattleBridgeTest {
         assertTrue(fixture.pause.eitherInCombat());
         assertTrue(fixture.pause.effectivePaused());
         assertEquals(CoopMessages.Type.BATTLE_BEGIN, fixture.service.sent.get(0).type());
+    }
+
+    // ---- the arena is an engine fact, not a session flag (feat/arena-guard) ------------------------
+
+    /**
+     * The reported bug, headless: the client arena's session is gone (role=NONE, so
+     * {@code isClientArenaActive()} is false) while the engine is still inside the battle. Every
+     * leftover frame used to pass {@code isCampaignBattle()} and become a second {@code BATTLE_BEGIN}
+     * for the same fight, with the arena's dummy fleet as the enemy. The tag on the arena's fleets is
+     * the fact that survives the session.
+     */
+    @Test
+    void anArenaFrameAfterTheSessionClosedIsNotAnnouncedAsACampaignBattle() {
+        Fixture fixture = Fixture.host();
+        CombatEngineAPI arena = arenaEngine(true);
+
+        fixture.bridge.onCombatFrame(arena, 1000L);
+        fixture.bridge.onCombatFrame(arena, 1100L);
+
+        assertFalse(fixture.bridge.isLocalBattleActive(),
+                "an arena frame must never become a local campaign battle");
+        assertTrue(fixture.service.sent.isEmpty(),
+                "no BATTLE_BEGIN/status for the arena's throwaway fleets");
+        assertFalse(fixture.pause.eitherInCombat(),
+                "and no shared combat pause for a fight that is not the partner's either");
+    }
+
+    @Test
+    void anArenaFrameIsNotAnnouncedEvenWhenOnlyTheFleetNamesSaySo() {
+        Fixture fixture = Fixture.host();
+
+        fixture.bridge.onCombatFrame(arenaEngine(false), 1000L);
+
+        assertFalse(fixture.bridge.isLocalBattleActive());
+        assertTrue(fixture.service.sent.isEmpty());
+    }
+
+    @Test
+    void aRealCampaignBattleIsStillAnnouncedExactlyOnce() {
+        Fixture fixture = Fixture.host();
+        CombatEngineAPI battle = combatEngine(List.of(), false,
+                context(fleet("Player Fleet", null), fleet("Pirate Raiders", null)));
+
+        fixture.bridge.onCombatFrame(battle, 1000L);
+        fixture.bridge.onCombatFrame(battle, 1200L);
+
+        assertEquals(1, fixture.service.sent.stream()
+                        .filter(message -> message.type() == CoopMessages.Type.BATTLE_BEGIN).count(),
+                "the second frame of the same fight must not begin it again");
+        assertTrue(fixture.bridge.isLocalBattleActive());
+        assertTrue(fixture.pause.eitherInCombat());
     }
 
     @Test
@@ -1164,6 +1216,33 @@ class CoopBattleBridgeTest {
     }
 
     // ---- engine proxies ---------------------------------------------------------------------------
+
+    /**
+     * An arena's engine as the bridge sees it after the arena's session closed: the two throwaway
+     * fleets in the battle context, tagged (or, in the fallback case, only named) like the launch
+     * leaves them.
+     */
+    private static CombatEngineAPI arenaEngine(boolean tagged) {
+        Object ally = fleet("Co-op Live", null);
+        Object enemy = fleet("Opposing", null);
+        if (tagged) {
+            CoopArenaMarker.markArenaFleet((CampaignFleetAPI) ally);
+            CoopArenaMarker.markArenaFleet((CampaignFleetAPI) enemy);
+        }
+        return combatEngine(List.of(), false, context(ally, enemy));
+    }
+
+    private static BattleCreationContext context(Object ally, Object enemy) {
+        // The constructor reads Global.getSettings() (escape distances); headless there is none.
+        SettingsAPI previous = Global.getSettings();
+        try {
+            Global.setSettings(ApiProxies.whiteSettings());
+            return new BattleCreationContext((CampaignFleetAPI) ally, FleetGoal.ATTACK,
+                    (CampaignFleetAPI) enemy, FleetGoal.ATTACK);
+        } finally {
+            Global.setSettings(previous);
+        }
+    }
 
     private static CombatEngineAPI combatEngine(List<Object> ships, boolean simulation) {
         return combatEngine(ships, simulation, null);

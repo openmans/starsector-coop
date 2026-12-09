@@ -1396,6 +1396,11 @@ public class CoopNetPump implements EveryFrameScript {
             }
 
             @Override
+            public String lastArenaBattleId() {
+                return lastClientArenaBattleId;
+            }
+
+            @Override
             public void onClientPreCoreInput(
                     java.util.List<com.fs.starfarer.api.input.InputEventAPI> events) {
                 // R11: the sandbox panel owns its keys and clicks while it is open. Checked before
@@ -6859,6 +6864,12 @@ public class CoopNetPump implements EveryFrameScript {
     private static final long BATTLE_REENTRY_WAIT_MILLIS = 8_000L;
     private long lastLiveCombatStatsAtMillis;
     private long liveCombatArenaLaunchedAtMillis;
+    /**
+     * The battle id of the arena this side started, kept after the arena's session is closed.
+     * Diagnostic only: the bridge's combat-frame line names the battle it is refusing to announce,
+     * and by then {@code liveCombatSession.battleId()} is already cleared by {@code endBattle()}.
+     */
+    private String lastClientArenaBattleId = "";
     /** R8.9: when the guest's post-resume battle reentry was armed; 0 = not armed. */
     private long battleReentryArmedAtMillis;
     /**
@@ -6930,6 +6941,7 @@ public class CoopNetPump implements EveryFrameScript {
             } else if (type == CoopMessages.Type.BATTLE_END) {
                 // If partner is in our live combat puppet arena, exit cleanly on BATTLE_END too
                 if (liveCombatSession.role() == coop.combat.live.CoopLiveCombatSession.Role.CLIENT) {
+                    noteClientArenaClosedBeforeEngine("BATTLE_END arrived while the arena was up");
                     if (liveCombatClient != null) {
                         liveCombatClient.forceExit(engine);
                     }
@@ -13676,6 +13688,14 @@ public class CoopNetPump implements EveryFrameScript {
                     com.fs.starfarer.api.Global.getFactory().createEmptyFleet("player", "PvP Duel", true);
             com.fs.starfarer.api.campaign.CampaignFleetAPI enemies =
                     com.fs.starfarer.api.Global.getFactory().createEmptyFleet("pirates", "PvP Opponent", true);
+            // Same engine-side mark as the live arena: a duel whose session closes before the engine
+            // leaves the battle must not surface as a campaign battle either.
+            coop.combat.live.CoopArenaMarker.markArenaFleet(allies);
+            coop.combat.live.CoopArenaMarker.markArenaFleet(enemies);
+            lastClientArenaBattleId = setup.arenaId();
+            CoopLog.info(CoopNetPump.class, "Coop PvP arena tagged fleets allies="
+                    + fleetIdForLog(allies) + " enemies=" + fleetIdForLog(enemies)
+                    + " battle=" + orDash(lastClientArenaBattleId));
             try {
                 com.fs.starfarer.api.characters.PersonAPI commander = sector.getPlayerPerson();
                 if (commander == null) {
@@ -14118,6 +14138,14 @@ public class CoopNetPump implements EveryFrameScript {
             com.fs.starfarer.api.campaign.CampaignFleetAPI enemies =
                     com.fs.starfarer.api.Global.getFactory().createEmptyFleet("pirates",
                             "Sparring Target", true);
+            // The sandbox range is an arena too: tag it in the engine, so a range whose session closes
+            // before the engine leaves the battle is never re-announced as a campaign battle.
+            coop.combat.live.CoopArenaMarker.markArenaFleet(allies);
+            coop.combat.live.CoopArenaMarker.markArenaFleet(enemies);
+            lastClientArenaBattleId = setup.arenaId();
+            CoopLog.info(CoopNetPump.class, "Coop sandbox arena tagged fleets allies="
+                    + fleetIdForLog(allies) + " enemies=" + fleetIdForLog(enemies)
+                    + " battle=" + orDash(lastClientArenaBattleId));
             try {
                 com.fs.starfarer.api.characters.PersonAPI commander = sector.getPlayerPerson();
                 if (commander == null) {
@@ -18236,6 +18264,7 @@ public class CoopNetPump implements EveryFrameScript {
                 // cost it nothing.
                 if (liveCombatSession.role() == coop.combat.live.CoopLiveCombatSession.Role.CLIENT) {
                     clientArenaLostToDrop = true;
+                    noteClientArenaClosedBeforeEngine("the link dropped during the arena");
                 }
                 if (liveCombatAuthority != null) liveCombatAuthority.resetState();
                 if (liveCombatClient != null) liveCombatClient.resetState();
@@ -18520,6 +18549,50 @@ public class CoopNetPump implements EveryFrameScript {
 
 
     /**
+     * The arena's session can be closed while the engine is still inside that battle: an inbound
+     * {@code BATTLE_END} arrives mid-combat, the link dies, the launch watchdog fires. The bridge
+     * classifies the leftover frames by the ENGINE's arena tag ({@code CoopArenaMarker}), never by
+     * this flag, so they stay an arena - this line is what makes the transition readable, and what
+     * ties a phantom-free log to the session that closed early.
+     */
+    private void noteClientArenaClosedBeforeEngine(String reason) {
+        if (liveCombatSession.role() != coop.combat.live.CoopLiveCombatSession.Role.CLIENT) {
+            return;
+        }
+        String battleId = liveCombatSession.battleId();
+        boolean engineUp;
+        try {
+            engineUp = com.fs.starfarer.api.Global.getCombatEngine() != null;
+        } catch (RuntimeException | LinkageError ex) {
+            engineUp = false;
+        }
+        if (!engineUp) {
+            return;
+        }
+        CoopLog.warn(CoopNetPump.class, "Coop live combat: client arena session closed while the"
+                + " engine battle was still up (role->NONE); remaining arena frames must not be"
+                + " classified as a campaign battle battleId=" + orDash(battleId)
+                + " reason=" + reason);
+    }
+
+    /** A fleet's engine id for a log line; empty when the engine refuses the read. */
+    private static String fleetIdForLog(com.fs.starfarer.api.campaign.CampaignFleetAPI fleet) {
+        if (fleet == null) {
+            return "-";
+        }
+        try {
+            String id = fleet.getId();
+            return id == null || id.isEmpty() ? "-" : id;
+        } catch (RuntimeException | LinkageError ex) {
+            return "-";
+        }
+    }
+
+    private static String orDash(String value) {
+        return value == null || value.isEmpty() ? "-" : value;
+    }
+
+    /**
      * Launches an isolated native {@code CombatEngineAPI} puppet arena on the joining partner using
      * temporary in-memory fleets (never placed in any star system so campaign state stays untouched).
      */
@@ -18565,6 +18638,15 @@ public class CoopNetPump implements EveryFrameScript {
 
             CampaignFleetAPI dummyAllies = Global.getFactory().createEmptyFleet("player", "Co-op Live", true);
             CampaignFleetAPI dummyEnemies = Global.getFactory().createEmptyFleet("pirates", "Opposing", true);
+            // Engine-side arena identity, set before anything can fail: the bridge classifies a combat
+            // frame by these fleets, not by this session's flag, so the leftover frames of an arena
+            // whose session closed early stay an arena instead of becoming a phantom campaign battle.
+            coop.combat.live.CoopArenaMarker.markArenaFleet(dummyAllies);
+            coop.combat.live.CoopArenaMarker.markArenaFleet(dummyEnemies);
+            lastClientArenaBattleId = liveCombatSession.battleId();
+            CoopLog.info(CoopNetPump.class, "Coop live combat arena tagged fleets allies="
+                    + fleetIdForLog(dummyAllies) + " enemies=" + fleetIdForLog(dummyEnemies)
+                    + " battle=" + orDash(lastClientArenaBattleId));
             // A fleet with no commander has no command-point pool, and the arena then opened with
             // 0 CP instead of the vanilla 5. The commander must be the player's own person so the
             // pool comes from their skills; a throwaway person is the fallback for a campaign that

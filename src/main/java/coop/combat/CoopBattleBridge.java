@@ -13,6 +13,8 @@ import com.fs.starfarer.api.combat.CombatEngineAPI;
 import com.fs.starfarer.api.combat.ShipAPI;
 import com.fs.starfarer.api.fleet.FleetGoal;
 import com.fs.starfarer.api.fleet.FleetMemberAPI;
+import coop.combat.live.CoopArenaGuard;
+import coop.combat.live.CoopArenaMarker;
 import coop.config.CoopOptionsRegistry;
 import coop.fleet.CoopFleetSnapshot;
 import coop.fleet.CoopFleetSnapshotFactory;
@@ -186,6 +188,16 @@ public final class CoopBattleBridge {
     private boolean localBattleActive;
     private boolean sawCombatFrame;
     private boolean localBattleEndSent;
+    /**
+     * True when the frame that announced this battle carried the arena's marker. In practice that
+     * can only be false - {@link CoopArenaGuard} never announces an arena frame - so the two values
+     * are an invariant the log states rather than a branch: {@code fromArena=true} on a
+     * {@code BATTLE_BEGIN} line would mean the guard let an arena through.
+     */
+    private boolean localBattleFromArena;
+    /** Last frame decision, so the one-line combat-frame log prints on the edge, not 60 times a second. */
+    private CoopArenaGuard.Decision lastFrameDecision;
+    private long ignoredFrameLogSkips;
     private String localBattleId = "";
     private String localEnemySummary = "";
     private long localBattleBeganAtMillis;
@@ -1232,6 +1244,15 @@ public final class CoopBattleBridge {
          */
         default void onClientPreCoreInput(List<com.fs.starfarer.api.input.InputEventAPI> events) {
         }
+
+        /**
+         * The battle id of the arena this side started, kept after the session that launched it is
+         * closed. Read only by the combat-frame diagnostic line, which otherwise has no name for a
+         * battle it is refusing to announce. Empty by default.
+         */
+        default String lastArenaBattleId() {
+            return "";
+        }
     }
 
     private LiveCombatHook liveCombatHook;
@@ -1349,12 +1370,23 @@ public final class CoopBattleBridge {
                 service.flushOutbound();
                 return;
             }
-            if (!isCampaignBattle(engine)) {
-                return;
-            }
+            // The engine side of the arena, independent of the session that launched it: both
+            // throwaway fleets carry CoopArenaMarker's tag, and the engine's battle context still
+            // names them after the session is gone (an inbound BATTLE_END arriving mid-combat, a
+            // dead link, the arena watchdog). Whatever closed the session, an arena frame is not a
+            // campaign battle of this client's and must not be announced as one. The same read also
+            // answers the old isCampaignBattle() question - refit simulator, mission sim, title
+            // screen - so it is asked once per frame, here.
+            EngineFrame frame = EngineFrame.read(engine);
+            CoopArenaGuard.Decision decision = CoopArenaGuard.shouldAnnounceLocalBattle(
+                    frame.arenaTagged(), frame.arenaNamed(), localBattleActive, frame.campaignBattle());
             boolean fromHandoff = !engageDialogFleetId.isEmpty();
             List<String> opponents = null;
             if (!localBattleActive) {
+                logCombatFrameDecision(frame, decision);
+                if (!decision.announces()) {
+                    return;
+                }
                 // The kind cannot be read off the engine — a handoff battle and a right-click battle
                 // enter combat through the identical dialog seam — so it is carried in from the
                 // encounter this client was pushed into, if any.
@@ -1372,7 +1404,8 @@ public final class CoopBattleBridge {
                 beginLocalBattle(engine,
                         fromHandoff ? CoopMessages.BattleKind.ENGAGE_GUEST : CoopMessages.BattleKind.PLAYER,
                         enemy.isEmpty() ? engageDialogFleetName : enemy,
-                        opponents);
+                        opponents,
+                        frame.arenaTaggedOrNamed(), frame.otherFleetId(), frame.inCampaign());
                 engageDialogBecameBattle |= fromHandoff;
             }
             // R9.3: the ally poll goes here, right behind the battle's own begin edge and before
@@ -1420,6 +1453,78 @@ public final class CoopBattleBridge {
         } catch (RuntimeException | LinkageError ex) {
             return false;
         }
+    }
+
+    /**
+     * What one combat frame says about itself: the engine's state flags kept apart (the diagnostic
+     * line names each), the opposing fleet it names, and whether the engine itself calls this battle
+     * an arena. Read once per frame - every read is an engine call and every one of them can throw.
+     */
+    private record EngineFrame(boolean inCampaign, boolean inCampaignSim, boolean simulation,
+                               String otherFleetId, String otherFleetName,
+                               boolean arenaTagged, boolean arenaNamed) {
+
+        boolean campaignBattle() {
+            return inCampaign && !inCampaignSim && !simulation;
+        }
+
+        boolean arenaTaggedOrNamed() {
+            return arenaTagged || arenaNamed;
+        }
+
+        static EngineFrame read(CombatEngineAPI engine) {
+            boolean inCampaign = false;
+            boolean inCampaignSim = false;
+            boolean simulation = false;
+            try {
+                inCampaign = engine.isInCampaign();
+                inCampaignSim = engine.isInCampaignSim();
+                simulation = engine.isSimulation();
+            } catch (RuntimeException | LinkageError ex) {
+                // Unreadable engine state counts as "not a campaign battle", exactly as
+                // isCampaignBattle answers it: no announcement is safer than a phantom one.
+            }
+            String otherFleetId = "";
+            String otherFleetName = "";
+            try {
+                BattleCreationContext context = engine.getContext();
+                CampaignFleetAPI other = context == null ? null : context.getOtherFleet();
+                if (other != null) {
+                    otherFleetId = safeId(other);
+                    otherFleetName = safeName(other);
+                }
+            } catch (RuntimeException | LinkageError ignored) {
+                // Diagnostic only; the arena check below reads the context on its own.
+            }
+            return new EngineFrame(inCampaign, inCampaignSim, simulation, otherFleetId, otherFleetName,
+                    CoopArenaMarker.isArenaBattle(engine), CoopArenaMarker.isArenaBattleByName(engine));
+        }
+    }
+
+    /**
+     * The one line a post-mortem greps: which frame, what the engine said, and whether it became a
+     * battle. Printed on the decision edge, then once every five seconds while the frame keeps being
+     * refused (a closed arena leaves a handful of frames; a simulator can leave hundreds).
+     */
+    private void logCombatFrameDecision(EngineFrame frame, CoopArenaGuard.Decision decision) {
+        if (decision == lastFrameDecision && !decision.announces()
+                && ++ignoredFrameLogSkips % 300 != 0) {
+            return;
+        }
+        ignoredFrameLogSkips = 0L;
+        lastFrameDecision = decision;
+        LiveCombatHook hook = liveCombatHook;
+        String battle = !localBattleId.isEmpty() ? localBattleId
+                : hook == null ? "" : hook.lastArenaBattleId();
+        CoopLog.info(CoopBattleBridge.class, "Coop combat frame: localBattleActive=" + localBattleActive
+                + " arenaGuard=" + (decision != CoopArenaGuard.Decision.ANNOUNCE)
+                + " arenaTag=" + frame.arenaTagged()
+                + " inCampaign=" + frame.inCampaign()
+                + " inCampaignSim=" + frame.inCampaignSim()
+                + " isSim=" + frame.simulation()
+                + " ctxOther=" + (frame.otherFleetName().isEmpty() ? "-" : frame.otherFleetName())
+                + " battle=" + (battle == null || battle.isEmpty() ? "-" : battle)
+                + " -> " + decision.outcome());
     }
 
     // ---- campaign-thread entry point -------------------------------------------------------------
@@ -1736,10 +1841,13 @@ public final class CoopBattleBridge {
     // ---- engaging side ---------------------------------------------------------------------------
 
     private void beginLocalBattle(CombatEngineAPI engine, CoopMessages.BattleKind kind,
-                                  String enemySummary, List<String> npcFleetIds) {
+                                  String enemySummary, List<String> npcFleetIds,
+                                  boolean fromArena, String ctxOtherFleetId,
+                                  boolean engineIsInCampaign) {
         sessionWasActive = true;
         localBattleActive = true;
         localBattleEndSent = false;
+        localBattleFromArena = fromArena;
         sawCombatFrame = engine != null;
         // A new fight deploys the mirrors afresh: the previous battle's "already spawned" latch must
         // not suppress a hull that is legitimately in this one too.
@@ -1772,7 +1880,11 @@ public final class CoopBattleBridge {
         }
         CoopLog.info(CoopBattleBridge.class, "Coop BATTLE_BEGIN sent battleId=" + localBattleId
                 + " kind=" + kind + " enemy=" + localEnemySummary
-                + " npcFleetIds=" + joinIds(localBattleNpcFleetIds));
+                + " npcFleetIds=" + joinIds(localBattleNpcFleetIds)
+                + " fromArena=" + fromArena
+                + " ctxOtherFleetId=" + (ctxOtherFleetId == null || ctxOtherFleetId.isEmpty()
+                        ? "-" : ctxOtherFleetId)
+                + " engineIsInCampaign=" + engineIsInCampaign);
         // Phase 15: freeze the guest's mirrors of these fleets now — see BattleFleetListener for why
         // waiting until battle end loses the race against the inbound NPC_FLEET_SET backlog.
         notifyBattleBegun(List.copyOf(localBattleNpcFleetIds));
@@ -1822,7 +1934,7 @@ public final class CoopBattleBridge {
         service.flushOutbound();
         localBattleEndSent = true;
         CoopLog.info(CoopBattleBridge.class, "Coop BATTLE_END sent battleId=" + battleId
-                + " outcome=" + outcome);
+                + " outcome=" + outcome + " fromArena=" + localBattleFromArena);
         // Phase 15: tell the world the fight is over now (cooldowns / mirror freeze), and park the
         // campaign result until vanilla has finished applying it behind the encounter dialog.
         notifyBattleConcluded(npcFleetIds, true);
@@ -2361,7 +2473,9 @@ public final class CoopBattleBridge {
                 + " — the guest gets the deployment screen with no encounter options");
         // On this path BATTLE_BEGIN goes out (and is flushed) BEFORE the state transition, so the
         // partner is paused and watching for the whole battle rather than from the moment it ends.
-        beginLocalBattle(null, CoopMessages.BattleKind.ENGAGE_GUEST, fleetName, List.of(coopFleetId));
+        // No combat frame exists yet: the fleets are real campaign fleets, so this is never an arena.
+        beginLocalBattle(null, CoopMessages.BattleKind.ENGAGE_GUEST, fleetName, List.of(coopFleetId),
+                false, safeId(mirror), false);
         try {
             ui.startBattle(new BattleCreationContext(player, FleetGoal.ATTACK, mirror, FleetGoal.ATTACK));
             CoopLog.info(CoopBattleBridge.class, "Coop ENGAGE_GUEST startBattle issued vs " + fleetName);
