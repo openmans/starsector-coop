@@ -28,6 +28,7 @@ import org.lwjgl.util.vector.Vector2f;
 
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -104,13 +105,10 @@ import java.util.function.IntSupplier;
  *
  * <h2>The one load-bearing protection (unchanged)</h2>
  * {@code mirror.getBattle() != null} &rarr; {@code battle.leave(mirror, false)} is a
- * <b>recovery path, not an assertion</b>. The battle <em>pull-in</em> path bypasses
- * {@code canBeEngaged()} entirely: {@code FleetInteractionDialogPluginImpl.pullInNearbyFleets} runs
- * whenever the host opens any vanilla fleet dialog, honours only
- * {@link MemFlags#FLEET_IGNORES_OTHER_FLEETS}, and grants player-faction fleets (the mirror) a 700 su
- * join radius. The mirror carries that flag, but the eject stays because pull-in is reachable in
- * ordinary host play and a silently autoresolved mirror corrupts a fleet whose owner was never in a
- * battle. It runs every frame; everything else runs on {@link #SCAN_INTERVAL_MILLIS}.
+ * <b>holding path, not an assertion</b>. A mirror stays in a battle only when its owner decided
+ * <em>that</em> battle ({@link CoopMirrorTags#ENGAGEMENT_CONSENT_FLAG}, written by an explicit ally
+ * join); with no decision it is held out every frame, which leaves the fleets engaged and nothing
+ * resolved — never an auto-resolved fight the owner never saw (R13 live defect, 0.6.5).
  *
  * <h2>Pause: the world stops, so the handoff stops (2026-09-06 smoke)</h2>
  * A paused {@code CampaignEngine} still advances every {@code EveryFrameScript} with {@code amount=0},
@@ -401,6 +399,11 @@ public final class CoopNpcThreatWatcher {
     /** Edge latch so the pause hold logs once per pause rather than once per frame. */
     private boolean pauseHoldLogged;
     private int ejectCount;
+    /**
+     * The battle each mirror was last reported as held in, by fleet identity: the hold WARN is one line
+     * per battle, not one per frame (the eject itself still runs every frame).
+     */
+    private final IdentityHashMap<CampaignFleetAPI, BattleAPI> heldBattleLogged = new IdentityHashMap<>();
     private int graceAppliedCount;
 
     /** Loopback/test constructor: no link measurement, so the handoff keeps its Phase 14 geometry. */
@@ -888,16 +891,17 @@ public final class CoopNpcThreatWatcher {
      * host battle without ever consulting {@code canBeEngaged()}; leaving it there means silent
      * autoresolve rounds against a fleet whose owner is not in a battle.
      *
-     * <p><b>Unless the owner invited it (Phase 33).</b> A mirror whose
-     * {@link CoopMirrorTags#ALLY_ALLOWED_FLAG} is set is in that battle because its owner turned
-     * {@code coop_ally} on, and the losses are the point; ejecting it would undo the feature every
-     * frame. The flag is written from the owner's snapshot by
-     * {@code CoopFleetMirror.applyPlayerMirrorPosture}, so it can only be true while the owner's
-     * consent is live. Everything else — an NPC mirror, a partner mirror whose owner said no —
-     * still gets the eject and its WARN.
+     * <p><b>The owner's decision comes first (R13 live defect, 0.6.5).</b> A mirror whose owner
+     * turned {@code coop_ally} on may fight — but only in a battle the owner actually chose. The
+     * standing toggle is availability, not consent: pirates engaged the partner mirror in hyperspace,
+     * the toggle was on, vanilla resolved the fight between two AI fleets and the result was applied
+     * to a fleet whose owner never saw a dialog. So the eject now asks
+     * {@link CoopMirrorTags#ENGAGEMENT_CONSENT_FLAG} — written only by an explicit ally join and
+     * cleared when the battle ends — and, with no stamp, holds the mirror out of the battle with its
+     * WARN. Held means exactly that: the fleets stay engaged and nothing is resolved.
      */
     void ejectFromBattleIfNeeded(CampaignFleetAPI mirror) {
-        if (allyAllowed(mirror)) {
+        if (mirror == null) {
             return;
         }
         BattleAPI battle;
@@ -907,15 +911,77 @@ public final class CoopNpcThreatWatcher {
             return;
         }
         if (battle == null) {
+            // No fight: the consent stamp is one battle long and this one is over.
+            clearEngagementConsent(mirror);
+            heldBattleLogged.remove(mirror);
             return;
         }
+        if (mustHoldBattle(allyAllowed(mirror), battleConsent(mirror) != null)) {
+            ejectBattle(mirror, battle, "the owner has not decided this engagement");
+            return;
+        }
+        heldBattleLogged.remove(mirror);
+    }
+
+    /**
+     * Pure: may {@code mirror} stay in this battle, or is it held? Package private as the test seam —
+     * this is the whole rule, and it needs no engine. A toggle that is off holds the mirror always (the
+     * pre-0.1.4 behaviour); a toggle that is on holds it unless the owner decided <em>this</em>
+     * engagement.
+     */
+    static boolean mustHoldBattle(boolean allyToggleOn, boolean ownerDecidedThisBattle) {
+        if (!allyToggleOn) {
+            return true;
+        }
+        return CoopEngagementConsent.holdsFleetsEngaged(
+                CoopEngagementConsent.observed(ownerDecidedThisBattle));
+    }
+
+    /**
+     * Whether the owner of {@code mirror} made an explicit decision about the battle it is in now.
+     * Null when the fleet cannot answer — which is held, never simulated.
+     */
+    static CoopEngagementConsent.Choice battleConsent(CampaignFleetAPI mirror) {
+        if (mirror == null) {
+            return null;
+        }
+        try {
+            MemoryAPI memory = mirror.getMemoryWithoutUpdate();
+            if (memory == null) {
+                return null;
+            }
+            return CoopEngagementConsent.observed(
+                    memory.getBoolean(CoopMirrorTags.ENGAGEMENT_CONSENT_FLAG));
+        } catch (RuntimeException | LinkageError ignored) {
+            // A mirror that cannot answer for its memory has not consented to anything.
+            return null;
+        }
+    }
+
+    private void clearEngagementConsent(CampaignFleetAPI mirror) {
+        try {
+            MemoryAPI memory = mirror.getMemoryWithoutUpdate();
+            if (memory != null && memory.contains(CoopMirrorTags.ENGAGEMENT_CONSENT_FLAG)) {
+                memory.unset(CoopMirrorTags.ENGAGEMENT_CONSENT_FLAG);
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // Nothing to clear on a fleet that cannot answer for its memory.
+        }
+    }
+
+    /** Leaves the battle, logging the first hold of each battle rather than one line a frame. */
+    private void ejectBattle(CampaignFleetAPI mirror, BattleAPI battle, String reason) {
         ejectCount++;
+        boolean firstForThisBattle = heldBattleLogged.put(mirror, battle) != battle;
         try {
             battle.leave(mirror, false);
-            CoopLog.warn(CoopNpcThreatWatcher.class, "Coop EJECTED the guest mirror from a battle it was"
-                    + " pulled into (eject #" + ejectCount + ", stillInBattle="
-                    + (safeBattle(mirror) != null) + "). This is the pull-in path"
-                    + " (FleetInteractionDialogPluginImpl.pullInNearbyFleets), not a shield failure.");
+            detachIfBattleForgotIt(mirror, battle);
+            if (firstForThisBattle) {
+                CoopLog.warn(CoopNpcThreatWatcher.class, "Coop HELD the guest mirror out of a battle"
+                        + " (eject #" + ejectCount + ", " + reason + ", stillInBattle="
+                        + (safeBattle(mirror) != null) + "). Nothing is resolved for the owner until"
+                        + " the owner engages, watches or sims; the fleets stay engaged.");
+            }
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopNpcThreatWatcher.class, "Coop FAILED to eject the guest mirror from a battle"
                     + " — autoresolve may damage a fleet whose owner is not fighting", ex);
@@ -923,10 +989,34 @@ public final class CoopNpcThreatWatcher {
     }
 
     /**
-     * Whether this fleet's owner has consented to it fighting as an AI ally (Phase 33). Read off
-     * fleet memory rather than asked of {@code CoopFleetMirror}, because this class holds a
-     * {@code CampaignFleetAPI} and nothing else; an absent flag — every NPC mirror, and a partner
-     * mirror with the toggle off — is false, which is exactly the pre-0.1.4 behaviour.
+     * Vanilla keeps the battle object on a fleet that has left it, which is the state 0.6.5's crash
+     * came from ({@code getSideFor(fleet) == null} inside the encounter dialog's disengage probe). A
+     * held mirror is exactly a fleet that just left a battle, so the reference is cleared here as
+     * well instead of waiting for the pump's once-a-second sweep, which only covers the player's own
+     * location.
+     */
+    private static void detachIfBattleForgotIt(CampaignFleetAPI mirror, BattleAPI battle) {
+        try {
+            if (mirror.getBattle() != battle) {
+                return;
+            }
+            if (battle.getSideFor(mirror) != null) {
+                return;
+            }
+            mirror.setBattle(null);
+        } catch (RuntimeException | LinkageError ignored) {
+            // A battle mid-teardown: nothing to detach here, and the sweep will see it next pass.
+        }
+    }
+
+    /**
+     * Whether this fleet's owner allows it to fight as an AI ally at all (Phase 33). This is the
+     * <em>standing availability</em> — the {@code coop_ally} toggle — not an answer to any particular
+     * engagement: the per-battle decision is {@link #battleConsent(CampaignFleetAPI)}, and
+     * {@link #mustHoldBattle(boolean, boolean)} needs both. Read off fleet memory rather than asked of
+     * {@code CoopFleetMirror}, because this class holds a {@code CampaignFleetAPI} and nothing else; an
+     * absent flag — every NPC mirror, and a partner mirror with the toggle off — is false, which is
+     * exactly the pre-0.1.4 behaviour.
      */
     static boolean allyAllowed(CampaignFleetAPI mirror) {
         if (mirror == null) {

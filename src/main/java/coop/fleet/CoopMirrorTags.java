@@ -26,6 +26,19 @@ public final class CoopMirrorTags {
      */
     public static final String ALLY_ALLOWED_FLAG = "$coopAllyAllowed";
 
+    /**
+     * The owner's explicit decision about one <em>particular</em> engagement the mirror is in: set by
+     * {@code CoopAllyReinforceCoordinator.joinMirrorIntoBattle} when the owner accepted an ally-join
+     * offer (the encounter dialog's "join"), and cleared when that battle ends.
+     *
+     * <p>It exists because {@link #ALLY_ALLOWED_FLAG} is a standing availability and was being read as
+     * consent for every fight the mirror was pulled into: vanilla then resolved the fight between two
+     * AI fleets and the losses were applied to a fleet whose owner never chose anything. Absent means
+     * "not decided", which is held — fleets engaged, no result — never simulated.
+     */
+    public static final String ENGAGEMENT_CONSENT_FLAG = "$coopEngagementConsent";
+
+
     private CoopMirrorTags() {
     }
 }

@@ -3,6 +3,7 @@ package coop.fleet;
 import com.fs.starfarer.api.campaign.BattleAPI;
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
 import com.fs.starfarer.api.campaign.FleetDataAPI;
+import com.fs.starfarer.api.campaign.rules.MemoryAPI;
 import com.fs.starfarer.api.fleet.FleetMemberAPI;
 import com.fs.starfarer.api.fleet.FleetMemberStatusAPI;
 import com.fs.starfarer.api.fleet.RepairTrackerAPI;
@@ -381,6 +382,12 @@ class CoopAllyBattleTrackerTest {
         final List<FakeMember> members = new ArrayList<>();
         final Map<String, String> senderIds = new LinkedHashMap<>();
         BattleAPI battle;
+        /**
+         * R13: a mirror in this suite is one whose owner accepted the fight — the ally join that
+         * writes the per-battle consent stamp. A mirror with no such stamp is held and produces
+         * nothing; that case lives in {@link CoopAllyBattleConsentTest}.
+         */
+        boolean engagementConsent = true;
 
         FakeMirror(String... engineIds) {
             for (String engineId : engineIds) {
@@ -403,6 +410,17 @@ class CoopAllyBattleTrackerTest {
         }
 
         CampaignFleetAPI fleet() {
+            MemoryAPI memory = (MemoryAPI) Proxy.newProxyInstance(
+                    MemoryAPI.class.getClassLoader(), new Class<?>[] {MemoryAPI.class},
+                    (proxy, method, args) -> switch (method.getName()) {
+                        case "getBoolean", "contains" -> args != null
+                                && CoopMirrorTags.ENGAGEMENT_CONSENT_FLAG.equals(args[0])
+                                && engagementConsent;
+                        case "toString" -> "Memory";
+                        case "hashCode" -> System.identityHashCode(proxy);
+                        case "equals" -> proxy == args[0];
+                        default -> defaultValue(method.getReturnType());
+                    });
             FleetDataAPI data = (FleetDataAPI) Proxy.newProxyInstance(
                     FleetDataAPI.class.getClassLoader(),
                     new Class<?>[] {FleetDataAPI.class},
@@ -425,6 +443,7 @@ class CoopAllyBattleTrackerTest {
                     (proxy, method, args) -> switch (method.getName()) {
                         case "getBattle" -> battle;
                         case "getFleetData" -> data;
+                        case "getMemoryWithoutUpdate" -> memory;
                         case "getName" -> "partner Ayo";
                         case "toString" -> "Mirror";
                         case "hashCode" -> System.identityHashCode(proxy);

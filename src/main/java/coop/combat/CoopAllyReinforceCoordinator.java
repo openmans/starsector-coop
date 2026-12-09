@@ -7,6 +7,7 @@ import com.fs.starfarer.api.impl.campaign.ids.MemFlags;
 import coop.campaign.CoopDelimited;
 import coop.config.CoopOptionsPolicy;
 import coop.config.CoopOptionsRegistry;
+import coop.fleet.CoopMirrorTags;
 import coop.util.CoopLog;
 
 import java.util.ArrayList;
@@ -299,6 +300,8 @@ public final class CoopAllyReinforceCoordinator {
         }
         try {
             if (partnerMirror.getBattle() == battle) {
+                // Already in the fight the owner asked for: keep the per-battle consent stamp fresh.
+                stampEngagementConsent(partnerMirror);
                 return true;
             }
             if (partnerMirror.getBattle() != null) {
@@ -311,6 +314,10 @@ public final class CoopAllyReinforceCoordinator {
             battle.join(partnerMirror);
             boolean joined = partnerMirror.getBattle() == battle;
             if (joined) {
+                // R13: the owner's explicit join is the one thing that lets a mirror fight in a
+                // battle. Without this stamp the ally-mirror surface holds (and the threat watcher
+                // ejects) so vanilla can never resolve an engagement the owner did not choose.
+                stampEngagementConsent(partnerMirror);
                 CoopLog.info(CoopAllyReinforceCoordinator.class,
                         "Coop pulled partner mirror " + partnerMirror.getName()
                                 + " into active battle via interactive ally join");
@@ -320,6 +327,18 @@ public final class CoopAllyReinforceCoordinator {
             CoopLog.warn(CoopAllyReinforceCoordinator.class,
                     "Coop could not join partner mirror into battle", ex);
             return false;
+        }
+    }
+
+    /** The owner's explicit decision for exactly this battle; cleared when the battle ends. */
+    private static void stampEngagementConsent(CampaignFleetAPI partnerMirror) {
+        try {
+            MemoryAPI memory = partnerMirror.getMemoryWithoutUpdate();
+            if (memory != null) {
+                memory.set(CoopMirrorTags.ENGAGEMENT_CONSENT_FLAG, true);
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // An unstampable mirror is held, never simulated: the safe direction.
         }
     }
 
