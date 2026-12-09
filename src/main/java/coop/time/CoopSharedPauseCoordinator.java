@@ -9,9 +9,23 @@ import java.util.Map;
  * <p><b>Authority model.</b> The host is authoritative. It tracks pause intents across the host and
  * every connected guest (Phase 27 multi-guest ready) and computes the effective pause as their OR:
  * <pre>effectivePaused = hostPauseIntent || (allowGuestPause &amp;&amp; anyGuestKeyPause)
- *                       || anyGuestScreenPause || eitherInCombat || reconnectHold</pre>
+ *                       || anyGuestScreenPause || anyClusterPause || eitherInCombat || reconnectHold</pre>
  * The host applies {@code effectivePaused} to its {@code Sector} clock and {@code effectiveFastForward}
  * to {@code CampaignState.fastForward}; both ride {@code TIME_SNAPSHOT} to every guest.
+ *
+ * <p><b>R13: pause by cluster.</b> A screen is no longer a pause anywhere in the coop mod, so the
+ * screen term above now only ever carries the bridge's explicit lever. The pause a player actually
+ * asks for is a {@link #applyClusterPauseIntent cluster intent}: stamped with the cluster the presser
+ * sits in, applied only while this client shares that cluster, and released with
+ * {@link #releaseFromCluster} the moment its owner drops out of it. A cluster intent whose
+ * {@code clusterKey} is null keeps the pre-R13 screen-intent behaviour, which is what an older peer's
+ * frame and the existing bridge path still use.
+ *
+ * <p><b>What a cluster is.</b> The coordinator treats the key as opaque - it only ever compares it.
+ * The default scope the caller is meant to give it is the <em>engagement</em>, not the star system:
+ * two players trading in the same system do not share a freeze, and the player who jumped in from
+ * next door does not inherit one. Deriving the key from engine state (the battle, the docked market,
+ * the cell the fleet occupies) is the wiring's job, in the pump, where the sector is readable.
  *
  * <p><b>Global control by any player (Phase 25).</b> Both manual pause (when {@code allowGuestPause}
  * is {@code true}) and fast-forward work the same way: any player pressing Spacebar or Shift toggles
@@ -59,6 +73,25 @@ public final class CoopSharedPauseCoordinator {
     private boolean eitherInCombat;
     private boolean liveWorldInCombat;
     private boolean reconnectHold;
+
+    // ---- R13: pause by cluster ----
+    /**
+     * The cluster this client currently sits in (the connected component of campaign cells), or null
+     * when clustering is not in use. Set by the caller that knows the map topology; a null value
+     * means "no isolation", in which case every cluster intent is accepted and holds the pause.
+     */
+    private String localClusterKey;
+    /** Per-sender explicit cluster pause intents, and the cluster each one was cast in. */
+    private final Map<String, Boolean> clusterPauseIntents = new HashMap<>();
+    private final Map<String, String> clusterPauseOrigins = new HashMap<>();
+    /** Who this coordinator speaks for, when that is known; only used to find "my own" latch. */
+    private String localPlayerId;
+    /**
+     * This client's own cluster pause, mirrored from the wire: true while the player that owns this
+     * coordinator has asked its cluster to stop. Cleared by {@link #releaseFromCluster} when that
+     * player drops out, so a pause whose owner has left is never held by its own ghost.
+     */
+    private boolean localClusterPauseLatch;
 
     // ---- Phase 25: global fast-forward state (any player toggles directly) ----
     private boolean effectiveFastForward;
@@ -278,6 +311,8 @@ public final class CoopSharedPauseCoordinator {
         guestScreenReasons.remove(key);
         guestScreenTargets.remove(key);
         guestScreenPlaces.remove(key);
+        clusterPauseIntents.remove(key);
+        clusterPauseOrigins.remove(key);
         appliedGuestSeqs.remove(key);
     }
 
@@ -287,6 +322,175 @@ public final class CoopSharedPauseCoordinator {
 
     public synchronized boolean guestScreenPauseIntent() {
         return !guestScreenPauseIntents.isEmpty();
+    }
+
+    /* ===================== R13: pause by cluster ===================== */
+
+    /** Who this coordinator speaks for, so {@link #releaseFromCluster} can find its own latch. */
+    public synchronized void setLocalPlayerId(String playerId) {
+        localPlayerId = (playerId == null || playerId.isBlank()) ? null : playerId.trim();
+    }
+
+    public synchronized String localPlayerId() {
+        return localPlayerId == null ? "" : localPlayerId;
+    }
+
+    /**
+     * Declares which cluster this client is in, or null when clustering is not in use.
+     *
+     * <p>The key is opaque here, and the intended default scope is the engagement the player is in
+     * (a battle, a docked market, the cell the fleet occupies) rather than the whole star system: a
+     * partner three systems away - or docked while the other one fights - is not in the same cluster
+     * and must not be frozen by a press that is not about them.
+     *
+     * <p>Because the cluster can change without a session ending - a jump out of the cell, a disconnect
+     * that leaves the player behind - this deliberately drops the intents that were cast somewhere
+     * else. An intent stamped with a cluster we are no longer part of cannot hold our world, and
+     * keeping it would be the "the world froze and there is no way out" state in its purest form:
+     * the pause's owner is somebody we can no longer even see. Our own latch goes with them, so the
+     * next explicit press asserts a fresh intent instead of quietly holding one from a cluster we left.
+     */
+    public synchronized void setLocalClusterKey(String clusterKey) {
+        String normalized = (clusterKey == null || clusterKey.isBlank()) ? null : clusterKey.trim();
+        if (java.util.Objects.equals(localClusterKey, normalized)) {
+            return;
+        }
+        localClusterKey = normalized;
+        if (normalized == null) {
+            // Clustering turned off: every stamped intent is now somebody's, and none has a cluster
+            // we can prove we do not share - so they all stay, exactly as a single cluster would.
+            return;
+        }
+        clusterPauseIntents.keySet().removeIf(sender -> !normalized.equals(clusterPauseOrigins.get(sender)));
+        clusterPauseOrigins.values().removeIf(origin -> !normalized.equals(origin));
+        localClusterPauseLatch = false;
+    }
+
+    /** The cluster this client is in, or {@code ""} when clustering is not in use. */
+    public synchronized String localClusterKey() {
+        return localClusterKey == null ? "" : localClusterKey;
+    }
+
+    /**
+     * This client's own explicit pause request, mirrored locally so the press survives the frames
+     * between the send and the host's snapshot.
+     */
+    public synchronized void setLocalClusterPauseLatch(boolean paused) {
+        localClusterPauseLatch = paused;
+    }
+
+    public synchronized boolean localClusterPauseLatch() {
+        return localClusterPauseLatch;
+    }
+
+    /**
+     * Records a player's explicit cluster pause, stamped with the cluster it was cast in.
+     *
+     * <p><b>Only our own cluster's news.</b> An intent whose {@code clusterKey} differs from
+     * {@link #localClusterKey()} is refused outright - not stored, not later filtered - because the
+     * whole point of the cluster is that a press on the other side of a gate is not a press here.
+     *
+     * <p><b>Compatibility.</b> {@code clusterKey == null} is an R12 frame or the bridge path that has
+     * no cluster to name: it keeps the pre-R13 behaviour exactly, i.e. it is recorded as a screen
+     * intent (see {@link #applyGuestScreenPauseIntent}), which is what the host's
+     * {@code PAUSE_INTENT(SCREEN)} handler has always done with it.
+     *
+     * @return true when the intent was recorded (or, for a null cluster key, whether the screen intent
+     *         was by seq); false when it was stale or belonged to another cluster
+     */
+    public synchronized boolean applyClusterPauseIntent(String senderId, boolean paused, long seq,
+                                                        String clusterKey) {
+        if (clusterKey == null) {
+            return applyGuestScreenPauseIntent(senderId, paused, seq);
+        }
+        String origin = clusterKey.trim();
+        if (origin.isEmpty()) {
+            return applyGuestScreenPauseIntent(senderId, paused, seq);
+        }
+        if (localClusterKey != null && !localClusterKey.equals(origin)) {
+            return false;
+        }
+        String key = normalizeSender(senderId);
+        if (seq <= appliedGuestSeqs.getOrDefault(key, Long.MIN_VALUE)) {
+            return false;
+        }
+        appliedGuestSeqs.put(key, seq);
+        if (paused) {
+            clusterPauseIntents.put(key, Boolean.TRUE);
+            clusterPauseOrigins.put(key, origin);
+        } else {
+            clusterPauseIntents.remove(key);
+            clusterPauseOrigins.remove(key);
+        }
+        return true;
+    }
+
+    /**
+     * Compatibility overload for a frame that names no cluster: identical to the pre-R13 screen
+     * intent, which is what an older peer's {@code PAUSE_INTENT} carries.
+     */
+    public synchronized boolean applyClusterPauseIntent(String senderId, boolean paused, long seq) {
+        return applyClusterPauseIntent(senderId, paused, seq, null);
+    }
+
+    /**
+     * Whether the pause cast in {@code clusterKey} is holding: the OR of the intents stamped with it.
+     *
+     * <p>{@code clusterKey == null} answers for the pre-R13 world, where the only stamped intent was a
+     * screen, so it reports the screen term. Two different clusters never see each other's answer.
+     */
+    public synchronized boolean pausedForCluster(String clusterKey) {
+        if (clusterKey == null || clusterKey.isBlank()) {
+            return !guestScreenPauseIntents.isEmpty();
+        }
+        String origin = clusterKey.trim();
+        for (String sender : clusterPauseIntents.keySet()) {
+            if (origin.equals(clusterPauseOrigins.get(sender))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether any accepted cluster intent is holding the pause.
+     *
+     * <p>Equivalent to "the pause in <em>our</em> cluster", because an intent cast anywhere else is
+     * never stored (see {@link #applyClusterPauseIntent}), and {@link #setLocalClusterKey} drops the
+     * ones left behind when the cluster changes.
+     */
+    public synchronized boolean clusterPauseHeld() {
+        return !clusterPauseIntents.isEmpty();
+    }
+
+    /**
+     * A player dropped out of its cluster: drop the pause it cast there and its local latch.
+     *
+     * <p>This is the anti-deadlock half of R13. A pause is a claim on the world, and a claim whose
+     * owner is no longer in the cluster is a world nobody can unfreeze - the player cannot press
+     * anything any more, and the surviving player has no control that names the departed one. The
+     * seq watermark is deliberately kept, so a frame already in flight from before the departure
+     * cannot resurrect what was just released; a rejoin resets the watermark through
+     * {@link #resetGuestIntentWatermark(String)} as it always has.
+     *
+     * @return true when something was actually released
+     */
+    public synchronized boolean releaseFromCluster(String playerId) {
+        String key = normalizeSender(playerId);
+        boolean hadIntent = clusterPauseIntents.remove(key) != null;
+        clusterPauseOrigins.remove(key);
+        // A mixed-version peer may still be holding the old screen term; releasing the player must
+        // release that too, or the departure fixes nothing on a link that still speaks R12.
+        boolean hadScreen = guestScreenPauseIntents.containsKey(key);
+        if (hadScreen) {
+            forceClearGuestScreenPauseIntent(key);
+        }
+        boolean latch = false;
+        if (localPlayerId != null && normalizeSender(localPlayerId).equals(key)) {
+            latch = localClusterPauseLatch;
+            localClusterPauseLatch = false;
+        }
+        return hadIntent || hadScreen || latch;
     }
 
     /** Clears all guest seq watermarks (single-guest resume or full reconnect). */
@@ -378,6 +582,7 @@ public final class CoopSharedPauseCoordinator {
         return hostPauseIntent
                 || (allowGuestPause && !guestKeyPauseIntents.isEmpty())
                 || !guestScreenPauseIntents.isEmpty()
+                || !clusterPauseIntents.isEmpty()
                 || (!liveWorldInCombat && eitherInCombat)
                 || reconnectHold;
     }
@@ -548,6 +753,11 @@ public final class CoopSharedPauseCoordinator {
         guestScreenReasons.clear();
         guestScreenTargets.clear();
         guestScreenPlaces.clear();
+        clusterPauseIntents.clear();
+        clusterPauseOrigins.clear();
+        localClusterKey = null;
+        localPlayerId = null;
+        localClusterPauseLatch = false;
         appliedGuestSeqs.clear();
         eitherInCombat = false;
         liveWorldInCombat = false;

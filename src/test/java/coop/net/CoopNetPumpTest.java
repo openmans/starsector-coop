@@ -556,7 +556,7 @@ class CoopNetPumpTest {
     }
 
     @Test
-    void guestSendsScreenPauseIntentWhenBlockingScreenOpensAndCloses() {
+    void aBlockingScreenOpensAndClosesWithoutSendingAPauseIntent() {
         RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
         CoopSessionState session = activeGuestSession();
         RecordingCampaignUi ui = new RecordingCampaignUi(null);
@@ -565,25 +565,36 @@ class CoopNetPumpTest {
         CoopNetPump pump = pumpWithTimeLock(service, session, () -> 1000L, new RecordingTimeLock(
                 new CoopTimeLock.TimeSnapshot(false, false, 222333444L, 17L, 1000L, "")));
 
+        // R13: the menu no longer stops the shared world. Nothing is asserted - not on open, not on
+        // close - so the partner's galaxy keeps running while one player sits in a menu.
         pump.advance(0f);
         pump.advance(0f);
 
-        assertEquals(1, service.sent.size());
-        CoopMessages.Message open = service.sent.get(0);
-        assertEquals(CoopMessages.Type.PAUSE_INTENT, open.type());
-        assertEquals("SCREEN", CoopMessages.requiredPayloadString(open, "source"));
-        assertEquals("true", CoopMessages.requiredPayloadString(open, "paused"));
-        assertEquals(1L, CoopMessages.requiredPayloadLong(open, "intentSeq"));
+        assertEquals(0, countOfType(service, CoopMessages.Type.PAUSE_INTENT),
+                "R13: an open screen is never a pause");
 
         ui.showingMenu = false;
         pump.advance(0f);
 
-        assertEquals(2, service.sent.size());
-        CoopMessages.Message close = service.sent.get(1);
-        assertEquals(CoopMessages.Type.PAUSE_INTENT, close.type());
+        assertEquals(0, countOfType(service, CoopMessages.Type.PAUSE_INTENT),
+                "and closing it has nothing to retract");
+
+        // The bridge lever is the one client-side press left, and it still reaches the host.
+        assertTrue(pump.setBridgePauseIntent(true));
+        pump.advance(0f);
+        assertEquals(1, countOfType(service, CoopMessages.Type.PAUSE_INTENT));
+        CoopMessages.Message open = lastOfType(service, CoopMessages.Type.PAUSE_INTENT);
+        assertEquals("SCREEN", CoopMessages.requiredPayloadString(open, "source"));
+        assertEquals("true", CoopMessages.requiredPayloadString(open, "paused"));
+        assertEquals("KEY", CoopMessages.requiredPayloadString(open, "reason"),
+                "an explicit press says so rather than naming a screen it did not open");
+
+        assertTrue(pump.setBridgePauseIntent(false));
+        pump.advance(0f);
+        assertEquals(2, countOfType(service, CoopMessages.Type.PAUSE_INTENT));
+        CoopMessages.Message close = lastOfType(service, CoopMessages.Type.PAUSE_INTENT);
         assertEquals("SCREEN", CoopMessages.requiredPayloadString(close, "source"));
         assertEquals("false", CoopMessages.requiredPayloadString(close, "paused"));
-        assertEquals(2L, CoopMessages.requiredPayloadLong(close, "intentSeq"));
     }
 
     @Test
@@ -708,13 +719,10 @@ class CoopNetPumpTest {
 
         pump.advance(0f);
 
-        assertEquals(2, service.sent.size());
-        CoopMessages.Message pauseOpen = service.sent.get(0);
-        assertEquals(CoopMessages.Type.PAUSE_INTENT, pauseOpen.type());
-        assertEquals("SCREEN", CoopMessages.requiredPayloadString(pauseOpen, "source"));
-        assertEquals("true", CoopMessages.requiredPayloadString(pauseOpen, "paused"));
-        CoopMessages.Message claim = service.sent.get(1);
-        assertEquals(CoopMessages.Type.INTERACTION_CLAIM, claim.type());
+        assertEquals(1, service.sent.size());
+        CoopMessages.Message claim = service.sent.get(0);
+        assertEquals(CoopMessages.Type.INTERACTION_CLAIM, claim.type(),
+                "R13: opening the dialog sends the claim and no pause intent");
         assertEquals("market-1", CoopMessages.requiredPayloadString(claim, "entityId"));
         assertEquals("Jangala", CoopMessages.requiredPayloadString(claim, "entityName"));
         assertEquals("guest-player", CoopMessages.requiredPayloadString(claim, "playerId"));
@@ -722,15 +730,13 @@ class CoopNetPumpTest {
         ui.target = null;
         pump.advance(0f);
 
-        assertEquals(4, service.sent.size());
-        CoopMessages.Message pauseClose = service.sent.get(2);
-        assertEquals(CoopMessages.Type.PAUSE_INTENT, pauseClose.type());
-        assertEquals("SCREEN", CoopMessages.requiredPayloadString(pauseClose, "source"));
-        assertEquals("false", CoopMessages.requiredPayloadString(pauseClose, "paused"));
-        CoopMessages.Message release = service.sent.get(3);
-        assertEquals(CoopMessages.Type.INTERACTION_RELEASE, release.type());
+        assertEquals(2, service.sent.size());
+        CoopMessages.Message release = service.sent.get(1);
+        assertEquals(CoopMessages.Type.INTERACTION_RELEASE, release.type(),
+                "and closing it sends the release and no pause retraction");
         assertEquals("market-1", CoopMessages.requiredPayloadString(release, "entityId"));
         assertEquals("guest-player", CoopMessages.requiredPayloadString(release, "playerId"));
+        assertEquals(0, countOfType(service, CoopMessages.Type.PAUSE_INTENT));
         assertTrue(timeLock.inputBlockerStates.contains(true));
     }
 
@@ -8029,7 +8035,7 @@ class CoopNetPumpTest {
     // ---- Phase 28 milestone 2: coop.pauseOnGuestScreens -------------------------------------------
 
     @Test
-    void byDefaultAGuestsCoreTabStillPausesTheSharedWorld() {
+    void aGuestsCoreTabNeverPausesTheSharedWorldWhateverThePolicySays() {
         RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
         RecordingCampaignUi ui = new RecordingCampaignUi(null);
         Global.setSector(new RecordingSector(false, ui).proxy());
@@ -8037,12 +8043,18 @@ class CoopNetPumpTest {
         pump.advance(0f);
         assertEquals(0, countOfType(service, CoopMessages.Type.PAUSE_INTENT));
 
+        // R13: fleet/refit/cargo/character under the default policy used to stop the world here.
         ui.coreTab = CORE_TAB;
         pump.advance(0f);
+        pump.advance(0f);
 
-        assertEquals(1, countOfType(service, CoopMessages.Type.PAUSE_INTENT));
-        assertEquals("true", CoopMessages.requiredPayloadString(lastPauseIntent(service), "paused"));
-        assertEquals("SCREEN", CoopMessages.requiredPayloadString(lastPauseIntent(service), "source"));
+        assertEquals(0, countOfType(service, CoopMessages.Type.PAUSE_INTENT),
+                "R13: no core tab pauses, not even under coop.pauseOnGuestScreens=true");
+
+        ui.coreTab = null;
+        pump.advance(0f);
+        assertEquals(0, countOfType(service, CoopMessages.Type.PAUSE_INTENT),
+                "and there is nothing to retract on close");
     }
 
     @Test
@@ -8067,47 +8079,42 @@ class CoopNetPumpTest {
     }
 
     @Test
-    void aPolicyFlipNeverYanksThePauseOutFromUnderAnOpenScreen() {
+    void thePolicyFlipStillWaitsForItsBoundaryEvenThoughAScreenNoLongerPauses() {
         RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
         RecordingCampaignUi ui = new RecordingCampaignUi(null);
         Global.setSector(new RecordingSector(false, ui).proxy());
         CoopNetPump pump = livePump(service, activeGuestSession(), new AtomicLong(1000L)::get);
 
-        // The guest opens a core tab under the default policy: the shared world stops.
+        // R13: the guest opens a core tab and the world keeps running...
         ui.coreTab = CORE_TAB;
         pump.advance(0f);
-        assertEquals(1, countOfType(service, CoopMessages.Type.PAUSE_INTENT));
-        assertEquals("true", CoopMessages.requiredPayloadString(lastPauseIntent(service), "paused"));
+        pump.advance(0f);
+        assertEquals(0, countOfType(service, CoopMessages.Type.PAUSE_INTENT));
 
-        // The host turns the option off while that tab is still open.
+        // ...but the flip that arrives while it is open still waits for the boundary: the option's
+        // delivery machinery is unchanged, only the pause it used to govern is gone.
         service.inbound.add(optionsSnapshotFor(
                 coop.config.CoopOptionsRegistry.PAUSE_ON_GUEST_SCREENS, "false", 2));
         pump.advance(0f);
         pump.advance(0f);
 
-        assertEquals(1, countOfType(service, CoopMessages.Type.PAUSE_INTENT),
-                "the pause the guest is already holding must survive the flip");
+        assertEquals(0, countOfType(service, CoopMessages.Type.PAUSE_INTENT),
+                "the world was never paused, so the flip has no pause to move");
         assertTrue(pump.optionsPolicy().hasPendingChange(
                 coop.config.CoopOptionsRegistry.PAUSE_ON_GUEST_SCREENS));
 
-        // Closing the tab is the boundary: the pause lifts and the new value takes effect.
+        // Closing the tab is the boundary: the new value takes effect, and still nothing is sent.
         ui.coreTab = null;
         pump.advance(0f);
-        assertEquals(2, countOfType(service, CoopMessages.Type.PAUSE_INTENT));
-        assertEquals("false", CoopMessages.requiredPayloadString(lastPauseIntent(service), "paused"));
+        assertEquals(0, countOfType(service, CoopMessages.Type.PAUSE_INTENT));
         assertFalse(pump.optionsPolicy().hasPendingChange(
                 coop.config.CoopOptionsRegistry.PAUSE_ON_GUEST_SCREENS));
-
-        // And the next open does not pause at all.
-        ui.coreTab = CORE_TAB;
-        pump.advance(0f);
-        pump.advance(0f);
-        assertEquals(2, countOfType(service, CoopMessages.Type.PAUSE_INTENT),
-                "with the option off a core tab is a local view, not a reason to stop the world");
+        assertEquals("false", pump.optionsPolicy().effective(
+                coop.config.CoopOptionsRegistry.PAUSE_ON_GUEST_SCREENS));
     }
 
     @Test
-    void interactionDialogsStillPauseWhateverThePolicySays() {
+    void anInteractionDialogAndTheMenuPauseNothingWhateverThePolicySays() {
         RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
         RecordingCampaignUi ui = new RecordingCampaignUi(null);
         Global.setSector(new RecordingSector(false, ui).proxy());
@@ -8117,12 +8124,21 @@ class CoopNetPumpTest {
         pump.advance(0f);
         assertEquals(0, countOfType(service, CoopMessages.Type.PAUSE_INTENT));
 
-        // The in-game menu is the other hardwired intent; neither is behind the option.
+        // R13: an interaction dialog used to be the one non-negotiable screen term. It is not a
+        // pause any more - the market correctness that needed the freeze is MARKET_TXN's job now.
+        ui.target = new RecordingEntity("market-1", "Jangala");
+        pump.advance(0f);
+        pump.advance(0f);
+        assertEquals(0, countOfType(service, CoopMessages.Type.PAUSE_INTENT),
+                "R13: a dialog no longer stops the world");
+
+        ui.target = null;
         ui.showingMenu = true;
         pump.advance(0f);
+        pump.advance(0f);
 
-        assertEquals(1, countOfType(service, CoopMessages.Type.PAUSE_INTENT));
-        assertEquals("true", CoopMessages.requiredPayloadString(lastPauseIntent(service), "paused"));
+        assertEquals(0, countOfType(service, CoopMessages.Type.PAUSE_INTENT),
+                "R13: and neither does the in-game menu");
     }
 
     @Test
@@ -8245,9 +8261,9 @@ class CoopNetPumpTest {
 
         assertFalse(pump.optionsPolicy().hasPendingChange(PAUSE_KEY),
                 "no core tab is open, so the boundary is crossed; the dialog is not what this key"
-                        + " governs and it pauses regardless");
-        assertEquals("true", CoopMessages.requiredPayloadString(lastPauseIntent(service), "paused"),
-                "the dialog's own pause is hardwired and survives the flip");
+                        + " governs");
+        assertEquals(0, countOfType(service, CoopMessages.Type.PAUSE_INTENT),
+                "R13: a long dialog no longer holds the world still, so the flip has nothing to wait for");
     }
 
     // ---- review item 5: a policy reset is narrated on both sides ----------------------------------
@@ -11208,11 +11224,14 @@ class CoopNetPumpTest {
     // ---- Phase 31: the pause that could not be released -------------------------------------------
 
     /**
-     * The stuck pause from live testing: the guest's screen level is an edge, so one lost "closed"
-     * froze the host forever. The repeat is what heals it - one message a second, never one a frame.
+     * The stuck pause from live testing: the guest's level is an edge, so one lost "closed" froze
+     * the host forever. The repeat is what heals it - one message a second, never one a frame.
+     *
+     * <p>Since R13 the level is raised by the bridge's explicit press (a screen raises nothing), which
+     * is the smallest driver that still exercises the heartbeat end to end.
      */
     @Test
-    void anUnchangedGuestScreenLevelIsRepeatedOnceASecondAndNotEveryFrame() {
+    void anUnchangedHeldLevelIsRepeatedOnceASecondAndNotEveryFrame() {
         RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
         CoopSessionState session = activeGuestSession();
         RecordingCampaignUi ui = new RecordingCampaignUi(null);
@@ -11223,14 +11242,18 @@ class CoopNetPumpTest {
                 new CoopTimeLock.TimeSnapshot(false, false, 222333444L, 17L, 1000L, "")));
 
         pump.advance(0f);
+        assertEquals(0, countOfType(service, CoopMessages.Type.PAUSE_INTENT),
+                "R13: the open menu asserts nothing, so there is no level yet");
+
+        pump.setBridgePauseIntent(true);
+        pump.advance(0f);
         assertEquals(1, countOfType(service, CoopMessages.Type.PAUSE_INTENT),
                 "the change itself goes out at once");
         CoopMessages.Message first = lastOfType(service, CoopMessages.Type.PAUSE_INTENT);
         assertEquals("SCREEN", CoopMessages.requiredPayloadString(first, "source"));
         assertEquals("true", CoopMessages.requiredPayloadString(first, "paused"));
-        assertEquals("SCREEN", CoopMessages.requiredPayloadString(first, "reason"));
-        assertEquals("MENU", CoopMessages.requiredPayloadString(first, "target"),
-                "the reason names what the guest has open");
+        assertEquals("KEY", CoopMessages.requiredPayloadString(first, "reason"),
+                "an explicit press names itself, not the menu that happens to be open");
 
         // A second of frames with nothing changed: no traffic at all.
         for (long t = 1016L; t < 2000L; t += 16L) {

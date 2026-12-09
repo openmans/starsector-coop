@@ -543,4 +543,188 @@ class CoopSharedPauseCoordinatorTest {
         assertEquals(CoopMessages.PauseReason.NONE, CoopMessages.parsePauseReason("TACTICAL_MAP"));
         assertEquals(CoopMessages.PauseReason.TRADE, CoopMessages.parsePauseReason(" trade "));
     }
+
+    // ---- R13: pause by cluster --------------------------------------------------------------------
+
+    @Test
+    void anExplicitClusterIntentPausesAndIsReleasedByItsOwner() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.setLocalClusterKey("core:jangala");
+
+        assertFalse(coordinator.effectivePaused());
+        assertTrue(coordinator.applyClusterPauseIntent("guest-a", true, 1L, "core:jangala"));
+        assertTrue(coordinator.effectivePaused(), "an explicit press stops the world");
+        assertTrue(coordinator.pausedForCluster("core:jangala"));
+
+        assertTrue(coordinator.applyClusterPauseIntent("guest-a", false, 2L, "core:jangala"));
+        assertFalse(coordinator.effectivePaused(), "and the same player's release lets it go");
+        assertFalse(coordinator.clusterPauseHeld());
+    }
+
+    @Test
+    void twoClustersNeverSeeEachOthersPause() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.setLocalClusterKey("cluster-a");
+
+        assertTrue(coordinator.applyClusterPauseIntent("guest-a", true, 1L, "cluster-a"));
+        assertTrue(coordinator.pausedForCluster("cluster-a"));
+        assertTrue(coordinator.effectivePaused());
+
+        // Cluster B has nobody holding it: the same coordinator, asked about the other side of the
+        // map, answers no.
+        assertFalse(coordinator.pausedForCluster("cluster-b"));
+        assertFalse(coordinator.pausedForCluster("cluster-c"));
+
+        // ...and the comparison is on the key, not on the sender.
+        assertTrue(coordinator.applyClusterPauseIntent("guest-b", true, 3L, "cluster-a"),
+                "a second player in my own cluster applies normally");
+        assertTrue(coordinator.applyClusterPauseIntent("guest-a", false, 4L, "cluster-a"));
+        assertTrue(coordinator.effectivePaused(),
+                "the cluster stays stopped while anyone in it still holds it");
+    }
+
+    @Test
+    void anIntentCastInAnotherClusterIsRefusedOutright() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.setLocalClusterKey("cluster-a");
+
+        assertFalse(coordinator.applyClusterPauseIntent("guest-b", true, 1L, "cluster-b"),
+                "somebody else's cluster pressing pause is not our news");
+        assertFalse(coordinator.effectivePaused());
+        assertFalse(coordinator.clusterPauseHeld());
+        assertFalse(coordinator.pausedForCluster("cluster-a"));
+
+        // And a release from that cluster must not be able to lift the one we do hold.
+        assertTrue(coordinator.applyClusterPauseIntent("guest-a", true, 2L, "cluster-a"));
+        assertFalse(coordinator.applyClusterPauseIntent("guest-b", false, 3L, "cluster-b"));
+        assertTrue(coordinator.effectivePaused());
+    }
+
+    @Test
+    void leavingTheClusterDropsThePauseAndTheLocalLatch() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.setLocalPlayerId("guest-a");
+        coordinator.setLocalClusterKey("cluster-a");
+        coordinator.setLocalClusterPauseLatch(true);
+        assertTrue(coordinator.applyClusterPauseIntent("guest-a", true, 1L, "cluster-a"));
+        assertTrue(coordinator.effectivePaused());
+        assertTrue(coordinator.localClusterPauseLatch());
+
+        // The player drops out of the cluster (jump, gate, disconnect): its claim goes with it, so
+        // "the world froze and there is no way out" cannot happen.
+        assertTrue(coordinator.releaseFromCluster("guest-a"));
+        assertFalse(coordinator.effectivePaused());
+        assertFalse(coordinator.clusterPauseHeld());
+        assertFalse(coordinator.localClusterPauseLatch(), "the latch is cleared with the intent");
+
+        // The seq watermark survives, so a frame already in flight cannot resurrect what was just
+        // released.
+        assertFalse(coordinator.applyClusterPauseIntent("guest-a", true, 1L, "cluster-a"),
+                "the pre-departure frame is stale, not news");
+        assertFalse(coordinator.effectivePaused());
+
+        // Releasing a player with nothing held reports false, so a caller can tell it was a no-op.
+        assertFalse(coordinator.releaseFromCluster("guest-a"));
+    }
+
+    @Test
+    void someoneElsesLatchIsNotClearedWhenAnotherPlayerLeaves() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.setLocalPlayerId("guest-a");
+        coordinator.setLocalClusterKey("cluster-a");
+        coordinator.setLocalClusterPauseLatch(true);
+        assertTrue(coordinator.applyClusterPauseIntent("guest-b", true, 1L, "cluster-a"));
+
+        assertTrue(coordinator.releaseFromCluster("guest-b"));
+        assertTrue(coordinator.localClusterPauseLatch(),
+                "my own request is mine; the other player's departure does not release it");
+        assertFalse(coordinator.clusterPauseHeld(), "but his intent is gone");
+    }
+
+    @Test
+    void changingClusterDropsTheIntentsLeftBehind() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.setLocalClusterKey("cluster-a");
+        assertTrue(coordinator.applyClusterPauseIntent("guest-a", true, 1L, "cluster-a"));
+        assertTrue(coordinator.effectivePaused());
+
+        // The player jumps out of the cell: the pause it cast in the old cluster no longer applies.
+        coordinator.setLocalClusterKey("cluster-b");
+        assertFalse(coordinator.effectivePaused());
+        assertFalse(coordinator.clusterPauseHeld());
+        assertFalse(coordinator.pausedForCluster("cluster-a"),
+                "the old cluster's intent is dropped, not merely ignored");
+
+        // Back in the old cluster, the claim is not silently resurrected: a fresh press is needed.
+        coordinator.setLocalClusterKey("cluster-a");
+        assertFalse(coordinator.effectivePaused());
+
+        // Turning clustering off entirely keeps whatever is stamped, exactly as one cluster would.
+        coordinator.setLocalClusterKey(null);
+        assertTrue(coordinator.applyClusterPauseIntent("guest-b", true, 3L, "cluster-z"),
+                "with no local cluster there is nothing to refuse it against");
+        assertTrue(coordinator.effectivePaused());
+        assertTrue(coordinator.pausedForCluster("cluster-z"));
+    }
+
+    @Test
+    void aNullClusterKeyKeepsThePreR13ScreenBehaviour() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+
+        // No cluster to name: the intent is the old screen intent, with the old term and the old
+        // queries answering for it.
+        assertTrue(coordinator.applyClusterPauseIntent("guest", true, 1L));
+        assertTrue(coordinator.guestScreenPauseIntent());
+        assertFalse(coordinator.clusterPauseHeld());
+        assertTrue(coordinator.effectivePaused());
+        assertTrue(coordinator.pausedForCluster(null), "null asks the pre-R13 question");
+
+        assertTrue(coordinator.applyClusterPauseIntent("guest", false, 2L));
+        assertFalse(coordinator.effectivePaused());
+        assertFalse(coordinator.guestScreenPauseIntent());
+    }
+
+    @Test
+    void clusterIntentsShareThePerSenderSeqWatermark() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.setLocalClusterKey("cluster-a");
+
+        assertTrue(coordinator.applyClusterPauseIntent("guest-a", true, 5L, "cluster-a"));
+        assertFalse(coordinator.applyClusterPauseIntent("guest-a", false, 5L, "cluster-a"),
+                "a repeated seq is stale, whatever the cluster");
+        assertFalse(coordinator.applyClusterPauseIntent("guest-a", false, 4L, "cluster-a"));
+        assertTrue(coordinator.effectivePaused());
+        assertTrue(coordinator.applyClusterPauseIntent("guest-a", false, 6L, "cluster-a"));
+        assertFalse(coordinator.effectivePaused());
+    }
+
+    @Test
+    void aSessionResetClearsClusterStateWithEverythingElse() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.setLocalPlayerId("guest-a");
+        coordinator.setLocalClusterKey("cluster-a");
+        coordinator.setLocalClusterPauseLatch(true);
+        coordinator.applyClusterPauseIntent("guest-a", true, 1L, "cluster-a");
+
+        coordinator.reset();
+
+        assertFalse(coordinator.clusterPauseHeld());
+        assertFalse(coordinator.localClusterPauseLatch());
+        assertEquals("", coordinator.localClusterKey());
+        assertEquals("", coordinator.localPlayerId());
+        assertFalse(coordinator.effectivePaused());
+    }
+
+    @Test
+    void aDepartedGuestTakesItsClusterIntentWithIt() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.setLocalClusterKey("cluster-a");
+        coordinator.applyClusterPauseIntent("guest-a", true, 1L, "cluster-a");
+        assertTrue(coordinator.effectivePaused());
+
+        coordinator.removeGuest("guest-a");
+
+        assertFalse(coordinator.effectivePaused(),
+                "a guest the session dropped cannot keep the world frozen");
+    }
 }
