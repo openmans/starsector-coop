@@ -99,6 +99,22 @@ class CoopUpdatePlanTest {
     }
 
     @Test
+    void anExperimentalBuildUpgradesItsPredecessorOnTheExperimentalChannel(@TempDir Path temp) {
+        assertTrue(CoopUpdatePlan.forInstall(modDir(temp), "0.7.0-exp.4", "0.7.0-exp.5", SHA,
+                        CoopUpdateCheck.Channel.EXPERIMENTAL).ok(),
+                "same number, higher exp serial is a real update");
+        assertFalse(CoopUpdatePlan.forInstall(modDir(temp), "0.7.0-exp.4", "0.7.0-exp.4", SHA,
+                        CoopUpdateCheck.Channel.EXPERIMENTAL).ok(),
+                "the same exp build is still not newer");
+    }
+
+    @Test
+    void theExperimentalChannelAllowsAFinalReleaseToReplaceItsPreRelease(@TempDir Path temp) {
+        assertTrue(CoopUpdatePlan.forInstall(modDir(temp), "0.7.0-exp.4", "0.7.0", SHA,
+                CoopUpdateCheck.Channel.EXPERIMENTAL).ok());
+    }
+
+    @Test
     void anUnknownInstalledVersionIsRefused(@TempDir Path temp) {
         CoopUpdatePlan.Result result = CoopUpdatePlan.forInstall(modDir(temp), "", "0.5.0", SHA);
 

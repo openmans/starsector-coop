@@ -216,6 +216,25 @@ class CoopLauncherLayoutTest {
     }
 
     @Test
+    void anExperimentalUpdateIsLabelledAsSuchInTheBanner() throws Exception {
+        SwingUtilities.invokeAndWait(() -> {
+            JLabel bannerLabel = (JLabel) find(frame, "updateBannerLabel");
+            assertNotNull(bannerLabel);
+
+            app.applyUpdateOutcome(
+                    new CoopUpdateCheck.Outcome(CoopUpdateCheck.Kind.UPDATE_AVAILABLE,
+                            "0.8.0-exp.1",
+                            "https://github.com/openmans/starsector-coop/releases/tag/v0.8.0-exp.1",
+                            "", true),
+                    "0.7.0-exp.4", false);
+
+            assertTrue(bannerLabel.getText().startsWith("Experimental update v0.8.0-exp.1"),
+                    "A pre-release update must say so in the banner: " + bannerLabel.getText());
+            assertTrue(field("updateChip", JButton.class).getText().equals("Update available"));
+        });
+    }
+
+    @Test
     void updateButtonDisablesWhenModInstalledAndUpToDateWhileReinstallStaysAvailable() throws Exception {
         SwingUtilities.invokeAndWait(() -> {
             File tempModRoot = new File("build/layout-test-installed/mods/coop");

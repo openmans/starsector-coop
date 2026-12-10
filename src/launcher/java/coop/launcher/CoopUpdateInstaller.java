@@ -160,11 +160,29 @@ public final class CoopUpdateInstaller {
     public static UpdateResult stage(CoopInstallLayout layout, String installedVersion,
                                      CoopUpdateCheck.ReleaseAsset asset,
                                      CoopModInstaller.ProgressListener progress) {
-        return stage(layout, installedVersion, asset, CoopModInstaller::downloadHttps, progress);
+        return stage(layout, installedVersion, asset, CoopUpdateCheck.Channel.STABLE, progress);
+    }
+
+    /** Channel-aware stage; the channel decides what "newer" means for an {@code -exp.N} target. */
+    public static UpdateResult stage(CoopInstallLayout layout, String installedVersion,
+                                     CoopUpdateCheck.ReleaseAsset asset,
+                                     CoopUpdateCheck.Channel channel,
+                                     CoopModInstaller.ProgressListener progress) {
+        return stage(layout, installedVersion, asset, channel, CoopModInstaller::downloadHttps,
+                progress);
     }
 
     static UpdateResult stage(CoopInstallLayout layout, String installedVersion,
                               CoopUpdateCheck.ReleaseAsset asset,
+                              CoopModInstaller.Downloader downloader,
+                              CoopModInstaller.ProgressListener progress) {
+        return stage(layout, installedVersion, asset, CoopUpdateCheck.Channel.STABLE, downloader,
+                progress);
+    }
+
+    static UpdateResult stage(CoopInstallLayout layout, String installedVersion,
+                              CoopUpdateCheck.ReleaseAsset asset,
+                              CoopUpdateCheck.Channel channel,
                               CoopModInstaller.Downloader downloader,
                               CoopModInstaller.ProgressListener progress) {
         Objects.requireNonNull(layout, "layout");
@@ -178,7 +196,7 @@ public final class CoopUpdateInstaller {
         }
 
         CoopUpdatePlan.Result planned = CoopUpdatePlan.forInstall(layout.modRoot().toPath(),
-                installedVersion, asset.version(), asset.digest());
+                installedVersion, asset.version(), asset.digest(), channel);
         if (!planned.ok()) {
             details.add(planned.message());
             LOG.warn("Refusing to stage an update: " + planned.message());
@@ -537,14 +555,33 @@ public final class CoopUpdateInstaller {
     public static UpdateResult installNow(CoopInstallLayout layout, String installedVersion,
                                           CoopUpdateCheck.ReleaseAsset asset,
                                           CoopModInstaller.ProgressListener progress) {
-        return installNow(layout, installedVersion, asset, CoopModInstaller::downloadHttps, progress);
+        return installNow(layout, installedVersion, asset, CoopUpdateCheck.Channel.STABLE,
+                progress);
+    }
+
+    /** Channel-aware immediate install (stage + swap), used by "Update now". */
+    public static UpdateResult installNow(CoopInstallLayout layout, String installedVersion,
+                                          CoopUpdateCheck.ReleaseAsset asset,
+                                          CoopUpdateCheck.Channel channel,
+                                          CoopModInstaller.ProgressListener progress) {
+        return installNow(layout, installedVersion, asset, channel, CoopModInstaller::downloadHttps,
+                progress);
     }
 
     static UpdateResult installNow(CoopInstallLayout layout, String installedVersion,
                                    CoopUpdateCheck.ReleaseAsset asset,
                                    CoopModInstaller.Downloader downloader,
                                    CoopModInstaller.ProgressListener progress) {
-        return installNow(layout, installedVersion, asset, downloader, progress,
+        return installNow(layout, installedVersion, asset, CoopUpdateCheck.Channel.STABLE,
+                downloader, progress);
+    }
+
+    static UpdateResult installNow(CoopInstallLayout layout, String installedVersion,
+                                   CoopUpdateCheck.ReleaseAsset asset,
+                                   CoopUpdateCheck.Channel channel,
+                                   CoopModInstaller.Downloader downloader,
+                                   CoopModInstaller.ProgressListener progress) {
+        return installNow(layout, installedVersion, asset, channel, downloader, progress,
                 CoopUpdateInstaller::busyProcess);
     }
 
@@ -552,7 +589,16 @@ public final class CoopUpdateInstaller {
                                    CoopUpdateCheck.ReleaseAsset asset,
                                    CoopModInstaller.Downloader downloader,
                                    CoopModInstaller.ProgressListener progress, BusyProbe probe) {
-        UpdateResult staged = stage(layout, installedVersion, asset, downloader, progress);
+        return installNow(layout, installedVersion, asset, CoopUpdateCheck.Channel.STABLE,
+                downloader, progress, probe);
+    }
+
+    static UpdateResult installNow(CoopInstallLayout layout, String installedVersion,
+                                   CoopUpdateCheck.ReleaseAsset asset,
+                                   CoopUpdateCheck.Channel channel,
+                                   CoopModInstaller.Downloader downloader,
+                                   CoopModInstaller.ProgressListener progress, BusyProbe probe) {
+        UpdateResult staged = stage(layout, installedVersion, asset, channel, downloader, progress);
         if (!staged.ok()) {
             return staged;
         }
