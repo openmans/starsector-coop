@@ -118,12 +118,12 @@ class CoopModInstallerTest {
     }
 
     @Test
-    void resolveLatestAssetFindsCoopZipAndFallsBackToPrerelease() throws IOException {
+    void resolveLatestAssetFindsAnExperimentalArchiveOnlyOnTheExperimentalChannel() throws IOException {
         String prereleaseList = """
                 [
                   {
-                    "tag_name": "v0.3.0-rc1",
-                    "html_url": "https://github.com/openmans/starsector-coop/releases/tag/v0.3.0-rc1",
+                    "tag_name": "v0.3.0-exp.1",
+                    "html_url": "https://github.com/openmans/starsector-coop/releases/tag/v0.3.0-exp.1",
                     "draft": false,
                     "prerelease": true,
                     "assets": [
@@ -132,27 +132,37 @@ class CoopModInstallerTest {
                         "browser_download_url": "https://example.invalid/checksums.txt"
                       },
                       {
-                        "name": "coop-0.3.0.zip",
-                        "browser_download_url": "https://github.com/openmans/starsector-coop/releases/download/v0.3.0-rc1/coop-0.3.0.zip"
+                        "name": "coop-0.3.0-exp.1.zip",
+                        "browser_download_url": "https://github.com/openmans/starsector-coop/releases/download/v0.3.0-exp.1/coop-0.3.0-exp.1.zip"
                       }
                     ]
                   }
                 ]
                 """;
-        CoopUpdateCheck.ReleaseAsset asset = CoopUpdateCheck.resolveLatestAsset("0.2.4", (url, agent) -> {
+        CoopUpdateCheck.Fetcher fetcher = (url, agent) -> {
             if (CoopUpdateCheck.RELEASES_URL.equals(url)) {
                 return new CoopUpdateCheck.Response(404, "{\"message\":\"Not Found\"}");
             }
             if (CoopUpdateCheck.RELEASES_LIST_URL.equals(url)) {
                 return new CoopUpdateCheck.Response(200, prereleaseList);
             }
+            if (CoopUpdateCheck.MASTER_VERSION_URL.equals(url)) {
+                return new CoopUpdateCheck.Response(404, "");
+            }
             throw new AssertionError("unexpected URL: " + url);
-        });
+        };
+
+        CoopUpdateCheck.ReleaseAsset asset = CoopUpdateCheck.resolveLatestAsset("0.2.4",
+                CoopUpdateCheck.Channel.EXPERIMENTAL, fetcher);
 
         assertNotNull(asset);
-        assertEquals("0.3.0", asset.version());
-        assertEquals("coop-0.3.0.zip", asset.assetName());
-        assertTrue(asset.zipUrl().endsWith("coop-0.3.0.zip"), asset.zipUrl());
+        assertEquals("0.3.0-exp.1", asset.version());
+        assertEquals("coop-0.3.0-exp.1.zip", asset.assetName());
+        assertTrue(asset.zipUrl().endsWith("coop-0.3.0-exp.1.zip"), asset.zipUrl());
+
+        assertThrows(IOException.class, () -> CoopUpdateCheck.resolveLatestAsset("0.2.4",
+                        CoopUpdateCheck.Channel.STABLE, fetcher),
+                "a stable launcher must not download the only pre-release");
     }
 
     private static Path createFakeStarsectorInstall(Path temp, String vmparams) throws IOException {

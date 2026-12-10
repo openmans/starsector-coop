@@ -3245,6 +3245,7 @@ public final class CoopLauncherApp {
             return;
         }
         String version = effectiveVersion();
+        CoopUpdateCheck.Channel channel = updateChannel();
         SwingUtilities.invokeLater(() -> {
             if (updateChip != null) {
                 updateChip.setEnabled(false);
@@ -3258,7 +3259,7 @@ public final class CoopLauncherApp {
         Thread thread = new Thread(() -> {
             CoopUpdateCheck.Outcome outcome;
             try {
-                outcome = CoopUpdateCheck.check(version);
+                outcome = CoopUpdateCheck.check(version, channel);
             } finally {
                 updateCheckRunning.set(false);
             }
@@ -3266,6 +3267,15 @@ public final class CoopLauncherApp {
         }, "coop-launcher-update-check");
         thread.setDaemon(true);
         thread.start();
+    }
+
+    /**
+     * The release line this launcher follows. The experimental switch is the player's channel
+     * choice; when it is off (the default) a pre-release is never a candidate.
+     */
+    CoopUpdateCheck.Channel updateChannel() {
+        return CoopUpdateCheck.Channel.forExperimental(
+                experimentalBox != null && experimentalBox.isSelected());
     }
 
     void applyUpdateOutcome(CoopUpdateCheck.Outcome outcome, String version, boolean manual) {
@@ -3280,7 +3290,9 @@ public final class CoopLauncherApp {
         updateLaunchGate();
         refreshUpdateUiText(outcome, version);
         if (available) {
-            append("GitHub version check: version " + outcome.version()
+            append("GitHub version check: "
+                    + (outcome.experimental() ? "experimental pre-release " : "version ")
+                    + outcome.version()
                     + " is available (installed " + version + "). Both players must use"
                     + " the same release: " + outcome.url());
             boolean autoUpdateOn = autoUpdateBox != null && autoUpdateBox.isSelected();
@@ -3336,8 +3348,12 @@ public final class CoopLauncherApp {
         }
         if (updateBanner != null && updateBannerLabel != null) {
             if (available) {
-                updateBannerLabel.setText(tr(
-                        "Update v" + outcome.version() + " is available (installed v" + version
+                updateBannerLabel.setText(outcome.experimental()
+                        ? tr("Experimental update v" + outcome.version() + " is available (installed v"
+                                + version + ") — pre-release; both players need the same build.",
+                        "Экспериментальное обновление v" + outcome.version() + " (установлена v"
+                                + version + ") — pre-release; у обоих игроков должна быть одна сборка.")
+                        : tr("Update v" + outcome.version() + " is available (installed v" + version
                                 + ") — both players need the same build.",
                         "Доступно обновление v" + outcome.version() + " (установлена v" + version
                                 + ") — у обоих игроков должна быть одна сборка."));
@@ -3727,6 +3743,9 @@ public final class CoopLauncherApp {
                     "Экспериментальный режим ВКЛЮЧЁН: после следующего запуска работают функции R13 из"
                             + " docs/EXPERIMENTAL.md. Ждите шероховатостей - список известных там же.")
                     : tr("Experimental mode off: stable behaviour.", "Экспериментальный режим выключен."));
+            // The channel decides which releases count as candidates, so re-ask GitHub now rather
+            // than leaving a stale stable/experimental answer on the chip.
+            startUpdateCheck(false);
         } catch (Exception ex) {
             LOG.warn("Could not save " + CoopLauncherConfig.EXPERIMENTAL, ex);
             experimentalBox.setSelected(!on);
@@ -3849,8 +3868,8 @@ public final class CoopLauncherApp {
         // Without this the check would keep "finding" the release it just installed.
         String live = installedOnDiskVersion();
         if (latestUpdateOutcome != null && !live.isEmpty()
-                && CoopUpdateCheck.compare(CoopUpdateCheck.normalise(live),
-                latestUpdateOutcome.version()) >= 0) {
+                && CoopUpdateCheck.compareRelease(live, latestUpdateOutcome.version(),
+                updateChannel()) >= 0) {
             return;
         }
         startStageUpdate(false);
@@ -3882,7 +3901,9 @@ public final class CoopLauncherApp {
             current = effectiveVersion();
         }
         final String versionForUpdate = current;
-        LOG.info("Staging the latest release for install on exit (" + target.modRoot() + ")");
+        final CoopUpdateCheck.Channel channel = updateChannel();
+        LOG.info("Staging the latest release for install on exit (" + target.modRoot() + ", "
+                + channel + " channel)");
         append(tr("Downloading the update in the background; it will be installed when Starsector"
                         + " exits.",
                 "Скачивание обновления в фоне; оно установится после выхода из игры."));
@@ -3892,8 +3913,8 @@ public final class CoopLauncherApp {
             CoopUpdateInstaller.UpdateResult result;
             try {
                 CoopUpdateCheck.ReleaseAsset asset =
-                        CoopUpdateCheck.resolveLatestAsset(versionForUpdate);
-                result = CoopUpdateInstaller.stage(target, versionForUpdate, asset, progress);
+                        CoopUpdateCheck.resolveLatestAsset(versionForUpdate, channel);
+                result = CoopUpdateInstaller.stage(target, versionForUpdate, asset, channel, progress);
             } catch (Throwable ex) {
                 LOG.error("Update staging threw an unexpected error", ex);
                 String msg = "Download failed: "
@@ -3954,7 +3975,8 @@ public final class CoopLauncherApp {
             current = effectiveVersion();
         }
         final String versionForUpdate = current;
-        LOG.info("Staged install requested for " + target.modRoot());
+        final CoopUpdateCheck.Channel channel = updateChannel();
+        LOG.info("Staged install requested for " + target.modRoot() + " (" + channel + " channel)");
         append(tr("Downloading and installing the latest Starsector Coop from GitHub into "
                         + target.modRoot() + "...",
                 "Скачивание и установка последней версии Starsector Coop с GitHub в "
@@ -3970,8 +3992,8 @@ public final class CoopLauncherApp {
             CoopUpdateInstaller.UpdateResult result;
             try {
                 CoopUpdateCheck.ReleaseAsset asset =
-                        CoopUpdateCheck.resolveLatestAsset(versionForUpdate);
-                result = CoopUpdateInstaller.installNow(target, versionForUpdate, asset, progress);
+                        CoopUpdateCheck.resolveLatestAsset(versionForUpdate, channel);
+                result = CoopUpdateInstaller.installNow(target, versionForUpdate, asset, channel, progress);
             } catch (Throwable ex) {
                 LOG.error("Staged install threw an unexpected error", ex);
                 String msg = "Install failed: "
@@ -4138,9 +4160,10 @@ public final class CoopLauncherApp {
         String current = effectiveVersion();
         boolean includeRussian = installRussianBox != null && installRussianBox.isSelected();
         final boolean installRussianFinal = includeRussian;
+        final CoopUpdateCheck.Channel channel = updateChannel();
         final java.nio.file.Path localRuPathFinal = null;
-        LOG.info("One-click GitHub install requested for " + targetLayout
-                + (installRussianFinal ? " (+ RU)" : ""));
+        LOG.info("One-click GitHub install requested for " + targetLayout + " (" + channel
+                + " channel)" + (installRussianFinal ? " (+ RU)" : ""));
         append("Installing latest Starsector Coop"
                 + (installRussianFinal ? " + Russian translation" : "")
                 + " from GitHub into " + targetLayout.modRoot() + "...");
@@ -4166,7 +4189,7 @@ public final class CoopLauncherApp {
         Thread worker = new Thread(() -> {
             CoopModInstaller.InstallResult result;
             try {
-                result = CoopModInstaller.installLatest(targetLayout, current,
+                result = CoopModInstaller.installLatest(targetLayout, current, channel,
                         installRussianFinal, localRuPathFinal, (stage, percent) ->
                         SwingUtilities.invokeLater(() -> {
                             if (updateChip != null) {
