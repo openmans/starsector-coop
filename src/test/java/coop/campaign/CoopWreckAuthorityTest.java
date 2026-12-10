@@ -4,6 +4,7 @@ import coop.net.CoopConnectionRole;
 import coop.net.CoopMessages;
 import coop.testing.RecordingNetService;
 import coop.testing.TestSessions;
+import coop.util.CoopLog;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -297,6 +298,176 @@ class CoopWreckAuthorityTest {
         assertEquals(17L, CoopMessages.requiredPayloadLong(f.net.sent.get(1), "revision"));
         Fixture guest = new Fixture(); guest.authority.applyAdd(wreck("a").encode(), 17L);
         assertEquals(17L, guest.world.revision("wreck:a"));
+    }
+
+    // ---- the cell model is the single owner of live ids and tombstones ----------------------
+
+    @Test void hostRemovalRecordsTheTombstoneInTheCellModel() {
+        Fixture f = new Fixture();
+        f.world.host = List.of(wreck("a"));
+        f.authority.tickHost();
+        assertEquals(1, f.authority.hostWrecks().size());
+        assertTrue(f.authority.hostWrecks().contains("wreck:a"));
+
+        f.now.set(250);
+        f.world.host = List.of();
+        f.authority.tickHost();
+
+        assertFalse(f.authority.hostWrecks().contains("wreck:a"));
+        assertTrue(f.authority.hostWrecks().isTombstoned("wreck:a"));
+        assertEquals(1, f.authority.hostWrecks().tombstoneCount());
+        assertTrue(f.authority.lastCellSnapshot().isEmpty());
+    }
+
+    @Test void aReappearingExpiredWreckIsRefusedByTheModelInsteadOfBeingRepublished() {
+        Fixture f = new Fixture();
+        f.world.host = List.of(wreck("a"));
+        f.authority.tickHost();
+        f.now.set(250);
+        f.world.host = List.of();
+        f.authority.tickHost(); // host expiry: one WRECK_REMOVE and a tombstone in the model
+        f.net.sent.clear();
+
+        // A save written during the native fade can hand the same entity back to capture.
+        f.now.set(500);
+        f.world.host = List.of(wreck("a"));
+        f.authority.tickHost();
+
+        assertTrue(f.net.sent.isEmpty(), "a tombstoned wreck must not be announced again");
+        assertFalse(f.authority.hostWrecks().contains("wreck:a"));
+        assertEquals(1, f.world.calls.stream().filter("remove:wreck:a"::equals).count(),
+                "the resurrected entity is taken out of the host world, not just out of the manifest");
+
+        // A reconnect rebroadcast cannot smuggle it back in through the manifest either.
+        f.authority.rearmFullBroadcast();
+        f.now.set(750);
+        f.authority.tickHost();
+        assertEquals(List.of(CoopMessages.Type.WRECK_SET), f.types());
+        assertTrue(CoopWreckRecord.decodeIds(
+                CoopMessages.requiredPayloadString(f.net.sent.get(0), "wrecks")).isEmpty());
+        assertTrue(f.authority.lastCellSnapshot().isEmpty());
+    }
+
+    @Test void theManifestIsTheCellSnapshotSoItsHashDoesNotDependOnCaptureOrder() {
+        Fixture forward = new Fixture();
+        forward.world.host = List.of(wreck("a"), wreck("b"), wreck("c"));
+        Fixture reverse = new Fixture();
+        reverse.world.host = List.of(wreck("c"), wreck("a"), wreck("b"));
+
+        forward.authority.tickHost();
+        reverse.authority.tickHost();
+
+        CoopCellWreckSet.Snapshot one = forward.authority.lastCellSnapshot();
+        CoopCellWreckSet.Snapshot two = reverse.authority.lastCellSnapshot();
+        assertEquals(List.of("wreck:a", "wreck:b", "wreck:c"), one.ids());
+        assertEquals(one.ids(), two.ids());
+        assertEquals(one.hash(), two.hash(), "equal content must hash equally regardless of capture order");
+        assertEquals(one.ids(), CoopWreckRecord.decodeIds(
+                CoopMessages.requiredPayloadString(forward.net.sent.get(0), "wrecks")));
+        assertEquals(two.ids(), CoopWreckRecord.decodeIds(
+                CoopMessages.requiredPayloadString(reverse.net.sent.get(0), "wrecks")));
+    }
+
+    @Test void theHostPopulationLivesInOneCellAndSnapshotsStayScopedToIt() {
+        Fixture f = new Fixture();
+        f.world.host = List.of(wreck("a"), wreck("b"));
+        f.authority.tickHost();
+
+        assertEquals(List.of(CoopCellWreckSet.HYPERSPACE_CELL), f.authority.hostWrecks().cells());
+        assertEquals(List.of("wreck:a", "wreck:b"), f.authority.hostWrecks()
+                .liveIds(CoopCellWreckSet.HYPERSPACE_CELL));
+        assertEquals(2, f.authority.lastCellSnapshot().size());
+
+        CoopCellWreckSet.Snapshot anotherCell = f.authority.hostWrecks()
+                .snapshot("SYSTEM:jangala", 0L, null);
+        assertTrue(anotherCell.ids().isEmpty(),
+                "a snapshot for another cell must never claim a hyperspace wreck");
+        assertNotEquals(f.authority.lastCellSnapshot().hash(), anotherCell.hash());
+    }
+
+    @Test void tombstonesStayBoundedAndOnlyTheOldestLosesItsGuard() {
+        Fixture f = new Fixture();
+        long now = 0L;
+        for (int round = 0; round < 4; round++) {
+            List<CoopWreckRecord> live = new ArrayList<>();
+            for (int index = 0; index < CoopCellWreckSet.MAX_WRECKS; index++) {
+                live.add(wreck("batch-" + round + "-" + index));
+            }
+            f.now.set(now);
+            f.world.host = live;
+            f.authority.tickHost();
+            now += 250L;
+            f.now.set(now);
+            f.world.host = List.of();
+            f.authority.tickHost();
+            now += 250L;
+            f.net.sent.clear();
+        }
+        // One removal past the cap pushes the very first tombstone out of the retained window.
+        f.now.set(now);
+        f.world.host = List.of(wreck("last"));
+        f.authority.tickHost();
+        now += 250L;
+        f.now.set(now);
+        f.world.host = List.of();
+        f.authority.tickHost();
+        now += 250L;
+        f.net.sent.clear();
+
+        assertEquals(CoopCellWreckSet.MAX_TOMBSTONES, f.authority.hostWrecks().tombstoneCount());
+        assertFalse(f.authority.hostWrecks().isTombstoned("wreck:batch-0-0"),
+                "FIFO: the oldest tombstone is the one that falls off");
+        assertTrue(f.authority.hostWrecks().isTombstoned("wreck:batch-3-1023"));
+
+        // The model still owns the decision: the evicted id is accepted, a retained one is refused.
+        f.now.set(now);
+        f.world.host = List.of(wreck("batch-0-0"));
+        f.authority.tickHost();
+        assertEquals(List.of(CoopMessages.Type.WRECK_ADD), f.types());
+        now += 250L;
+        f.net.sent.clear();
+
+        f.now.set(now);
+        f.world.host = List.of(wreck("batch-0-0"), wreck("batch-3-1023"));
+        f.authority.tickHost();
+        assertTrue(f.net.sent.isEmpty(), "the retained tombstone still refuses its id");
+        assertFalse(f.authority.hostWrecks().contains("wreck:batch-3-1023"));
+        assertTrue(f.authority.hostWrecks().contains("wreck:batch-0-0"));
+        assertEquals(CoopCellWreckSet.MAX_TOMBSTONES, f.authority.hostWrecks().tombstoneCount());
+    }
+
+    @Test void theCellSnapshotIsLoggedOnlyWhenTheLiveCountChanges() {
+        CoopLog.clearRecent();
+        Fixture f = new Fixture();
+        f.world.host = List.of(wreck("a"), wreck("b"));
+        f.authority.tickHost();
+        assertEquals(List.of(snapshotLine(2, 0)), cellLogLines());
+
+        f.now.set(250);
+        f.authority.tickHost();
+        assertEquals(1, cellLogLines().size(), "an unchanged live count is not re-logged");
+
+        f.now.set(500);
+        f.world.host = List.of(wreck("a"));
+        f.authority.tickHost();
+        assertEquals(List.of(snapshotLine(2, 0), snapshotLine(1, 1)), cellLogLines());
+
+        f.now.set(750);
+        f.world.host = List.of(wreck("a"));
+        f.authority.tickHost();
+        assertEquals(2, cellLogLines().size(), "a quiet poll leaves the log alone");
+    }
+
+    private static String snapshotLine(int live, int tombstoned) {
+        return "Coop wreck cell: snapshot cell=" + CoopCellWreckSet.HYPERSPACE_CELL
+                + " live=" + live + " tombstoned=" + tombstoned;
+    }
+
+    private static List<String> cellLogLines() {
+        return CoopLog.recent(CoopLog.RECENT_CAPACITY).stream()
+                .map(CoopLog.RecentLine::message)
+                .filter(message -> message.startsWith("Coop wreck cell: snapshot "))
+                .toList();
     }
 
     private static CoopWreckRecord wreck(String id) { return CoopWreckFixtures.sample("wreck:" + id); }

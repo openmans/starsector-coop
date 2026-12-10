@@ -274,6 +274,21 @@ public final class CoopCellWreckSet {
     }
 
     /**
+     * The cell's live wreck ids in natural order, without touching the cell's snapshot version.
+     *
+     * <p>This is the read a reconciler needs: it has to see which ids the model still holds in order
+     * to remove the ones the engine no longer reports, and doing that through
+     * {@link #snapshot(String, long, CellVersion)} would consume a version number per poll for a
+     * question the wire never asks. The wire is still served by {@code snapshot} alone.
+     *
+     * @param cellKey the cell to read
+     * @return the live ids, sorted; empty for a cell that holds none
+     */
+    public List<String> liveIds(String cellKey) {
+        return List.copyOf(cells.getOrDefault(requireCell(cellKey), NO_IDS));
+    }
+
+    /**
      * Builds the versioned snapshot of one cell.
      *
      * <p>The cell's version must not move backwards: a {@code seq} below the highest one already

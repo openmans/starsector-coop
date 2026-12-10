@@ -15,7 +15,23 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.function.LongSupplier;
 
-/** Host-owned hyperspace salvage. Only primitive identity/tombstone data survives a save. */
+/**
+ * Host-owned hyperspace salvage. Only primitive identity/tombstone data survives a save.
+ *
+ * <p><b>Who owns the host's live wrecks.</b> {@link CoopCellWreckSet} does. The authority no longer
+ * keeps its own idea of which ids are live and which were removed by deriving removals from the
+ * difference between two captures: it reconciles the engine's capture into the model, and the model's
+ * {@link CoopCellWreckSet#snapshot(String, long, coop.cell.CellVersion) snapshot} of the hyperspace
+ * cell is exactly the manifest that goes on the wire. That buys two things this class used to get
+ * wrong by construction - a removed wreck is tombstoned and can never be re-added by a stale save,
+ * and the manifest is in canonical id order, so two hosts holding the same wrecks publish
+ * byte-identical manifests and the same content hash whatever order capture handed them over.
+ *
+ * <p>{@code knownPayloads} is only a payload cache ("this exact encoded record was already sent"),
+ * never a membership source; {@code guestTracked} mirrors what the engine's replicas actually are.
+ * The durable consume ledger ({@link WreckWorld#consumedIds()}/{@link WreckWorld#markConsumed}) is
+ * untouched: it is the cross-session guard, while the model's tombstones are the in-session one.
+ */
 public final class CoopWreckAuthority {
     static final long POLL_INTERVAL_MILLIS = 250L;
     static final long FULL_SET_INTERVAL_MILLIS = 5_000L;
@@ -46,7 +62,12 @@ public final class CoopWreckAuthority {
     private final CoopSessionState session;
     private final LongSupplier clock;
     private final WreckWorld world;
-    private final Map<String, String> knownHost = new LinkedHashMap<>();
+    /**
+     * Encoded payload of every live host wreck, keyed by id, so an unchanged wreck is not re-sent.
+     * Its keys are exactly the model's live ids at the end of a poll; it is a send cache, not the
+     * membership record - {@link #hostWrecks} decides what is live.
+     */
+    private final Map<String, String> knownPayloads = new LinkedHashMap<>();
     private final Set<String> guestTracked = new LinkedHashSet<>();
     private final Set<String> pendingConsumes = new LinkedHashSet<>();
     private final Set<String> sentConsumes = new HashSet<>();
@@ -58,6 +79,14 @@ public final class CoopWreckAuthority {
     private long nextFullSet;
     private long lastLifecycleSeq = -1L;
     private final Map<String, Long> mutationSentAt = new LinkedHashMap<>();
+    /** The model that owns the host's live wreck ids and their monotone tombstones. */
+    private final CoopCellWreckSet hostWrecks = new CoopCellWreckSet();
+    /** The cell snapshot the last host poll published, kept for diagnostics and tests. */
+    private CoopCellWreckSet.Snapshot lastCellSnapshot;
+    /** The model's per-cell snapshot stream; it only ever moves forward. */
+    private long cellSnapshotSeq;
+    /** Live count of the last logged snapshot, so a quiet poll writes no line. */
+    private int loggedLiveCount = -1;
 
     public CoopWreckAuthority(CoopNetService service, CoopSessionState session, LongSupplier clock) {
         this(service, session, clock, new CoopWreckWorld());
@@ -81,6 +110,19 @@ public final class CoopWreckAuthority {
                 throw new IllegalArgumentException("Too many host wrecks: " + records.size());
             }
             Set<String> consumed = world.consumedIds();
+            Set<String> captured = new HashSet<>(records.size() * 2);
+            for (CoopWreckRecord record : records) captured.add(record.id());
+            // The model owns membership, so a wreck it still holds but this capture no longer has is
+            // reconciled first: tombstoned in the model (never re-addable this session), and queued
+            // for the WRECK_REMOVE the incremental branch sends after the records. Doing this before
+            // the adds also keeps a full capture from being refused by the live cap it is replacing.
+            List<String> expired = new ArrayList<>();
+            for (String id : hostWrecks.liveIds(CoopCellWreckSet.HYPERSPACE_CELL)) {
+                if (captured.contains(id)) continue;
+                hostWrecks.remove(id);
+                knownPayloads.remove(id);
+                expired.add(id);
+            }
             // Allocate the manifest envelope before its records so sequence order matches TCP order.
             long manifestSeq = service.nextSeq();
             Map<String, String> current = new LinkedHashMap<>();
@@ -89,6 +131,17 @@ public final class CoopWreckAuthority {
             // never turn a partial capture into authority to delete a guest's existing salvage.
             for (CoopWreckRecord record : records) {
                 if (consumed.contains(record.id())) {
+                    // The durable ledger says this id is gone for good; the model records it too so
+                    // a save taken during the native fade cannot republish it between two saves.
+                    hostWrecks.tombstone(record.id());
+                    knownPayloads.remove(record.id());
+                    world.remove(record.id());
+                    continue;
+                }
+                if (!hostWrecks.contains(record.id()) && !hostWrecks.add(record.id())) {
+                    // Refused: this session already removed and tombstoned the id, and a removed
+                    // wreck never reappears - not even when an old save hands its entity back.
+                    knownPayloads.remove(record.id());
                     world.remove(record.id());
                     continue;
                 }
@@ -103,29 +156,41 @@ public final class CoopWreckAuthority {
                 }
                 adds.put(record.id(), message);
             }
+            // The manifest IS the cell snapshot: canonical order, stable content hash, and the same
+            // ids the guest is about to receive records for.
+            CoopCellWreckSet.Snapshot snapshot = hostWrecks.snapshot(CoopCellWreckSet.HYPERSPACE_CELL,
+                    cellSnapshotSeq++, null);
+            lastCellSnapshot = snapshot;
+            logCellSnapshot(snapshot);
             if (fullBroadcast || now >= nextFullSet) {
                 service.send(CoopMessages.wreckSet(session.sessionId(), manifestSeq, now,
-                        CoopWreckRecord.encodeIds(current.keySet())));
+                        CoopWreckRecord.encodeIds(snapshot.ids())));
                 adds.values().forEach(service::send);
                 fullBroadcast = false;
                 nextFullSet = now + FULL_SET_INTERVAL_MILLIS;
             } else {
                 for (var entry : current.entrySet()) {
-                    if (!entry.getValue().equals(knownHost.get(entry.getKey()))) {
+                    if (!entry.getValue().equals(knownPayloads.get(entry.getKey()))) {
                         service.send(adds.get(entry.getKey()));
                     }
                 }
-                for (String id : knownHost.keySet()) {
-                    if (!current.containsKey(id)) {
-                        service.send(CoopMessages.wreckRemove(session.sessionId(), service.nextSeq(), now, id));
-                    }
+                for (String id : expired) {
+                    service.send(CoopMessages.wreckRemove(session.sessionId(), service.nextSeq(), now, id));
                 }
             }
-            knownHost.clear();
-            knownHost.putAll(current);
+            knownPayloads.clear();
+            knownPayloads.putAll(current);
         } finally {
             nextPoll = now + POLL_INTERVAL_MILLIS;
         }
+    }
+
+    /** One line per change of the live count: the cell, what it holds, and how many tombstones guard it. */
+    private void logCellSnapshot(CoopCellWreckSet.Snapshot snapshot) {
+        if (snapshot.size() == loggedLiveCount) return;
+        loggedLiveCount = snapshot.size();
+        CoopLog.info(CoopWreckAuthority.class, "Coop wreck cell: snapshot cell=" + snapshot.cellKey()
+                + " live=" + snapshot.size() + " tombstoned=" + hostWrecks.tombstoneCount());
     }
 
     public void tickGuest() {
@@ -263,15 +328,18 @@ public final class CoopWreckAuthority {
         Set<String> tagged = world.taggedIds();
         Set<String> consumed = world.consumedIds();
         for (String id : ids) {
-            if (!tagged.contains(id) && !consumed.contains(id) && !knownHost.containsKey(id)) {
+            if (!tagged.contains(id) && !consumed.contains(id) && !knownPayloads.containsKey(id)) {
                 CoopLog.warn(CoopWreckAuthority.class, "Ignoring consume for unknown host wreck " + id);
                 continue;
             }
             if (!consumed.contains(id)) {
                 world.markConsumed(id);
                 world.remove(id);
+                // A salvaged wreck is a removal like any other: the model records the tombstone so
+                // nothing in this session can republish it while the ledger write makes its way out.
+                hostWrecks.tombstone(id);
             }
-            knownHost.remove(id);
+            knownPayloads.remove(id);
             service.send(CoopMessages.wreckRemove(session.sessionId(), service.nextSeq(), clock.getAsLong(), id));
         }
     }
@@ -313,8 +381,21 @@ public final class CoopWreckAuthority {
         // Pending IDs survive a transport grace; saved IDs are re-read after a campaign load/reset.
     }
 
+    /**
+     * The model that owns the host's live wreck ids and their monotone tombstones, and that builds
+     * the per-cell snapshot the manifest is published from.
+     */
+    CoopCellWreckSet hostWrecks() {
+        return hostWrecks;
+    }
+
+    /** The hyperspace cell snapshot the last host poll published; null before the first poll. */
+    CoopCellWreckSet.Snapshot lastCellSnapshot() {
+        return lastCellSnapshot;
+    }
+
     public void reset() {
-        knownHost.clear();
+        knownPayloads.clear();
         guestTracked.clear();
         pendingConsumes.clear();
         sentConsumes.clear();
@@ -322,6 +403,11 @@ public final class CoopWreckAuthority {
         manifestWanted = null;
         loadedConsumes = false;
         lastLifecycleSeq = -1L;
+        // A new campaign is a new wreck population: forget live ids, tombstones and cell versions.
+        hostWrecks.reset();
+        lastCellSnapshot = null;
+        cellSnapshotSeq = 0L;
+        loggedLiveCount = -1;
         rearmFullBroadcast();
     }
 }
