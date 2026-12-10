@@ -17,6 +17,10 @@ import coop.campaign.CoopWreckFixtures;
 import coop.campaign.CoopWreckRecord;
 import coop.config.CoopOptionsRegistry;
 import coop.handshake.CoopHandshakeManifest;
+import coop.ledger.CoopFact;
+import coop.ledger.CoopFactKind;
+import coop.ledger.CoopFactLedger;
+import coop.ledger.CoopFactWire;
 import coop.seed.CoopSeedSync;
 import coop.session.CoopLobbyState;
 import coop.session.CoopPlayerInfo;
@@ -4785,6 +4789,216 @@ class CoopNetPumpTest {
         assertFalse(pump.pauseCoordinatorForBridge().reconnectHold());
         assertEquals(CoopHudState.STATUS_SESSION_ACTIVE, pump.hudState(false).status());
         assertEquals("session-a", pump.sessionStateForBridge().sessionId());
+    }
+
+    // ---- P4b: global fact catch-up on reconnect ----------------------------------------------
+
+    private static void appendKillFacts(CoopFactLedger ledger, int count) {
+        for (long seq = 1L; seq <= count; seq++) {
+            assertEquals(CoopFactLedger.AppendResult.APPENDED, ledger.append(
+                    CoopFact.of("f" + seq, CoopFactKind.KILL_CREDIT, seq, 0L)));
+        }
+    }
+
+    private static List<CoopFact> decodeCatchUp(RecordingNetService service) {
+        return CoopFactWire.decode(CoopMessages.parseLedgerCatchUpFacts(
+                onlyOf(service, CoopMessages.Type.LEDGER_CATCHUP)));
+    }
+
+    /**
+     * P4b: the returning guest names the position its journal holds, and the host answers with
+     * exactly the facts after it - in host order, never the whole journal again.
+     */
+    @Test
+    void aReturningGuestIsSentOnlyTheMissedFactsInHostOrder() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        AtomicLong now = new AtomicLong(1000L);
+        CoopNetPump pump = activeHostPump(service, now::get);
+        pump.advance(0f);
+        appendKillFacts(pump.factLedgerForTest(), 3);
+
+        service.connected = false;
+        pump.advance(0f);
+        service.sent.clear();
+
+        service.connected = true;
+        now.addAndGet(4_000L);
+        service.inbound.add(CoopMessages.sessionResumeRequest(
+                "session-a", 9L, now.get(), "guest-a", 1L));
+        pump.advance(0f);
+
+        List<CoopFact> batch = decodeCatchUp(service);
+        assertEquals(List.of("f2", "f3"), batch.stream().map(CoopFact::id).toList(),
+                "the peer's reported prefix must not ride along");
+        assertEquals(List.of(2L, 3L), batch.stream().map(CoopFact::hostSeq).toList(),
+                "the batch is in host order");
+        assertEquals("session-a", onlyOf(service, CoopMessages.Type.LEDGER_CATCHUP).sessionId());
+    }
+
+    /**
+     * P4b: a batch delivered twice is applied once. The ledger's append is the idempotent apply,
+     * and the guest keeps acknowledging the same head so the host can stop re-planning it.
+     */
+    @Test
+    void aResentCatchUpBatchAppliesNothingTwiceAndIsReAcknowledged() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
+        AtomicLong now = new AtomicLong(1000L);
+        CoopNetPump pump = activeGuestPump(service, now::get);
+        pump.advance(0f);
+        service.connected = false;
+        pump.advance(0f);
+        service.connected = true;
+        pump.advance(0f);
+        service.inbound.add(CoopMessages.sessionResumeAccept("session-a", 3L, 2000L));
+        pump.advance(0f);
+        advancePastTheHeadlessLobbyValve(pump);
+        service.sent.clear();
+
+        CoopMessages.Message batch = CoopMessages.ledgerCatchUp("session-a", 10L, now.get(),
+                CoopFactWire.encode(List.of(
+                        CoopFact.of("k1", CoopFactKind.KILL_CREDIT, 1L, 0L),
+                        new CoopFact("k2", CoopFactKind.KILL_CREDIT, 2L, 0L,
+                                "cell|1", "x|y\nz"))))
+                .withSenderId("host-player");
+
+        service.inbound.add(batch);
+        pump.advance(0f);
+        assertEquals(2, pump.factLedgerForTest().size());
+        assertEquals("x|y\nz", pump.factLedgerForTest().since(1L).get(0).payload(),
+                "a payload carrying the record and field separators survives the wire");
+        assertEquals("cell|1", pump.factLedgerForTest().since(1L).get(0).cellKey());
+        CoopMessages.Message firstAck = lastOfType(service, CoopMessages.Type.LEDGER_CATCHUP);
+        assertEquals(2L, CoopMessages.parseLedgerCatchUpAckSeq(firstAck),
+                "the ack names the ledger head, which is the batch's highest hostSeq");
+        assertEquals("host-player", service.sendToTargets.get(service.sendToTargets.size() - 1),
+                "the ack goes back to the peer that sent the batch");
+
+        service.inbound.add(batch);
+        pump.advance(0f);
+        assertEquals(2, pump.factLedgerForTest().size(), "the second delivery must apply nothing");
+        assertEquals(2, countOf(service, CoopMessages.Type.LEDGER_CATCHUP),
+                "each delivery is answered, so a lost ack cannot wedge the planner");
+        assertEquals(2L, CoopMessages.parseLedgerCatchUpAckSeq(
+                lastOfType(service, CoopMessages.Type.LEDGER_CATCHUP)));
+    }
+
+    /**
+     * P4b: an ack moves the planner's watermark, and a resume that reports an older position after
+     * it gets nothing. Without the monotonic ack the host would replay facts the guest already has.
+     */
+    @Test
+    void anAcknowledgedFactIsNeverReplayedBackwards() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        AtomicLong now = new AtomicLong(1000L);
+        CoopNetPump pump = activeHostPump(service, now::get);
+        pump.advance(0f);
+        appendKillFacts(pump.factLedgerForTest(), 3);
+
+        service.connected = false;
+        pump.advance(0f);
+        service.sent.clear();
+        service.connected = true;
+        now.addAndGet(4_000L);
+        service.inbound.add(CoopMessages.sessionResumeRequest(
+                "session-a", 9L, now.get(), "guest-a", 1L));
+        pump.advance(0f);
+        assertEquals(List.of("f2", "f3"),
+                decodeCatchUp(service).stream().map(CoopFact::id).toList(),
+                "without an ack a stale position is re-offered");
+
+        service.sent.clear();
+        service.inbound.add(CoopMessages.ledgerCatchUpAck("session-a", 10L, now.get(), 3L)
+                .withSenderId("guest-a"));
+        pump.advance(0f);
+        assertEquals(0, countOf(service, CoopMessages.Type.LEDGER_CATCHUP),
+                "the journal is exhausted past the acknowledged head");
+
+        // A second drop and a resume that still claims the older position must not rewind the
+        // planner: the ack is the guest's word that it holds through 3.
+        service.connected = false;
+        pump.advance(0f);
+        service.sent.clear();
+        service.connected = true;
+        now.addAndGet(4_000L);
+        service.inbound.add(CoopMessages.sessionResumeRequest(
+                "session-a", 11L, now.get(), "guest-a", 1L));
+        pump.advance(0f);
+
+        assertEquals(0, countOf(service, CoopMessages.Type.LEDGER_CATCHUP),
+                "a stale resume position must not push the replay backwards");
+    }
+
+    /**
+     * P4b: a peer below the compacted prefix missed facts that no longer exist. The host refuses to
+     * pretend it is caught up and names the gap in the log instead of replaying nothing silently.
+     */
+    @Test
+    void aPeerBelowTheCompactedPrefixIsRefusedAndNamed() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        AtomicLong now = new AtomicLong(1000L);
+        CoopNetPump pump = activeHostPump(service, now::get);
+        pump.advance(0f);
+        appendKillFacts(pump.factLedgerForTest(), 5);
+        pump.factLedgerForTest().compact(4L);
+
+        service.connected = false;
+        pump.advance(0f);
+        service.sent.clear();
+        service.connected = true;
+        now.addAndGet(4_000L);
+
+        LogCapture log = LogCapture.attach(CoopNetPump.class);
+        try {
+            service.inbound.add(CoopMessages.sessionResumeRequest(
+                    "session-a", 9L, now.get(), "guest-a", 1L));
+            pump.advance(0f);
+
+            assertEquals(0, countOf(service, CoopMessages.Type.LEDGER_CATCHUP),
+                    "a gap cannot be repaired by a batch, so none must be sent");
+            assertTrue(log.warnings().stream().anyMatch(line -> line.contains(
+                            "Coop ledger catch-up: peer ahead of compacted prefix")),
+                    () -> "the gap must be logged, warnings were " + log.warnings());
+        } finally {
+            log.detach();
+        }
+    }
+
+    /**
+     * P4b: one message carries at most 64 facts. The batch starts at the oldest miss, and the
+     * guest's ack for its last fact immediately pulls the next window - a long journal must not
+     * wait for another disconnect to finish catching up.
+     */
+    @Test
+    void aBatchIsCappedAtSixtyFourFactsAndTheAckOpensTheNextWindow() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        AtomicLong now = new AtomicLong(1000L);
+        CoopNetPump pump = activeHostPump(service, now::get);
+        pump.advance(0f);
+        appendKillFacts(pump.factLedgerForTest(), 70);
+
+        service.connected = false;
+        pump.advance(0f);
+        service.sent.clear();
+        service.connected = true;
+        now.addAndGet(4_000L);
+        service.inbound.add(CoopMessages.sessionResumeRequest(
+                "session-a", 9L, now.get(), "guest-a", 0L));
+        pump.advance(0f);
+
+        List<CoopFact> first = decodeCatchUp(service);
+        assertEquals(CoopFactWire.MAX_BATCH, first.size(), "the cap truncates the batch");
+        assertEquals(1L, first.get(0).hostSeq(), "the oldest miss is always the head");
+        assertEquals(64L, first.get(first.size() - 1).hostSeq());
+
+        service.sent.clear();
+        service.inbound.add(CoopMessages.ledgerCatchUpAck("session-a", 10L, now.get(), 64L)
+                .withSenderId("guest-a"));
+        pump.advance(0f);
+
+        List<CoopFact> second = decodeCatchUp(service);
+        assertEquals(List.of(65L, 66L, 67L, 68L, 69L, 70L),
+                second.stream().map(CoopFact::hostSeq).toList(),
+                "the acknowledgement pulls the next window, still in host order");
     }
 
     @Test

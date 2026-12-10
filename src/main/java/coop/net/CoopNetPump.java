@@ -48,6 +48,10 @@ import coop.handshake.CoopHandshakeManifest;
 import coop.interaction.CoopInteractionClaim;
 import coop.interaction.CoopInteractionGate;
 import coop.interaction.CoopRejectTracker;
+import coop.ledger.CoopFact;
+import coop.ledger.CoopFactCatchUp;
+import coop.ledger.CoopFactLedger;
+import coop.ledger.CoopFactWire;
 import coop.save.CoopGuestSnapshot;
 import coop.save.CoopGuestSnapshotFactory;
 import coop.save.CoopGuestSnapshotStore;
@@ -1122,6 +1126,13 @@ public class CoopNetPump implements EveryFrameScript {
     private final CoopNpcThreatWatcher npcThreatWatcher;
     private final CoopBattleResultReconciler battleResultReconciler;
     /**
+     * P4b: one catch-up planner per returning guest, over the reconciler's global fact ledger.
+     * Per peer and not one shared planner, because {@link CoopFactCatchUp#acknowledge} is a single
+     * watermark: an ack from one guest must never make the host skip facts another guest is still
+     * missing. The ledger itself is shared - there is one host order.
+     */
+    private final java.util.Map<String, CoopFactCatchUp> factCatchUps = new java.util.LinkedHashMap<>();
+    /**
      * Phase 33: {@code ALLY_BATTLE_RESULT} ledger ids already applied to the local fleet, oldest
      * first. {@link coop.combat.CoopAllyLossApplier} is idempotent on its own - a second pass finds
      * the destroyed ships gone and the survivors already at the reported numbers - but idempotent is
@@ -1729,6 +1740,14 @@ public class CoopNetPump implements EveryFrameScript {
     /** Test-only read of the NPC fleet replicator, e.g. to observe the guest presence pass. */
     CoopNpcFleetReplicator npcFleetReplicatorForTest() {
         return npcFleetReplicator;
+    }
+
+    /**
+     * P4b test read: the session fact journal shared by the reconciler, the host's catch-up planner
+     * and the guest's catch-up applier. Deliberately the same instance the production path uses.
+     */
+    CoopFactLedger factLedgerForTest() {
+        return battleResultReconciler.factLedger();
     }
 
     /** Test read: pre-drop messages applied after a grace window opened; see {@link #survivesTheDropEdge}. */
@@ -6247,7 +6266,11 @@ public class CoopNetPump implements EveryFrameScript {
             return;
         }
         CoopMessages.Message request = CoopMessages.sessionResumeRequest(
-                sessionId, service.nextSeq(), clockMillis.getAsLong(), playerId);
+                sessionId, service.nextSeq(), clockMillis.getAsLong(), playerId,
+                // P4b: what this guest's fact journal already holds, so the host can plan exactly
+                // the gap. Sending the field at all is the capability advertisement; a pre-P4b
+                // guest omits it and is never sent a frame it could not decode.
+                battleResultReconciler.factLedger().lastHostSeq());
         service.send(request);
         reconnect.markResumeRequestSent();
         log("outbound", request);
@@ -6328,6 +6351,14 @@ public class CoopNetPump implements EveryFrameScript {
         // hold rather than go out. It lands behind the accept above — which, since S4-I, is at the
         // head of the queue rather than at its tail; see CoopPeerLink#enqueueAheadOfSessionTraffic.
         resendUnackedReliable(message.senderId());
+        // P4b: and last, the global facts this guest missed while the socket was down. The resume
+        // request names the position its journal holds; -1 means a peer from before this channel
+        // existed, so silence is the compatible answer. Sent after the resume above so the write
+        // gate that holds session traffic for an unproven socket is open.
+        long peerLedgerSeq = CoopMessages.parseResumeLedgerSeq(message);
+        if (peerLedgerSeq >= 0L) {
+            sendLedgerCatchUp(requestPlayer, peerLedgerSeq);
+        }
     }
 
     /** Guest: the host gave the session back. */
@@ -6378,6 +6409,142 @@ public class CoopNetPump implements EveryFrameScript {
         String reason = CoopMessages.parseResumeRejectReason(message);
         reconnect.end(CoopReconnectCoordinator.REASON_HOST_REJECTED
                 + (reason.isEmpty() ? "" : ": " + reason));
+    }
+
+    // ---- P4b: global fact catch-up on reconnect --------------------------------------------------
+
+    /**
+     * One {@link CoopMessages.Type#LEDGER_CATCHUP} frame for two roles: the host reads an
+     * acknowledgement, the guest reads a batch. The split is by role rather than by payload sniffing
+     * so a frame from a confused or hostile peer can never make the host apply facts or the guest
+     * acknowledge one.
+     */
+    private void handleLedgerCatchUp(CoopMessages.Message message) {
+        if (service.role() == CoopConnectionRole.HOST) {
+            handleLedgerCatchUpAck(message);
+        } else {
+            applyLedgerCatchUpBatch(message);
+        }
+    }
+
+    /** The planner for one peer, created lazily over the host's one fact ledger. */
+    private CoopFactCatchUp factCatchUpFor(String peerId) {
+        String key = peerId == null || peerId.isBlank() ? "guest" : peerId.trim();
+        CoopFactCatchUp planner = factCatchUps.get(key);
+        if (planner == null) {
+            planner = new CoopFactCatchUp(battleResultReconciler.factLedger());
+            factCatchUps.put(key, planner);
+        }
+        return planner;
+    }
+
+    /**
+     * Host: hand a returning guest the global facts it missed, in host order, at most
+     * {@link CoopFactWire#MAX_BATCH} of them. Planning moves no watermark, so an unacknowledged
+     * batch is offered again on the next resume; the guest's ledger dedupes by id, which makes the
+     * repeat harmless.
+     *
+     * <p>A peer whose position is below the compacted prefix missed facts that no longer exist.
+     * Silence there would look like "caught up", so it is refused and named in the log instead.
+     */
+    private void sendLedgerCatchUp(String peerId, long peerKnownSeq) {
+        CoopFactCatchUp planner = factCatchUpFor(peerId);
+        if (planner.hasGap(peerKnownSeq)) {
+            CoopLog.warn(CoopNetPump.class, "Coop ledger catch-up: peer ahead of compacted prefix"
+                    + " (peer hostSeq=" + peerKnownSeq + ", compactedThrough="
+                    + battleResultReconciler.factLedger().compactedThroughSeq()
+                    + "); the facts that peer missed were already folded away and cannot be"
+                    + " resent, so no catch-up batch is offered");
+            return;
+        }
+        List<CoopFact> batch = planner.plan(peerKnownSeq, CoopFactWire.MAX_BATCH);
+        if (batch.isEmpty()) {
+            return;
+        }
+        CoopMessages.Message message = CoopMessages.ledgerCatchUp(
+                sessionState.sessionId(), service.nextSeq(), clockMillis.getAsLong(),
+                CoopFactWire.encode(batch));
+        service.sendTo(peerId, message);
+        log("outbound", message);
+        CoopLog.info(CoopNetPump.class, "Coop ledger catch-up sent " + batch.size()
+                + " fact(s) to " + describeSender(peerId) + " covering hostSeq "
+                + batch.get(0).hostSeq() + ".." + batch.get(batch.size() - 1).hostSeq()
+                + " (peer reported " + peerKnownSeq + ")");
+    }
+
+    /**
+     * Guest: apply one catch-up batch to the local journal. The ledger's append is the idempotent
+     * apply — a repeated batch returns {@code DUPLICATE} for every fact and changes nothing — and
+     * the acknowledgement names the highest host sequence held afterwards, not the batch's last
+     * sequence, so a batch that could only partly land never claims the rest.
+     */
+    private void applyLedgerCatchUpBatch(CoopMessages.Message message) {
+        if (!isGameplaySessionActive()) {
+            return;
+        }
+        List<CoopFact> facts;
+        try {
+            facts = CoopFactWire.decode(CoopMessages.parseLedgerCatchUpFacts(message));
+        } catch (RuntimeException ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop dropped an unreadable ledger catch-up batch", ex);
+            return;
+        }
+        if (facts.isEmpty() || sessionState.sessionId() == null) {
+            return;
+        }
+        CoopFactLedger ledger = battleResultReconciler.factLedger();
+        int appended = 0;
+        int duplicates = 0;
+        for (CoopFact fact : facts) {
+            CoopFactLedger.AppendResult result = ledger.append(fact);
+            if (result == CoopFactLedger.AppendResult.APPENDED) {
+                appended++;
+            } else if (result == CoopFactLedger.AppendResult.DUPLICATE) {
+                duplicates++;
+            } else {
+                // FULL: stop before acknowledging a sequence this ledger did not take.
+                CoopLog.warn(CoopNetPump.class, "Coop ledger catch-up stopped at its "
+                        + CoopFactLedger.MAX_FACTS + "-fact cap; acknowledged through hostSeq "
+                        + ledger.lastHostSeq());
+                break;
+            }
+        }
+        CoopMessages.Message ack = CoopMessages.ledgerCatchUpAck(
+                sessionState.sessionId(), service.nextSeq(), clockMillis.getAsLong(),
+                ledger.lastHostSeq());
+        if (message.senderId() != null && !message.senderId().isBlank()) {
+            service.sendTo(message.senderId(), ack);
+        } else {
+            service.send(ack);
+        }
+        log("outbound", ack);
+        CoopLog.info(CoopNetPump.class, "Coop ledger catch-up applied " + appended
+                + " fact(s), " + duplicates + " already held; acknowledged hostSeq "
+                + ledger.lastHostSeq());
+    }
+
+    /**
+     * Host: the guest applied a batch. The acknowledgement is monotonic, so a stale one cannot
+     * push the watermark backwards, and a fresh one immediately offers the next window — a journal
+     * longer than one 64-fact batch must not wait for another disconnect to finish catching up.
+     */
+    private void handleLedgerCatchUpAck(CoopMessages.Message message) {
+        if (!isGameplaySessionActive()) {
+            return;
+        }
+        long ackSeq = CoopMessages.parseLedgerCatchUpAckSeq(message);
+        if (ackSeq <= 0L) {
+            return;
+        }
+        String peerId = message.senderId();
+        CoopFactCatchUp planner = factCatchUpFor(peerId);
+        if (ackSeq <= planner.acknowledgedSeq()) {
+            return;
+        }
+        planner.acknowledge(ackSeq);
+        if (peerId != null && !peerId.isBlank()) {
+            sendLedgerCatchUp(peerId, ackSeq);
+        }
     }
 
     /**
@@ -6467,6 +6634,10 @@ public class CoopNetPump implements EveryFrameScript {
                  // host is leaving that campaign; dropping it would strand them in a world nobody
                  // else is running.
                  SESSION_LOAD,
+                 // P4b: a catch-up batch describes global facts, and a fact does not stop being
+                 // true when the socket that carried it dies. The receiver's dedupe-by-id makes a
+                 // batch replayed on the replacement socket a no-op.
+                 LEDGER_CATCHUP,
                  // The sender already debited itself; dropping this on the drop edge would burn the
                  // money. The receiver's grant ledger absorbs the duplicate if it also arrives again.
                  CREDITS_GRANT,
@@ -7483,6 +7654,7 @@ public class CoopNetPump implements EveryFrameScript {
             case SHIP_LOST -> handleShipLost(message);
             case WORLD_FINGERPRINT -> handleWorldFingerprint(message);
             case CANONICAL_REQUEST -> handleCanonicalRequest(message);
+            case LEDGER_CATCHUP -> handleLedgerCatchUp(message);
             case OPTIONS_SNAPSHOT -> handleOptionsSnapshot(message);
             case OPTIONS_APPLIED -> handleOptionsApplied(message);
             case LOBBY_STATUS -> handleLobbyStatus(message);
@@ -12069,6 +12241,10 @@ public class CoopNetPump implements EveryFrameScript {
             npcFleetSuppressor.reset();
             npcThreatWatcher.reset();
             battleResultReconciler.reset();
+            // P4b: acknowledgements belong to the session whose journal they named. A new session
+            // starts its sequences over, so a planner holding the last one's watermark would skip
+            // facts the returning guest has never seen.
+            factCatchUps.clear();
             wiretap.sessionStarted();
             npcReplicationStreaming = true;
         } else if (!active && npcReplicationStreaming && !sessionHeld) {

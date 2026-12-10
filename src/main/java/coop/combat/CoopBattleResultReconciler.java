@@ -274,6 +274,16 @@ public final class CoopBattleResultReconciler {
         return killLedger.size();
     }
 
+    /**
+     * P4b: the session's global fact journal. Deliberately the same instance {@link #rememberDestroyed}
+     * appends {@code KILL_CREDIT} to — the host's catch-up planner and a guest's catch-up applier must
+     * read and write the one journal, or the two halves would order the same facts differently. Not a
+     * copy, not a second ledger.
+     */
+    public coop.ledger.CoopFactLedger factLedger() {
+        return killLedger;
+    }
+
     private void rememberDestroyed(String coopFleetId) {
         if (coopFleetId == null || coopFleetId.isEmpty()) {
             return;
