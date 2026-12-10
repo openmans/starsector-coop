@@ -65,6 +65,18 @@ import java.util.function.Predicate;
  * exactly the pre-R13 behaviour, and the same safe direction {@code computeNearHash} takes: extra
  * traffic beats a guest with a stale world.
  *
+ * <h2>This wave: a send may be an increment</h2>
+ * A frame that repeats a cell the guest already holds is built by {@link CoopNpcCellDelta} and goes out
+ * as the <b>increment</b> — the bodies that arrived or whose content moved, plus the ids that left —
+ * whenever that is smaller than the whole cell. {@link #lastCellBase} is what the guest is believed to
+ * hold; it is rebuilt after every send from the whole cell (an increment leaves every fleet it did not
+ * mention untouched on the other side, so the base is the cell, not the carried slice). The whole set
+ * still goes out on the first send, on a cell change, on a forced resend, when the increment would not
+ * be smaller, and at least once per {@link CoopNpcCellDelta#FULL_RESYNC_INTERVAL_MILLIS}; each of those
+ * logs one {@code Coop NPC cell full cell=… reason=…} line and each increment logs one
+ * {@code Coop NPC cell delta cell=… added=… removed=… changed=…} line. The two send <em>triggers</em>
+ * above are untouched — this wave only decides the frame's shape once a send is already due.
+ *
  * <p>Positions leaving here are run through {@link CoopNpcFleetMotionSmoother} unless the fleet is in
  * the host's own current location. The engine advances every other location once per 60 frames with a
  * 60x timestep, so raw positions from a guest-only system arrive as a once-a-second staircase; the
@@ -220,6 +232,16 @@ public final class CoopNpcFleetReplicator {
      */
     private String lastSentScope = "";
     private int lastFleetCount;
+    /**
+     * What the guest's copy of the cell looked like after the last frame that went out (this wave):
+     * the cell key, the {@code CoopNpcCellSnapshot} content address of its ids, and one content record
+     * per fleet. Null means "nothing was ever sent", which is the first-send fallback; every path that
+     * deliberately re-sends everything ({@link #rearmFullBroadcast()}, {@link #forceResendSet()})
+     * drops it, because a whole set is the only shape those paths may produce.
+     */
+    private CoopNpcCellDelta.Base lastCellBase;
+    /** When the last whole-set frame went out; the increment's {@code FULL_RESYNC_INTERVAL} floor. */
+    private long lastFullSetAtMillis;
     /** S4-C: fleet ids actually sent in the previous {@code NPC_FLEET_SET}; empty before the first send. */
     private Set<String> lastSentFleetIds = Set.of();
     /**
@@ -390,6 +412,10 @@ public final class CoopNpcFleetReplicator {
         nextSoftResendAtMillis = 0L;
         lastFleetCount = 0;
         lastSentFleetIds = Set.of();
+        // A resume re-sends everything, so the diff base and the resync floor go with the hashes: the
+        // next frame must be a whole set even if the guest's cell happens to look unchanged.
+        lastCellBase = null;
+        lastFullSetAtMillis = 0L;
         previousChunks.clear();
     }
 
@@ -407,6 +433,9 @@ public final class CoopNpcFleetReplicator {
         // near set hashes to a non-empty digest — so the next tick sends.
         lastNearHash = "";
         nextSetAtMillis = 0L;
+        // ...and that send may never be an increment: the guest is waiting for a frame it can
+        // reconcile from scratch, so the diff base goes too (this wave).
+        lastCellBase = null;
     }
 
     public String lastSetHash() {
@@ -460,7 +489,6 @@ public final class CoopNpcFleetReplicator {
             inflateForGuestIfNeeded(fleet, guestMirrors, inflationBudget);
             fleets.add(toSnapshot(fleet, hostLocation, hostPlayerFleet, guestMirror, hostPlayerLabel));
         });
-        CoopNpcFleetSetSnapshot set = CoopNpcFleetSetSnapshot.create(fleets, scope);
         // 2026-09-14 (S4-C remainder): the send decision is scoped to where the players are, not to
         // the whole sector. Same observer resolution the motion filter uses; since R13 the payload is
         // the same scope, so "near" and "sent" are the same set of fleets.
@@ -474,9 +502,14 @@ public final class CoopNpcFleetReplicator {
         if (!shouldSendSet(structuralChanged, softChanged, now, nextSoftResendAtMillis)) {
             return;
         }
+        // This wave: the frame is an increment when the change since the last send is smaller than the
+        // cell and nothing about it needs the whole set — see CoopNpcCellDelta for the seven fallbacks.
+        CoopNpcCellDelta.Plan plan = CoopNpcCellDelta.plan(lastCellBase, fleets, scope,
+                sessionState.handshakeValidated(), now, lastFullSetAtMillis);
+        CoopNpcFleetSetSnapshot set = plan.frame();
         service.send(CoopMessages.npcFleetSet(
                 sessionState.sessionId(), service.nextSeq(), now,
-                streamClock.gameTimeMillis(), set.encode()));
+                streamClock.gameTimeMillis(), plan.body()));
         lastSetHash = set.setHash();
         Set<String> sentIds = new HashSet<>(fleets.size());
         for (CoopNpcFleetSnapshot fleet : fleets) {
@@ -491,11 +524,48 @@ public final class CoopNpcFleetReplicator {
         // way.
         nextSoftResendAtMillis = now + SOFT_RESYNC_INTERVAL_MILLIS;
         lastFleetCount = fleets.size();
+        // The base is what the guest now holds — for an increment that is the whole cell, not the
+        // carried slice, because the frames it did not mention left their mirrors untouched.
+        lastCellBase = CoopNpcCellDelta.base(CoopNpcCellDelta.cellKey(scope), fleets);
+        if (!plan.delta()) {
+            lastFullSetAtMillis = now;
+        }
         CoopLog.info(CoopNpcFleetReplicator.class,
                 "Coop sent NPC_FLEET_SET fleets=" + fleets.size()
                         + " scope=" + describeScope(scope)
                         + " trigger=" + (structuralChanged ? "structural" : "soft"));
+        if (plan.delta()) {
+            logCellDelta(scope, plan);
+        } else {
+            logCellFallback(scope, plan);
+        }
         reportRosterChanges(fleets);
+    }
+
+    /**
+     * One line per increment: the cell, what it carried and what it dropped. {@code added} counts the
+     * ids the base did not hold at all and {@code changed} the ones it held with different content —
+     * both ride the frame as bodies, and the split is the difference between "a fleet appeared" and
+     * "a fleet moved a field", which is what a log reader is trying to tell apart.
+     */
+    private static void logCellDelta(Set<String> scope, CoopNpcCellDelta.Plan plan) {
+        CoopLog.info(CoopNpcFleetReplicator.class,
+                "Coop NPC cell delta cell=" + CoopNpcCellDelta.cellKey(scope)
+                        + " added=" + plan.added()
+                        + " removed=" + plan.removed().size()
+                        + " changed=" + plan.changed()
+                        + " bytes=" + plan.body().length());
+    }
+
+    /**
+     * One line per fallback, naming the reason the frame is the whole cell. {@code reason} is a
+     * {@code CoopNpcCellDelta} constant, so a log reader can grep the six cases apart.
+     */
+    private static void logCellFallback(Set<String> scope, CoopNpcCellDelta.Plan plan) {
+        CoopLog.info(CoopNpcFleetReplicator.class,
+                "Coop NPC cell full cell=" + CoopNpcCellDelta.cellKey(scope)
+                        + " reason=" + plan.reason()
+                        + " fleets=" + plan.frame().fleets().size());
     }
 
     /** The scope as it reads in the send log: the cell ids, or {@code world} for an unscoped frame. */

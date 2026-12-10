@@ -46,6 +46,19 @@ final class CoopFleetCodec {
     static final String SET_SCOPE_GROUP_TAG = "#scope";
 
     /**
+     * Second trailing optional group (this wave, {@code #delta|baseHash|removedId...}): the frame is
+     * an <b>incremental</b> one — its fleet lines are the ids that were added or whose content moved,
+     * and the group names the ids the receiver must drop. Absence means "this is a whole cell set",
+     * which is what every frame before this wave was and what every fallback still is, so a decoder
+     * that does not know the tag keeps reading the frame as the full set it always got.
+     *
+     * <p>It is appended <em>after</em> {@link #SET_SCOPE_GROUP_TAG} because the scope is the reading a
+     * pre-R13 decoder still needs to get right, and the position rule (past the declared fleet count)
+     * is what keeps both groups invisible to a decoder that stops at the count.
+     */
+    static final String SET_DELTA_GROUP_TAG = "#delta";
+
+    /**
      * Bumped 7 -&gt; 10 by Phase 16 for the replicated permanent hullmods ({@code dmodIds},
      * {@code sModIds}, {@code sModdedBuiltInIds}), 10 -&gt; 11 on 2026-09-14 (S4-B) for
      * {@code mothballed}, 11 -&gt; 14 by Phase 33 for the officer ({@code captainLevel},

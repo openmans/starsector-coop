@@ -108,6 +108,15 @@ import java.util.function.Supplier;
  * the only thing that could have moved it between cells. A frame with no scope (a pre-R13 sender, or
  * a host that cannot read either player's location) stays authoritative for the whole world, which
  * is exactly this registry's pre-R13 behaviour — absence-means-dispose, unchanged.
+ *
+ * <h2>This wave: an increment is authoritative only for what it names</h2>
+ * A frame may carry {@link CoopNpcFleetSetSnapshot#delta()}, in which case its fleet list is the ids
+ * that arrived or whose content moved and the group names the ids that left. Reconcile then does
+ * exactly two things: apply the entries it carries (the same per-fleet path a whole set uses, hold
+ * rules included) and dispose the ids the group names. The absence-means-dispose walk is
+ * <b>skipped entirely</b> — under an increment, a mirror the frame did not mention is what the sender
+ * says it is, not a fleet the host lost. A named id that the frame also carried is not a departure,
+ * and a named id with no mirror is a no-op, so a re-sent group cannot fail.
  */
 public final class CoopFleetMirrorRegistry {
 
@@ -184,49 +193,18 @@ public final class CoopFleetMirrorRegistry {
 
         Set<String> incoming = new java.util.HashSet<>();
         for (CoopNpcFleetSnapshot snapshot : set.fleets()) {
-            String id = snapshot.coopFleetId();
-            incoming.add(id);
-            PendingReconcile pending = pendingReconcile.get(id);
-            if (pending != null) {
-                if (deferSnapshot(pending, snapshot, nowMillis)) {
-                    // Frozen: the local battle changed this fleet and the host has not caught up yet.
-                    // Keep the snapshot (replacing any older deferred one) so the timeout has
-                    // something to apply if the host never sends another set.
-                    pendingReconcile.put(id, new PendingReconcile(pending.markHash(),
-                            pending.markHulls(), pending.markedAtMillis(), snapshot,
-                            sampleTimeSeconds));
-                    continue;
-                }
-                pendingReconcile.remove(id);
-                CoopLog.debug(CoopFleetMirrorRegistry.class, "Coop mirror released from post-battle"
-                        + " freeze coopFleetId=" + id + " fleetHash=" + snapshot.fleetHash()
-                        + " ships=" + snapshot.members().size());
-            }
-            if (shouldHoldForDialog(dialogMirrorId, dialogHoldStartedAtMillis, id,
-                    lastAppliedHash.get(id), snapshot.fleetHash(), nowMillis)) {
-                // The player is standing in an encounter dialog on this exact mirror and the host
-                // just changed its roster. Rebuilding now empties every member's crew composition
-                // under the open dialog and the paused world never syncs it back, so the dialog reads
-                // 0% CR for every ship. Keep the newest snapshot and apply it on close.
-                dialogDeferredSnapshot = snapshot;
-                dialogDeferredSampleTimeSeconds = sampleTimeSeconds;
-                if (!Objects.equals(dialogHeldLoggedHash, snapshot.fleetHash())) {
-                    dialogHeldLoggedHash = snapshot.fleetHash();
-                    CoopLog.info(CoopFleetMirrorRegistry.class, "Coop mirror roster rebuild held"
-                            + " while the player's dialog is open coopFleetId=" + id
-                            + " fleetHash=" + snapshot.fleetHash());
-                }
-                continue;
-            }
-            CoopNpcMirror mirror = mirrors.get(id);
-            if (mirror == null) {
-                mirror = Objects.requireNonNull(mirrorFactory.get(), "mirrorFactory.get()");
-                mirrors.put(id, mirror);
-            }
-            mirror.applySnapshot(snapshot, sampleTimeSeconds);
-            lastAppliedHash.put(id, snapshot.fleetHash());
-            lastAppliedHulls.put(id, hullsOf(snapshot));
-            mirrorLocationId.put(id, snapshot.locationId());
+            incoming.add(snapshot.coopFleetId());
+            applyFleet(snapshot, sampleTimeSeconds, nowMillis);
+        }
+
+        if (set.hasDelta()) {
+            // An increment is authoritative only for what it names: the fleets it carried were just
+            // applied, the ids it lists are gone, and every other mirror is exactly what the sender
+            // says it is — unchanged. Running the whole-set walk here would dispose the entire cell
+            // the frame did not repeat, which is the one reading an increment must never be given.
+            applyIncrement(set, incoming);
+            pendingReconcile.keySet().retainAll(mirrors.keySet());
+            return;
         }
 
         // Dispose mirrors the host no longer reports — within the frame's scope only (R13).
@@ -241,25 +219,98 @@ public final class CoopFleetMirrorRegistry {
             removed.add(id);
         }
         for (String id : removed) {
-            CoopNpcMirror mirror = mirrors.remove(id);
-            pendingReconcile.remove(id);
-            lastAppliedHash.remove(id);
-            lastAppliedHulls.remove(id);
-            mirrorLocationId.remove(id);
-            if (id.equals(dialogMirrorId)) {
-                // The host says the fleet is gone: there is nothing left to hold a rebuild for, and
-                // keeping the id would let a later mirror reusing it inherit the hold.
-                dialogMirrorId = null;
-                dialogHoldStartedAtMillis = 0L;
-                dialogDeferredSnapshot = null;
-                dialogDeferredSampleTimeSeconds = 0.0;
-                dialogHeldLoggedHash = null;
-            }
-            if (mirror != null) {
-                mirror.dispose();
-            }
+            disposeMirror(id);
         }
         pendingReconcile.keySet().retainAll(mirrors.keySet());
+    }
+
+    /** Applies one fleet's entry: the per-fleet half of a whole set, unchanged by the delta path. */
+    private void applyFleet(CoopNpcFleetSnapshot snapshot, double sampleTimeSeconds, long nowMillis) {
+        String id = snapshot.coopFleetId();
+        PendingReconcile pending = pendingReconcile.get(id);
+        if (pending != null) {
+            if (deferSnapshot(pending, snapshot, nowMillis)) {
+                // Frozen: the local battle changed this fleet and the host has not caught up yet.
+                // Keep the snapshot (replacing any older deferred one) so the timeout has
+                // something to apply if the host never sends another set.
+                pendingReconcile.put(id, new PendingReconcile(pending.markHash(),
+                        pending.markHulls(), pending.markedAtMillis(), snapshot,
+                        sampleTimeSeconds));
+                return;
+            }
+            pendingReconcile.remove(id);
+            CoopLog.debug(CoopFleetMirrorRegistry.class, "Coop mirror released from post-battle"
+                    + " freeze coopFleetId=" + id + " fleetHash=" + snapshot.fleetHash()
+                    + " ships=" + snapshot.members().size());
+        }
+        if (shouldHoldForDialog(dialogMirrorId, dialogHoldStartedAtMillis, id,
+                lastAppliedHash.get(id), snapshot.fleetHash(), nowMillis)) {
+            // The player is standing in an encounter dialog on this exact mirror and the host
+            // just changed its roster. Rebuilding now empties every member's crew composition
+            // under the open dialog and the paused world never syncs it back, so the dialog reads
+            // 0% CR for every ship. Keep the newest snapshot and apply it on close.
+            dialogDeferredSnapshot = snapshot;
+            dialogDeferredSampleTimeSeconds = sampleTimeSeconds;
+            if (!Objects.equals(dialogHeldLoggedHash, snapshot.fleetHash())) {
+                dialogHeldLoggedHash = snapshot.fleetHash();
+                CoopLog.info(CoopFleetMirrorRegistry.class, "Coop mirror roster rebuild held"
+                        + " while the player's dialog is open coopFleetId=" + id
+                        + " fleetHash=" + snapshot.fleetHash());
+            }
+            return;
+        }
+        CoopNpcMirror mirror = mirrors.get(id);
+        if (mirror == null) {
+            mirror = Objects.requireNonNull(mirrorFactory.get(), "mirrorFactory.get()");
+            mirrors.put(id, mirror);
+        }
+        mirror.applySnapshot(snapshot, sampleTimeSeconds);
+        lastAppliedHash.put(id, snapshot.fleetHash());
+        lastAppliedHulls.put(id, hullsOf(snapshot));
+        mirrorLocationId.put(id, snapshot.locationId());
+    }
+
+    /**
+     * Drops the ids an increment names. A named id that the frame also carried (a fleet re-sent
+     * because its content moved) is not a departure; an id with no mirror is a no-op, so a duplicated
+     * or re-ordered group cannot fail. Only the named ids are disposed — everything else the cell
+     * holds is left alone by construction, which is the whole point of the increment.
+     */
+    private void applyIncrement(CoopNpcFleetSetSnapshot set, Set<String> incoming) {
+        for (String id : set.delta().removed()) {
+            if (incoming.contains(id)) {
+                continue;
+            }
+            if (!mirrors.containsKey(id)) {
+                continue;
+            }
+            disposeMirror(id);
+        }
+    }
+
+    /**
+     * Removes one mirror and everything the registry remembers about it. The four bookkeeping maps are
+     * what a later frame reads (the freeze release test, the dialog hold, and the R13 scope check), so
+     * a disposed id that left one of them behind would be a stale answer rather than a leak.
+     */
+    private void disposeMirror(String id) {
+        CoopNpcMirror mirror = mirrors.remove(id);
+        pendingReconcile.remove(id);
+        lastAppliedHash.remove(id);
+        lastAppliedHulls.remove(id);
+        mirrorLocationId.remove(id);
+        if (id.equals(dialogMirrorId)) {
+            // The host says the fleet is gone: there is nothing left to hold a rebuild for, and
+            // keeping the id would let a later mirror reusing it inherit the hold.
+            dialogMirrorId = null;
+            dialogHoldStartedAtMillis = 0L;
+            dialogDeferredSnapshot = null;
+            dialogDeferredSampleTimeSeconds = 0.0;
+            dialogHeldLoggedHash = null;
+        }
+        if (mirror != null) {
+            mirror.dispose();
+        }
     }
 
     /**

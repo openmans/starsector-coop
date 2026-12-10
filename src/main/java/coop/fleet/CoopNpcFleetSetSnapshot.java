@@ -84,9 +84,38 @@ import java.util.Set;
  * <p>Encoding packs each (multi-line) per-fleet encoding onto a single line via
  * {@link CoopFleetCodec#escape}, joined by newlines, so the flat envelope can carry the whole set as
  * one body string.
+ *
+ * <p><b>This wave: the same frame may also be an increment.</b> A host that has already sent a cell
+ * and is sending again for a change it can describe as "these ids arrived or moved, these ids left"
+ * puts only those fleet bodies on the wire and names the departures in a second trailing group,
+ * {@code #delta|baseHash|removedId...} ({@link #delta()}). The header stays {@code count|setHash} with
+ * {@code count} counting the lines that follow, so the frame is a valid one for every decoder that
+ * was written before the group existed — it reads a shorter set, which is why the group is the only
+ * thing that may ever make a frame incremental, and why the sender only emits one to a peer that
+ * completed this build's handshake ({@code CoopNpcCellDelta}). A frame with no group is a whole cell
+ * set, byte for byte what it always was.
  */
 public record CoopNpcFleetSetSnapshot(List<CoopNpcFleetSnapshot> fleets, String setHash,
-                                     Set<String> scope) {
+                                     Set<String> scope, Delta delta) {
+
+    /**
+     * The optional increment a frame may carry (this wave): the content hash of the set it was
+     * diffed against, and the ids it drops. A frame with a non-null {@code delta} is
+     * <b>incremental</b> — {@link #fleets()} holds only the ids that were added or whose content
+     * moved, and every other fleet of the frame's cells is unchanged, so the receiver neither
+     * re-applies it nor disposes it. A null delta is the whole-cell set every earlier wave sent.
+     *
+     * @param baseHash the {@code CoopNpcCellSnapshot} content address of the set this increment was
+     *                 taken against; provenance for a divergence check, empty when the sender has none
+     * @param removed  ids the receiver must dispose, canonical: sorted, de-duplicated, no blanks
+     */
+    public record Delta(String baseHash, List<String> removed) {
+
+        public Delta {
+            baseHash = baseHash == null ? "" : baseHash;
+            removed = canonicalIds(removed);
+        }
+    }
 
     public CoopNpcFleetSetSnapshot {
         fleets = fleets == null ? List.of() : List.copyOf(fleets);
@@ -101,7 +130,43 @@ public record CoopNpcFleetSetSnapshot(List<CoopNpcFleetSnapshot> fleets, String 
      * everything", and because that is exactly what the field's absence means.
      */
     public CoopNpcFleetSetSnapshot(List<CoopNpcFleetSnapshot> fleets, String setHash) {
-        this(fleets, setHash, null);
+        this(fleets, setHash, null, null);
+    }
+
+    /** The R13 shape: a scoped whole-cell set, no increment. */
+    public CoopNpcFleetSetSnapshot(List<CoopNpcFleetSnapshot> fleets, String setHash, Set<String> scope) {
+        this(fleets, setHash, scope, null);
+    }
+
+    /** Whether this frame is an increment rather than a whole cell set. */
+    public boolean hasDelta() {
+        return delta != null;
+    }
+
+    /**
+     * Sorted and de-duplicated for the same reason a scope is: the group is compared and
+     * round-tripped, and a fleet set is a set. A null input is the empty list.
+     */
+    private static List<String> canonicalIds(List<String> ids) {
+        if (ids == null || ids.isEmpty()) {
+            return List.of();
+        }
+        List<String> sorted = new ArrayList<>(ids);
+        sorted.removeIf(id -> id == null || id.isEmpty());
+        if (sorted.isEmpty()) {
+            return List.of();
+        }
+        sorted.sort(null);
+        // A duplicate id names the same fleet twice; set semantics keep one.
+        List<String> unique = new ArrayList<>(sorted.size());
+        String previous = null;
+        for (String id : sorted) {
+            if (!id.equals(previous)) {
+                unique.add(id);
+                previous = id;
+            }
+        }
+        return List.copyOf(unique);
     }
 
     /**
@@ -235,6 +300,30 @@ public record CoopNpcFleetSetSnapshot(List<CoopNpcFleetSnapshot> fleets, String 
     }
 
     /**
+     * One fleet's <b>content</b> as the delta path compares it: the structural record (what
+     * {@link #computeSetHash} and {@link #computeNearHash} fold), the member CR/hull in the same 5%
+     * buckets {@link #computeHealthHash} folds, and the cosmetic action text {@link #computeSoftHash}
+     * folds. It is deliberately the union of both send triggers and of nothing else: a field outside
+     * them can change without any frame being due, so a body re-sent for it would be traffic nobody
+     * asked for; a field inside them that this projection missed would be a change the delta silently
+     * dropped — which is the only way the incremental path can be wrong.
+     *
+     * <p>Motion is left out on purpose. Position and velocity are on the wire in every set body, they
+     * move on every frame for a flying fleet, and the 10 Hz motion stream is their carrier; folding
+     * them in would make every fleet "changed" on every tick and no delta would ever be smaller.
+     */
+    static String contentRecord(CoopNpcFleetSnapshot fleet) {
+        List<String> members = new ArrayList<>();
+        for (CoopFleetSnapshot.Member member : fleet.members()) {
+            members.add(member.fleetMemberId() + ":" + healthBucket(member.cr())
+                    + "/" + healthBucket(member.hullFraction()));
+        }
+        members.sort(null);
+        return structuralRecord(fleet) + "|" + String.join(",", members)
+                + "|" + fleet.aiAssignmentSummary();
+    }
+
+    /**
      * Whether a fleet sits in a location an observer is in. Null/empty observer set = every fleet is
      * near; see {@link #computeNearHash} for why that is the safe direction to fail in.
      */
@@ -354,6 +443,7 @@ public record CoopNpcFleetSetSnapshot(List<CoopNpcFleetSnapshot> fleets, String 
             out.append('\n').append(CoopFleetCodec.escape(fleet.encode()));
         }
         appendScopeGroup(out);
+        appendDeltaGroup(out);
         return out.toString();
     }
 
@@ -370,6 +460,23 @@ public record CoopNpcFleetSetSnapshot(List<CoopNpcFleetSnapshot> fleets, String 
         out.append('\n').append(CoopFleetCodec.SET_SCOPE_GROUP_TAG);
         for (String locationId : scope) {
             out.append('|').append(CoopFleetCodec.escape(locationId));
+        }
+    }
+
+    /**
+     * Appends the delta group after the scope, again past the declared fleet count. Its presence is
+     * the whole of the "this frame is an increment" signal; its absence is a whole cell set, which is
+     * what every earlier sender produced and what every fallback still produces. The removed ids are
+     * canonical (sorted, de-duplicated) so the same increment always encodes to the same bytes.
+     */
+    private void appendDeltaGroup(StringBuilder out) {
+        if (delta == null) {
+            return;
+        }
+        out.append('\n').append(CoopFleetCodec.SET_DELTA_GROUP_TAG)
+                .append('|').append(CoopFleetCodec.escape(delta.baseHash()));
+        for (String removedId : delta.removed()) {
+            out.append('|').append(CoopFleetCodec.escape(removedId));
         }
     }
 
@@ -396,21 +503,28 @@ public record CoopNpcFleetSetSnapshot(List<CoopNpcFleetSnapshot> fleets, String 
         for (int i = 0; i < count; i++) {
             fleets.add(CoopNpcFleetSnapshot.decode(CoopFleetCodec.unescape(lines[i + 1])));
         }
-        return new CoopNpcFleetSetSnapshot(fleets, header.get(1), decodeTrailingGroups(lines, count));
+        Trailing trailing = decodeTrailingGroups(lines, count);
+        return new CoopNpcFleetSetSnapshot(fleets, header.get(1), trailing.scope(), trailing.delta());
+    }
+
+    /** The optional groups that follow the fleet lines: R13's scope, then this wave's increment. */
+    private record Trailing(Set<String> scope, Delta delta) {
     }
 
     /**
-     * Reads the optional groups that follow the fleet lines (R13: the scope, the first of them).
+     * Reads the optional groups that follow the fleet lines (R13: the scope, then the increment).
      *
-     * <p>Tolerant in both directions on purpose. An <b>absent</b> group means a pre-R13 sender, and
-     * the frame is then authoritative for the whole world — the sender's own behaviour, and the only
-     * reading under which an old body cannot delete live mirrors. An <b>unrecognised</b> group is
-     * skipped rather than rejected: this is the one place a later phase can append another trailing
-     * group without every peer having to be upgraded in lockstep. A repeated scope line or a repeated
-     * id inside one is idempotent (set semantics), so a re-sent or duplicated group changes nothing.
+     * <p>Tolerant in both directions on purpose. An <b>absent</b> group means a pre-R13 sender (for
+     * the scope) or a whole-cell frame (for the delta), and the frame is then authoritative for the
+     * whole world / for all of its cells — the sender's own behaviour, and the only reading under
+     * which an old body cannot delete live mirrors. An <b>unrecognised</b> group is skipped rather
+     * than rejected: this is the one place a later phase can append another trailing group without
+     * every peer having to be upgraded in lockstep. A repeated group, or a repeated id inside one, is
+     * idempotent (set semantics), so a re-sent or duplicated group changes nothing.
      */
-    private static Set<String> decodeTrailingGroups(String[] lines, int count) {
+    private static Trailing decodeTrailingGroups(String[] lines, int count) {
         Set<String> scope = null;
+        Delta delta = null;
         // Start past the declared fleet count: a pre-R13 frame (SET_TRAILING_GROUPS_PRE_SCOPE == 0)
         // has nothing here, and the loop body simply never runs for it.
         for (int i = count + 1; i < lines.length; i++) {
@@ -419,19 +533,40 @@ public record CoopNpcFleetSetSnapshot(List<CoopNpcFleetSnapshot> fleets, String 
                 continue;
             }
             List<String> group = CoopFleetCodec.split(line);
-            if (group.isEmpty() || !CoopFleetCodec.SET_SCOPE_GROUP_TAG.equals(group.get(0))) {
+            if (group.isEmpty()) {
                 continue;
             }
-            if (scope == null) {
-                scope = new java.util.LinkedHashSet<>(4);
+            if (CoopFleetCodec.SET_SCOPE_GROUP_TAG.equals(group.get(0))) {
+                if (scope == null) {
+                    scope = new java.util.LinkedHashSet<>(4);
+                }
+                for (int field = 1; field < group.size(); field++) {
+                    String locationId = group.get(field);
+                    if (locationId != null && !locationId.isEmpty()) {
+                        scope.add(locationId);
+                    }
+                }
+                continue;
             }
-            for (int field = 1; field < group.size(); field++) {
-                String locationId = group.get(field);
-                if (locationId != null && !locationId.isEmpty()) {
-                    scope.add(locationId);
+            if (CoopFleetCodec.SET_DELTA_GROUP_TAG.equals(group.get(0))) {
+                // First field after the tag is the base hash and may legitimately be empty, so it is
+                // read by position rather than skipped when blank.
+                String baseHash = group.size() > 1 ? group.get(1) : "";
+                List<String> removed = new ArrayList<>(Math.max(0, group.size() - 2));
+                for (int field = 2; field < group.size(); field++) {
+                    removed.add(group.get(field));
+                }
+                // A repeated delta group merges into the one already read: the tag says "increment",
+                // and dropping either half would leave the receiver's set wrong.
+                if (delta != null) {
+                    List<String> merged = new ArrayList<>(delta.removed());
+                    merged.addAll(removed);
+                    delta = new Delta(delta.baseHash(), merged);
+                } else {
+                    delta = new Delta(baseHash, removed);
                 }
             }
         }
-        return scope;
+        return new Trailing(scope, delta);
     }
 }
