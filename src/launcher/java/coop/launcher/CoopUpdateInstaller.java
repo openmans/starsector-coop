@@ -300,12 +300,26 @@ public final class CoopUpdateInstaller {
      */
     public static UpdateResult applyStaged(CoopInstallLayout layout,
                                            CoopModInstaller.ProgressListener progress) {
-        return applyStaged(layout, progress, CoopUpdateInstaller::moveReplace);
+        return applyStaged(layout, progress, CoopUpdateInstaller::moveReplace,
+                CoopUpdateInstaller::busyProcess);
+    }
+
+    /** The holder probe: a test supplies an empty one so a machine that happens to run the game
+     * does not decide whether the install logic is correct. */
+    @FunctionalInterface
+    interface BusyProbe {
+        String busy();
     }
 
     static UpdateResult applyStaged(CoopInstallLayout layout,
                                     CoopModInstaller.ProgressListener progress,
                                     Mover mover) {
+        return applyStaged(layout, progress, mover, () -> "");
+    }
+
+    static UpdateResult applyStaged(CoopInstallLayout layout,
+                                    CoopModInstaller.ProgressListener progress,
+                                    Mover mover, BusyProbe probe) {
         Objects.requireNonNull(layout, "layout");
         Objects.requireNonNull(mover, "mover");
         CoopModInstaller.ProgressListener listener = progress == null ? (s, p) -> { } : progress;
@@ -403,7 +417,7 @@ public final class CoopUpdateInstaller {
         // a running starsector.exe holds the coop jars and the move fails with a raw Windows error.
         // Say what is running instead, keep the staging folder, and let the next launcher start - the
         // path that runs before the launcher's own jars are open - finish the swap.
-        String busy = busyProcess();
+        String busy = probe == null ? "" : probe.busy();
         if (!busy.isEmpty()) {
             String message = "The update is downloaded, but " + busy + " is still running."
                     + " Nothing was changed: close it and start the Coop Launcher again, and the"
@@ -530,11 +544,19 @@ public final class CoopUpdateInstaller {
                                    CoopUpdateCheck.ReleaseAsset asset,
                                    CoopModInstaller.Downloader downloader,
                                    CoopModInstaller.ProgressListener progress) {
+        return installNow(layout, installedVersion, asset, downloader, progress,
+                CoopUpdateInstaller::busyProcess);
+    }
+
+    static UpdateResult installNow(CoopInstallLayout layout, String installedVersion,
+                                   CoopUpdateCheck.ReleaseAsset asset,
+                                   CoopModInstaller.Downloader downloader,
+                                   CoopModInstaller.ProgressListener progress, BusyProbe probe) {
         UpdateResult staged = stage(layout, installedVersion, asset, downloader, progress);
         if (!staged.ok()) {
             return staged;
         }
-        UpdateResult applied = applyStaged(layout, progress);
+        UpdateResult applied = applyStaged(layout, progress, CoopUpdateInstaller::moveReplace, probe);
         List<String> details = new ArrayList<>(staged.details());
         details.addAll(applied.details());
         return new UpdateResult(applied.ok(), applied.staged(), applied.accessDenied(),

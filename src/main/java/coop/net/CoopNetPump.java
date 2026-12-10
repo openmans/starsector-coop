@@ -1155,7 +1155,8 @@ public class CoopNetPump implements EveryFrameScript {
      * way, so after this grace the dialog is closed and the incident is logged - a softlock is worse
      * than a closed window.
      */
-    private static final long EMPTY_DIALOG_GRACE_MILLIS = 1_500L;
+    private static final long EMPTY_DIALOG_GRACE_MILLIS =
+            coop.ui.CoopEmptyDialogPolicy.GRACE_MILLIS;
     private long emptyDialogSinceMillis;
     /** R13 live test (crash after an auto-resolved fight): when the incoherent-battle sweep last ran. */
     private long lastBattleShapeSweepMillis;
@@ -8760,6 +8761,26 @@ public class CoopNetPump implements EveryFrameScript {
         }
     }
 
+    /**
+     * True when a vanilla screen or dialog owns the keyboard, which is exactly what a screen pause
+     * looks like and must NOT be promoted into a shared pause.
+     */
+    private boolean screenOrDialogOpen(SectorAPI sector) {
+        try {
+            CampaignUIAPI ui = sector.getCampaignUI();
+            if (ui == null) {
+                return false;
+            }
+            return ui.isShowingDialog()
+                    || ui.getCurrentInteractionDialog() != null
+                    || ui.getCurrentCoreTab() != null
+                    || ui.isShowingMenu();
+        } catch (RuntimeException | LinkageError ex) {
+            // Cannot prove the screen is closed, so refuse to promote: a frozen partner is worse.
+            return true;
+        }
+    }
+
     private void syncHostSharedPause() {
         SectorAPI sector;
         try {
@@ -8820,6 +8841,20 @@ public class CoopNetPump implements EveryFrameScript {
                 // The engine is driven by setPaused(effectivePaused) below, which also lifts the
                 // local vanilla pause on the next frame - so a screen no longer stops even its own
                 // world for long.
+                //
+                // One shape must still become the host's intent: a BARE pause edge - no dialog, no
+                // core tab, no combat, nobody already holding. That is the pause key the input
+                // interceptor did not see (a rebound key, an edge a screen had already consumed, a
+                // build without the listener), and without this branch the pump's own
+                // setPaused(effectivePaused) below wipes vanilla's pause the same frame, so ESC looks
+                // completely dead (live test: "esc не ставит игру на паузу").
+                if (coop.time.CoopHostPauseEdge.shouldPromote(observed,
+                        pauseCoordinator.hostPauseIntent(), pauseCoordinator.eitherInCombat(),
+                        screenOrDialogOpen(sector))) {
+                    pauseCoordinator.setHostPauseIntent(true, localPauseClusterKey(clockMillis.getAsLong()));
+                    CoopLog.info(CoopNetPump.class, "Coop host pause edge promoted to a host intent"
+                            + " (no dialog, no screen, no combat): the interceptor did not see the key");
+                }
             }
             pauseCoordinator.setAllowGuestPause(optionsPolicy.appliedBool(
                     coop.config.CoopOptionsRegistry.ALLOW_GUEST_PAUSE));
@@ -12997,13 +13032,43 @@ public class CoopNetPump implements EveryFrameScript {
      * be left in it. After {@link #EMPTY_DIALOG_GRACE_MILLIS} the dialog is dismissed as a cancel and
      * one line says so, so the next report can be matched to a log entry instead of a screenshot.
      */
+    /**
+     * True when the panel carries any option at all, disabled or not.
+     *
+     * <p>{@code hasOptions()} is not that question: the market gate greys the trade options out until
+     * the host's snapshot lands, and a panel of greyed options can report no options at all - which
+     * the softlock guard read as an empty window and closed (live test 0.6.9: guest buying with the
+     * host in hyperspace). The saved option list is the panel's own record of what it holds, so it
+     * answers the real question.
+     */
+    private static boolean hasAnyOption(InteractionDialogAPI dialog) {
+        try {
+            if (dialog.getOptionPanel().hasOptions()) {
+                return true;
+            }
+            java.util.List saved = dialog.getOptionPanel().getSavedOptionList();
+            return saved != null && !saved.isEmpty();
+        } catch (RuntimeException | LinkageError ex) {
+            // Cannot tell, so treat it as having options: never close a dialog on a failed read.
+            return true;
+        }
+    }
+
     private void guardAgainstAnEmptyDialog(long nowMillis) {
         try {
             SectorAPI sector = Global.getSector();
             CampaignUIAPI ui = sector == null ? null : sector.getCampaignUI();
             InteractionDialogAPI dialog = ui == null ? null : ui.getCurrentInteractionDialog();
-            if (dialog == null || dialog.getOptionPanel() == null
-                    || dialog.getOptionPanel().hasOptions()) {
+            if (dialog == null || dialog.getOptionPanel() == null || hasAnyOption(dialog)) {
+                emptyDialogSinceMillis = 0L;
+                emptyDialogIdentity = 0;
+                return;
+            }
+            // A dialog whose panel is empty while the market snapshot is outstanding is not broken:
+            // the guest's trade options are held shut until the host's MARKET_SNAPSHOT lands (the
+            // market gate's own budget is 5 s). Closing it at 1.5 s turned a normal wait into
+            // "окно было без действий" - live test, guest buying with the host in hyperspace.
+            if (campaignReplicator.marketSyncGate().pendingMarketId() != null) {
                 emptyDialogSinceMillis = 0L;
                 emptyDialogIdentity = 0;
                 return;
@@ -13014,7 +13079,9 @@ public class CoopNetPump implements EveryFrameScript {
                 emptyDialogIdentity = identity;
                 return;
             }
-            if (nowMillis - emptyDialogSinceMillis < EMPTY_DIALOG_GRACE_MILLIS) {
+            if (!coop.ui.CoopEmptyDialogPolicy.shouldClose(false,
+                    campaignReplicator.marketSyncGate().pendingMarketId() != null,
+                    nowMillis - emptyDialogSinceMillis)) {
                 return;
             }
             String target = "";

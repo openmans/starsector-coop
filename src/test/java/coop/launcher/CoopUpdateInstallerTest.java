@@ -164,7 +164,7 @@ class CoopUpdateInstallerTest {
         Path zip = writeReleaseZip(temp, NEW_VERSION);
         assertTrue(stage(layout, zip, NEW_VERSION).ok());
 
-        CoopUpdateInstaller.UpdateResult result = CoopUpdateInstaller.applyStaged(layout, null);
+        CoopUpdateInstaller.UpdateResult result = CoopUpdateInstaller.applyStaged(layout, null, CoopUpdateInstallerTest::move, () -> "");
 
         assertTrue(result.ok(), result.summary());
         assertEquals(NEW_VERSION, liveVersion(root));
@@ -198,7 +198,7 @@ class CoopUpdateInstallerTest {
         };
 
         CoopUpdateInstaller.UpdateResult result =
-                CoopUpdateInstaller.applyStaged(layout, null, failing);
+                CoopUpdateInstaller.applyStaged(layout, null, failing, () -> "");
 
         assertFalse(result.ok());
         assertFalse(result.rollbackFailed(), "the backup move back should succeed");
@@ -222,7 +222,7 @@ class CoopUpdateInstallerTest {
                 "{\"fromVersion\":\"0.4.5\",\"toVersion\":\"0.4.0\",\"sha256\":\""
                         + "0".repeat(64) + "\"}");
 
-        CoopUpdateInstaller.UpdateResult result = CoopUpdateInstaller.applyStaged(layout, null);
+        CoopUpdateInstaller.UpdateResult result = CoopUpdateInstaller.applyStaged(layout, null, CoopUpdateInstallerTest::move, () -> "");
 
         assertFalse(result.ok());
         assertTrue(result.summary().contains("not newer"), result.summary());
@@ -249,7 +249,7 @@ class CoopUpdateInstallerTest {
                 "{\"fromVersion\":\"" + OLD_VERSION + "\",\"toVersion\":\"" + OLD_VERSION
                         + "\",\"sha256\":\"" + "0".repeat(64) + "\"}");
 
-        CoopUpdateInstaller.UpdateResult result = CoopUpdateInstaller.applyStaged(layout, null);
+        CoopUpdateInstaller.UpdateResult result = CoopUpdateInstaller.applyStaged(layout, null, CoopUpdateInstallerTest::move, () -> "");
 
         assertTrue(result.ok(), result.summary());
         assertEquals(OLD_VERSION, liveVersion(root));
@@ -272,7 +272,7 @@ class CoopUpdateInstallerTest {
                 "{\"fromVersion\":\"" + OLD_VERSION + "\",\"toVersion\":\"" + OLD_VERSION
                         + "\",\"sha256\":\"" + "0".repeat(64) + "\"}");
 
-        CoopUpdateInstaller.UpdateResult result = CoopUpdateInstaller.applyStaged(layout, null);
+        CoopUpdateInstaller.UpdateResult result = CoopUpdateInstaller.applyStaged(layout, null, CoopUpdateInstallerTest::move, () -> "");
 
         assertFalse(result.ok());
         assertTrue(result.summary().contains("same build"), result.summary());
@@ -297,7 +297,7 @@ class CoopUpdateInstallerTest {
         };
 
         CoopUpdateInstaller.UpdateResult result =
-                CoopUpdateInstaller.applyStaged(layout, null, locked);
+                CoopUpdateInstaller.applyStaged(layout, null, locked, () -> "");
 
         assertFalse(result.ok());
         assertTrue(result.accessDenied(), "the caller must be able to say 'close it and retry'");
@@ -314,7 +314,7 @@ class CoopUpdateInstallerTest {
         assertTrue(stage(layout, zip, NEW_VERSION).ok());
         deleteTree(root.resolve("mods/coop"));
 
-        CoopUpdateInstaller.UpdateResult result = CoopUpdateInstaller.applyStaged(layout, null);
+        CoopUpdateInstaller.UpdateResult result = CoopUpdateInstaller.applyStaged(layout, null, CoopUpdateInstallerTest::move, () -> "");
 
         assertTrue(result.ok(), result.summary());
         assertEquals(NEW_VERSION, liveVersion(root));
@@ -328,7 +328,7 @@ class CoopUpdateInstallerTest {
         Path zip = writeReleaseZip(temp, NEW_VERSION);
 
         CoopUpdateInstaller.UpdateResult result = CoopUpdateInstaller.installNow(
-                layout, OLD_VERSION, asset(NEW_VERSION, zip), copyOf(zip), null);
+                layout, OLD_VERSION, asset(NEW_VERSION, zip), copyOf(zip), null, () -> "");
 
         assertTrue(result.ok(), result.summary());
         assertFalse(result.staged());
@@ -357,7 +357,7 @@ class CoopUpdateInstallerTest {
         Files.createDirectories(staging);
         Files.writeString(staging.resolve("mod_info.json"), "{\"id\":\"coop\",\"version\":\"0.4.6\"}");
 
-        CoopUpdateInstaller.UpdateResult result = CoopUpdateInstaller.applyStaged(layout, null);
+        CoopUpdateInstaller.UpdateResult result = CoopUpdateInstaller.applyStaged(layout, null, CoopUpdateInstallerTest::move, () -> "");
 
         assertFalse(result.ok());
         assertTrue(result.summary().contains("incomplete"), result.summary());
