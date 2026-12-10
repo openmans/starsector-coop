@@ -603,6 +603,53 @@ class CoopSharedPauseCoordinatorTest {
 
     // ---- R13: pause by cluster --------------------------------------------------------------------
 
+    /**
+     * R13, second live run: the host pressed pause in hyperspace and the guest, sitting in a system,
+     * froze with him. The press is scoped to the cluster it was cast in.
+     */
+    @Test
+    void theHostsPressOnlyHoldsInTheClusterHePressedIn() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.setLocalClusterKey("place:corvus");
+        coordinator.onHostPauseKey();
+
+        assertTrue(coordinator.effectivePaused(), "he pressed here, so here it holds");
+        assertTrue(coordinator.hostPauseIntent(), "the press itself is still his");
+
+        coordinator.setLocalClusterKey("coop:a,b");
+        assertFalse(coordinator.effectivePaused(),
+                "a press cast in a system must not freeze hyperspace");
+        assertTrue(coordinator.hostPauseIntent(), "moving does not silently drop his pause");
+
+        coordinator.setLocalClusterKey("place:corvus");
+        assertTrue(coordinator.effectivePaused(), "back where he pressed, it still holds");
+    }
+
+    @Test
+    void anUnscopedHostPressHoldsEverywhere() {
+        // Pre-R13 callers and the tests above hand the coordinator a bare boolean: no scoping.
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.setHostPauseIntent(true);
+        coordinator.setLocalClusterKey("coop:a,b");
+        assertEquals(null, coordinator.hostPauseClusterKey(),
+                "an unscoped press must not be stamped by a later cluster change");
+        assertTrue(coordinator.effectivePaused());
+    }
+
+    @Test
+    void aScopedPressSurvivesASecondUnscopedOneWithoutTheOldCluster()
+            throws Exception {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.setLocalClusterKey("place:corvus");
+        coordinator.onHostPauseKey();
+        coordinator.setHostPauseIntent(false);
+        coordinator.setHostPauseIntent(true);
+
+        coordinator.setLocalClusterKey("coop:a,b");
+        assertTrue(coordinator.effectivePaused(),
+                "the second press was unscoped, so it holds in every cluster");
+    }
+
     @Test
     void anExplicitClusterIntentPausesAndIsReleasedByItsOwner() {
         CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();

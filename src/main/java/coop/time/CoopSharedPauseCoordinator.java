@@ -157,7 +157,9 @@ public final class CoopSharedPauseCoordinator {
     }
 
     public synchronized void setHostPauseIntent(boolean paused) {
-        hostPauseIntent = paused;
+        // Delegates so an unscoped press cannot inherit the cluster of a previous one: a stale stamp
+        // would freeze exactly the player this scoping exists to leave alone.
+        setHostPauseIntent(paused, null);
     }
 
     /**
