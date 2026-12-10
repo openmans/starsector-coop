@@ -161,6 +161,16 @@ public final class CoopFactLedger {
         return lastHostSeq;
     }
 
+    /**
+     * Highest sequence folded into the compacted prefix; {@code 0} when nothing was pruned.
+     *
+     * <p>A peer whose watermark is below this value missed facts that no longer exist, which is the
+     * one loss {@link CoopFactCatchUp#hasGap(long)} exists to name.
+     */
+    public long compactedThroughSeq() {
+        return compactedThroughSeq;
+    }
+
     /** Highest host time {@link #applyUntil} has been called with; never moves backwards. */
     public long watermarkMillis() {
         return watermark;
