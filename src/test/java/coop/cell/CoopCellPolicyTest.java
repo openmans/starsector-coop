@@ -43,6 +43,7 @@ class CoopCellPolicyTest {
         TABLE.put(CoopCellPolicy.Kind.ANOMALY, INTEREST);
         TABLE.put(CoopCellPolicy.Kind.WEATHER, INTEREST);
         TABLE.put(CoopCellPolicy.Kind.ENCOUNTER, INTEREST);
+        TABLE.put(CoopCellPolicy.Kind.COMBAT_STATE, INTEREST);
 
         TABLE.put(CoopCellPolicy.Kind.OWN_FLEET, LOCAL);
         TABLE.put(CoopCellPolicy.Kind.OWN_CARGO, LOCAL);
@@ -76,7 +77,7 @@ class CoopCellPolicyTest {
     @Test
     void theThreeScopesHoldTheDocumentedCounts() {
         assertEquals(7, kindsIn(GLOBAL).size(), "global ledger facts");
-        assertEquals(6, kindsIn(INTEREST).size(), "per-cell state");
+        assertEquals(7, kindsIn(INTEREST).size(), "per-cell state");
         assertEquals(6, kindsIn(LOCAL).size(), "own-machine state");
         assertEquals(CoopCellPolicy.Kind.values().length,
                 kindsIn(GLOBAL).size() + kindsIn(INTEREST).size() + kindsIn(LOCAL).size(),

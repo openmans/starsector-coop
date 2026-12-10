@@ -15,6 +15,9 @@ import com.fs.starfarer.api.fleet.FleetGoal;
 import com.fs.starfarer.api.fleet.FleetMemberAPI;
 import coop.combat.live.CoopArenaGuard;
 import coop.combat.live.CoopArenaMarker;
+import coop.cell.CoopCellPolicy;
+import coop.cell.CoopCellSnapshotCache;
+import coop.combat.live.CoopCombatNetCodec;
 import coop.config.CoopOptionsRegistry;
 import coop.fleet.CoopFleetSnapshot;
 import coop.fleet.CoopFleetSnapshotFactory;
@@ -169,6 +172,24 @@ public final class CoopBattleBridge {
      */
     static final long FREEZE_REFRESH_INTERVAL_MILLIS = 2000L;
 
+    /**
+     * P9: how often the authority refreshes the battle's cached cell state. One second is the
+     * cadence of the status stream, and the TTL is ten minutes, so the refresh exists for the
+     * timestamp (a live battle must never look expired), not for the content: the content is
+     * rewritten immediately whenever the identity changes ({@link #maybeCacheCombatCell}).
+     */
+    static final long COMBAT_CELL_INTERVAL_MILLIS = 1000L;
+
+    /**
+     * One cache-served head start per battle and player. A late init that cannot be built from live
+     * state is retried every authority frame; without the latch the same cached body would be sent
+     * sixty times a second. Bounded like the cache itself, oldest first.
+     */
+    static final int MAX_COMBAT_CELL_SERVED_KEYS = 64;
+
+    /** The geometry a cache-served init names; the live authority's own frame replaces it later. */
+    static final float COMBAT_CELL_MAP_SIZE = 14_000f;
+
     private static final String NPC_MIRROR_TAG = CoopMirrorTags.NPC_MIRROR_TAG;
 
     /**
@@ -183,6 +204,22 @@ public final class CoopBattleBridge {
     private final LongSupplier clock;
     private final CoopSharedPauseCoordinator pauseCoordinator;
     private final CoopPreBattleAutosave autosave = new CoopPreBattleAutosave();
+
+    /**
+     * P9: the battle cell snapshots. Kept by the bridge rather than by the cache's market owner
+     * because the battle id, the room and the init recipients are exactly what this object already
+     * knows. A reconnect is a link event - the host's bridge survives it - so the store outlives the
+     * drop it exists for. The body is an opaque {@link CoopCombatCellState}; see
+     * {@link #noteCombatInitSent}, {@link #maybeCacheCombatCell} and {@link #answerLateInitFromCache}.
+     */
+    private final CoopCellSnapshotCache combatCells;
+
+    /** Next periodic rewrite of the cell, in the authority-frame cadence of {@link #maybeCacheCombatCell}. */
+    private long nextCombatCellStoreAtMillis;
+    /** The identity last written, so a change is stored on the edge rather than after the interval. */
+    private String lastCombatCellDigest = "";
+    /** {@code battle|player} pairs already given a cache-served init; bounded by MAX_COMBAT_CELL_SERVED_KEYS. */
+    private final java.util.Set<String> combatCellServed = new LinkedHashSet<>();
 
     // ---- engaging side ----
     private boolean localBattleActive;
@@ -318,10 +355,17 @@ public final class CoopBattleBridge {
 
     public CoopBattleBridge(CoopNetService service, CoopSessionState session, LongSupplier clock,
                             CoopSharedPauseCoordinator pauseCoordinator) {
+        this(service, session, clock, pauseCoordinator, new CoopCellSnapshotCache());
+    }
+
+    /** P9: the same bridge over a caller-owned cell store; the tests inspect the entries here. */
+    CoopBattleBridge(CoopNetService service, CoopSessionState session, LongSupplier clock,
+                     CoopSharedPauseCoordinator pauseCoordinator, CoopCellSnapshotCache combatCells) {
         this.service = Objects.requireNonNull(service, "service");
         this.session = Objects.requireNonNull(session, "session");
         this.clock = Objects.requireNonNull(clock, "clock");
         this.pauseCoordinator = Objects.requireNonNull(pauseCoordinator, "pauseCoordinator");
+        this.combatCells = combatCells == null ? new CoopCellSnapshotCache() : combatCells;
         activeBridge = this;
     }
 
@@ -1375,6 +1419,187 @@ public final class CoopBattleBridge {
     }
 
 
+    // ---- P9: the combat cell snapshot ------------------------------------------------------------
+
+    /**
+     * P9: records one {@code COMBAT_INIT} this battle just sent to {@code guestPlayerId}. Called by
+     * {@code CoopLiveCombatAuthority} (an additive notification; the wire frame is unchanged) and
+     * written immediately, because a client's first init is the moment a reconnect into this battle
+     * becomes answerable from the cache.
+     *
+     * <p>The room and the host member are the bridge's own facts - {@code session.sessionId()} and
+     * the local player id - so the authority only has to name the battle, the recipient and whether
+     * that recipient got a cockpit or a camera.
+     */
+    public void noteCombatInitSent(String battleId, String guestPlayerId, boolean seat,
+                                   long nowMillis) {
+        String battle = cleanId(battleId);
+        if (battle.isEmpty()) {
+            return;
+        }
+        String guest = cleanId(guestPlayerId);
+        CoopCombatCellState state = new CoopCombatCellState(battle, session.sessionId(),
+                session.localPlayerId(), guest, seat);
+        storeCombatCell(state, guest, nowMillis);
+    }
+
+    /**
+     * P9: refreshes the cached identity of the battle from one authority frame. First frame writes
+     * it; while the identity is unchanged the body is rewritten at most once per
+     * {@link #COMBAT_CELL_INTERVAL_MILLIS} (which keeps the entry's age fresh for the TTL check),
+     * and a changed identity - a new participant, a new room - is written on the edge.
+     *
+     * <p>Package-private: the only production caller is the authority branch of
+     * {@link #onCombatFrame}; the tests drive it directly.
+     */
+    void maybeCacheCombatCell(String battleId, String partnerPlayerId, long nowMillis) {
+        String battle = cleanId(battleId);
+        if (battle.isEmpty() || !isSessionActive()) {
+            return;
+        }
+        String guest = cleanId(partnerPlayerId);
+        if (guest.isEmpty()) {
+            guest = cleanId(session.remotePlayerId());
+        }
+        CoopCombatCellState state = new CoopCombatCellState(battle, session.sessionId(),
+                session.localPlayerId(), guest, true);
+        String digest = digestOf(state);
+        boolean changed = !digest.equals(lastCombatCellDigest);
+        if (!changed && nowMillis < nextCombatCellStoreAtMillis) {
+            return;
+        }
+        nextCombatCellStoreAtMillis = nowMillis + COMBAT_CELL_INTERVAL_MILLIS;
+        storeCombatCell(state, guest, nowMillis);
+    }
+
+    /**
+     * P9: the cached combat cell of {@code battleId} for one late init target, or null when it is
+     * absent, expired, of another battle or from another room. A player-specific entry is preferred;
+     * the battle-wide one (stored with a blank part) is the fallback.
+     */
+    public CoopCombatCellState cachedCombatCell(String battleId, String playerId, long nowMillis) {
+        CoopCellSnapshotCache.Entry entry = combatCellEntry(battleId, playerId, nowMillis);
+        if (entry == null) {
+            return null;
+        }
+        CoopCombatCellState state = CoopCombatCellState.decode(entry.bytes());
+        if (state == null || !state.battleId().equals(cleanId(battleId))) {
+            return null;
+        }
+        String player = cleanId(playerId);
+        return !player.isEmpty() && !state.guestMemberId().isEmpty()
+                && !state.guestMemberId().equals(player) ? null : state;
+    }
+
+    /**
+     * P9: answers a late init for {@code playerId} from the battle's cached cell state - the client
+     * is sent a {@code COMBAT_INIT} naming the cached battle, room and seat, so its arena is opened
+     * now instead of waiting for the live authority to rebuild one. Called by
+     * {@code CoopLiveCombatAuthority} exactly where it would otherwise hold or refuse the init.
+     *
+     * <p>The frame is deliberately minimal (default geometry, no objectives, seat netId 0): the
+     * cache knows the battle identity, not the live arena, and a pilot's seat is upgraded by the
+     * authority's own later init the moment its hull exists. It is <b>once per battle and player</b>;
+     * a repeated request is answered false so the per-frame retry cannot spam the wire.
+     *
+     * @return true when a cache-served {@code COMBAT_INIT} was queued for that player
+     */
+    public boolean answerLateInitFromCache(String battleId, String playerId, long nowMillis) {
+        String battle = cleanId(battleId);
+        String player = cleanId(playerId);
+        if (battle.isEmpty() || player.isEmpty() || !service.isConnected()) {
+            return false;
+        }
+        CoopCellSnapshotCache.Entry entry = combatCellEntry(battle, player, nowMillis);
+        if (entry == null) {
+            CoopLog.debug(CoopBattleBridge.class, "Coop combat cell: no fresh state for a late init"
+                    + " battle=" + battle + " player=" + player + " (cold path)");
+            return false;
+        }
+        CoopCombatCellState state = CoopCombatCellState.decode(entry.bytes());
+        if (state == null || !state.battleId().equals(battle)) {
+            return false;
+        }
+        if (!state.guestMemberId().isEmpty() && !state.guestMemberId().equals(player)) {
+            return false;
+        }
+        // A cell remembered from another room is a battle this session does not have: the envelope
+        // would carry a session id the peer no longer accepts, so it is the cold path, not an init.
+        String room = cleanId(session.sessionId());
+        if (room.isEmpty() || !state.matchesRoom(room)) {
+            CoopLog.debug(CoopBattleBridge.class, "Coop combat cell: cached battle=" + battle
+                    + " belongs to room=" + (state.room().isEmpty() ? "-" : state.room())
+                    + ", not " + (room.isEmpty() ? "-" : room) + " (cold path)");
+            return false;
+        }
+        String key = battle + "|" + player;
+        if (combatCellServed.contains(key)) {
+            return false;
+        }
+        CoopCombatNetCodec.CombatInit init = new CoopCombatNetCodec.CombatInit(
+                battle, COMBAT_CELL_MAP_SIZE, COMBAT_CELL_MAP_SIZE, session.localName(), player,
+                0, List.of(), !state.seat(), null, null);
+        String body = CoopCombatNetCodec.encodeInit(init);
+        service.sendTo(player, CoopMessages.combatInit(room, service.nextSeq(), nowMillis, body));
+        service.flushOutbound();
+        rememberCombatCellServed(key);
+        CoopLog.info(CoopBattleBridge.class, "Coop combat cell: served late init from cache battle="
+                + battle + " room=" + room + " player=" + player + " seat=" + state.seat()
+                + " ageMs=" + Math.max(0L, nowMillis - entry.atMillis()));
+        return true;
+    }
+
+    /** Stores one battle identity under {@code Kind.COMBAT_STATE}, keyed by battle id and part. */
+    private void storeCombatCell(CoopCombatCellState state, String part, long nowMillis) {
+        if (state == null || !state.complete()) {
+            return;
+        }
+        String battle = state.battleId();
+        String partKey = cleanId(part);
+        combatCells.putBytes(CoopCellPolicy.Kind.COMBAT_STATE, battle, partKey, state.encode(), 1,
+                nowMillis);
+        lastCombatCellDigest = digestOf(state);
+    }
+
+    /** The newest usable entry for one player, falling back to the battle-wide part. */
+    private CoopCellSnapshotCache.Entry combatCellEntry(String battleId, String playerId,
+                                                        long nowMillis) {
+        String battle = cleanId(battleId);
+        if (battle.isEmpty()) {
+            return null;
+        }
+        String player = cleanId(playerId);
+        if (!player.isEmpty()) {
+            CoopCellSnapshotCache.Entry named = combatCells.get(
+                    CoopCellPolicy.Kind.COMBAT_STATE, battle, player, nowMillis);
+            if (named != null) {
+                return named;
+            }
+        }
+        return combatCells.get(CoopCellPolicy.Kind.COMBAT_STATE, battle, "", nowMillis);
+    }
+
+    private void rememberCombatCellServed(String key) {
+        combatCellServed.add(key);
+        while (combatCellServed.size() > MAX_COMBAT_CELL_SERVED_KEYS) {
+            java.util.Iterator<String> oldest = combatCellServed.iterator();
+            if (!oldest.hasNext()) {
+                return;
+            }
+            oldest.next();
+            oldest.remove();
+        }
+    }
+
+    private static String digestOf(CoopCombatCellState state) {
+        return state.battleId() + "|" + state.room() + "|" + state.hostMemberId() + "|"
+                + state.guestMemberId() + "|" + state.seat();
+    }
+
+    private static String cleanId(String value) {
+        return value == null ? "" : value.trim();
+    }
+
     // ---- pure decision helpers (unit-tested) -----------------------------------------------------
 
     /** The shared-pause combat intent: either side fighting holds both clocks. */
@@ -1663,6 +1888,9 @@ public final class CoopBattleBridge {
             // later engine read that throws does not swallow the one message the owner acts on.
             runAllyBattlePoller();
             sawCombatFrame = true;
+            // P9: keep this battle's cell snapshot fresh for a reconnect. First frame writes it,
+            // then at most once per interval, and immediately whenever the identity changes.
+            maybeCacheCombatCell(localBattleId, session.remotePlayerId(), nowMillis);
             // Phase 22: reset the transport's per-frame inbound budget (latent long-battle bug)
             // and drain the live-combat stream, a mid-battle join reply, PING and PONG.
             service.beginFrame();
@@ -3011,6 +3239,11 @@ public final class CoopBattleBridge {
                     + " battleId=" + remoteBattleId + "; spectator released");
         }
         pauseCoordinator.setEitherInCombat(false);
+        // P9: a new session is a new room. The cached bodies stay (the TTL governs them), but the
+        // "already served" latch does not: a player is owed a fresh head start in the next battle.
+        combatCellServed.clear();
+        lastCombatCellDigest = "";
+        nextCombatCellStoreAtMillis = 0L;
     }
 
     // ---- Phase 15 helpers ------------------------------------------------------------------------

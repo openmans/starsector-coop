@@ -19,6 +19,7 @@ import com.fs.starfarer.api.combat.MutableShipStatsAPI;
 import com.fs.starfarer.api.combat.MutableStat;
 import com.fs.starfarer.api.fleet.FleetMemberAPI;
 import coop.combat.CoopAuthoritySpawnGate;
+import coop.combat.CoopBattleBridge;
 import coop.combat.live.CoopCombatNetCodec.ArmorCell;
 import coop.combat.live.CoopCombatNetCodec.ArmorDelta;
 import coop.combat.live.CoopCombatNetCodec.BeamSample;
@@ -895,6 +896,7 @@ public final class CoopLiveCombatAuthority {
                     initObjectives,
                     observer, session.pvpSetup(), session.sandboxSetup());
             transport.sendTcp(CoopMessages.Type.COMBAT_INIT, CoopCombatNetCodec.encodeInit(init));
+            noteCombatCellInit(only.isEmpty() ? partner : only, seatNetId > 0 && !observer);
             CoopLog.info(CoopLiveCombatAuthority.class,
                     "Coop live combat: COMBAT_INIT battle=" + battleId
                             + " seatNetId=" + seatNetId
@@ -920,6 +922,7 @@ public final class CoopLiveCombatAuthority {
                     initObjectives,
                     observer, session.pvpSetup(), session.sandboxSetup());
             transport.sendTcp(client, CoopMessages.Type.COMBAT_INIT, CoopCombatNetCodec.encodeInit(init));
+            noteCombatCellInit(client, seatNetId > 0 && !observer);
             CoopLog.info(CoopLiveCombatAuthority.class,
                     "Coop live combat: COMBAT_INIT battle=" + battleId
                             + " seatNetId=" + seatNetId + " recipient=" + client
@@ -961,6 +964,18 @@ public final class CoopLiveCombatAuthority {
             // An observer joined to watch: it needs its arena now, seat or not. A would-be pilot
             // still waits for a real hull, because a seat-less INIT must not open a broken cockpit.
             if (!observer && seatNetId <= 0) {
+                // P9: no hull of this client's exists here, so the init cannot be built from live
+                // state. If the battle's cell cache still holds the init this client had before it
+                // dropped, open its arena now; the seat upgrade follows when a hull appears, exactly
+                // as it would for a held client. One head start per battle and player, so this
+                // retry loop cannot flood the wire.
+                CoopBattleBridge bridge = CoopBattleBridge.active();
+                if (bridge != null && bridge.answerLateInitFromCache(battleId, client,
+                        clockMillis.getAsLong())) {
+                    lateInitWaitingLogged.remove(client);
+                    resendKnownSpawns(client, battleId);
+                    continue;
+                }
                 if (lateInitWaitingLogged.add(client)) {
                     CoopLog.info(CoopLiveCombatAuthority.class,
                             "Coop live combat: holding COMBAT_INIT for pilot " + client
@@ -986,6 +1001,7 @@ public final class CoopLiveCombatAuthority {
                 transport.sendTcp(client, CoopMessages.Type.COMBAT_INIT,
                         CoopCombatNetCodec.encodeInit(init));
             }
+            noteCombatCellInit(client, seatNetId > 0 && !observer);
             CoopLog.info(CoopLiveCombatAuthority.class,
                     "Coop live combat: sent a late COMBAT_INIT to "
                             + (observer ? "observer " : "pilot ") + client
@@ -1019,7 +1035,20 @@ public final class CoopLiveCombatAuthority {
      */
     public boolean resendInitForReconnectedClient(String playerId) {
         String id = playerId == null ? "" : playerId.trim();
-        if (!initialized || session.battleId().isEmpty() || id.isEmpty()) {
+        if (session.battleId().isEmpty() || id.isEmpty()) {
+            return false;
+        }
+        if (!initialized) {
+            // P9: this authority object never opened the arena (a pump rebuilt around a battle that
+            // is still running in the engine). The battle's cell cache still knows its identity, so
+            // the reconnect is answered from it; the first authority frame re-discovers the hulls
+            // and streams them, exactly as it does for any other late seat.
+            CoopBattleBridge bridge = CoopBattleBridge.active();
+            if (bridge != null && bridge.answerLateInitFromCache(session.battleId(), id,
+                    clockMillis.getAsLong())) {
+                resendKnownSpawns(id, session.battleId(), "after its reconnect");
+                return true;
+            }
             return false;
         }
         Set<String> clients = session.clients();
@@ -1082,6 +1111,25 @@ public final class CoopLiveCombatAuthority {
             transport.sendTcp(CoopMessages.Type.COMBAT_INIT, body);
         } else {
             transport.sendTcp(client, CoopMessages.Type.COMBAT_INIT, body);
+        }
+        noteCombatCellInit(client, seatNetId > 0 && !observer);
+    }
+
+    /**
+     * P9: tells the battle bridge which {@code COMBAT_INIT} this authority just sent, so the
+     * battle's cell state is cached and a late init can be answered from it. Additive by design:
+     * the wire frame is unchanged and a session without a bridge (a unit test, a pump still
+     * building) simply records nothing.
+     */
+    private void noteCombatCellInit(String client, boolean seat) {
+        CoopBattleBridge bridge = CoopBattleBridge.active();
+        if (bridge == null) {
+            return;
+        }
+        try {
+            bridge.noteCombatInitSent(session.battleId(), client, seat, clockMillis.getAsLong());
+        } catch (RuntimeException | LinkageError ignored) {
+            // A cache write may never take a running battle down.
         }
     }
 

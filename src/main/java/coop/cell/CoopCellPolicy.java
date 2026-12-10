@@ -91,6 +91,13 @@ public final class CoopCellPolicy {
         WEATHER(Scope.INTEREST),
         /** Encounters and battles happening in the cell. */
         ENCOUNTER(Scope.INTEREST),
+        /**
+         * The identity of a running co-op battle in the cell: its battle id, room, the member
+         * running it and the member being seated, and whether that seat is a cockpit or a camera.
+         * P9 uses it to answer a late {@code COMBAT_INIT} from the snapshot cache when the
+         * authority has no live state to rebuild one from.
+         */
+        COMBAT_STATE(Scope.INTEREST),
 
         // LOCAL: never leaves the machine.
 
