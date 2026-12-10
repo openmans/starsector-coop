@@ -266,20 +266,28 @@ class CoopBattleResultReconcilerTest {
     }
 
     @Test
-    void theKillTombstoneIsBounded() {
+    void theKillJournalIsBoundedAndRefusesRatherThanForgets() {
+        // P4b: kills live in the R13 fact ledger now. Its bound is a hard cap: when the journal is
+        // full a new kill is NOT remembered (and the reconciler says so), because a ledger that
+        // silently forgets old facts would let the fleet set resurrect them.
+        int capacity = CoopBattleResultReconciler.DESTROYED_CAPACITY;
         FakeFleets fleets = new FakeFleets();
-        for (int i = 0; i < CoopBattleResultReconciler.DESTROYED_CAPACITY * 2; i++) {
+        for (int i = 0; i <= capacity; i++) {
             fleets.present.add("fleet-" + i);
         }
         CoopBattleResultReconciler reconciler = new CoopBattleResultReconciler(fleets);
-        for (int i = 0; i < CoopBattleResultReconciler.DESTROYED_CAPACITY * 2; i++) {
+        for (int i = 0; i < capacity; i++) {
             reconciler.apply(result("battle-" + i, List.of("fleet-" + i), List.of()));
         }
+        assertEquals(capacity, reconciler.destroyedFleetCount());
+        assertTrue(reconciler.isDestroyedByBattle("fleet-0"), "the ledger never evicts");
+        assertTrue(reconciler.isDestroyedByBattle("fleet-" + (capacity - 1)));
 
-        assertEquals(CoopBattleResultReconciler.DESTROYED_CAPACITY, reconciler.destroyedFleetCount());
-        assertTrue(reconciler.isDestroyedByBattle(
-                "fleet-" + (CoopBattleResultReconciler.DESTROYED_CAPACITY * 2 - 1)));
-        assertFalse(reconciler.isDestroyedByBattle("fleet-0"));
+        reconciler.apply(result("battle-overflow", List.of("fleet-" + capacity), List.of()));
+
+        assertEquals(capacity, reconciler.destroyedFleetCount(), "the cap holds");
+        assertFalse(reconciler.isDestroyedByBattle("fleet-" + capacity),
+                "a kill past the cap is refused, not silently dropped from the front");
     }
 
     @Test

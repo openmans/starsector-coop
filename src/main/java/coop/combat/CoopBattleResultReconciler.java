@@ -91,7 +91,8 @@ public final class CoopBattleResultReconciler {
      * doc for why an evicted tombstone cannot resurrect anything in practice (engine ids are not
      * recycled within a session).
      */
-    static final int DESTROYED_CAPACITY = 256;
+    /** P4b: the kill journal's bound, which is the ledger's own fact cap. */
+    static final int DESTROYED_CAPACITY = coop.ledger.CoopFactLedger.MAX_FACTS;
 
     /** The host's authoritative fleet population, as narrow as the reconciler needs it. */
     public interface AuthoritativeFleets {
@@ -128,7 +129,9 @@ public final class CoopBattleResultReconciler {
     private final AuthoritativeFleets fleets;
     private final LinkedHashSet<String> seenBattleIds = new LinkedHashSet<>();
     /** Ids this reconciler despawned after a battle report; the set send filters them (class doc). */
-    private final LinkedHashSet<String> destroyedFleetIds = new LinkedHashSet<>();
+    /** P4b: every kill the reconciler applied, as a GLOBAL fact (id = the coop fleet id). */
+    private final coop.ledger.CoopFactLedger killLedger = new coop.ledger.CoopFactLedger();
+    private boolean killLedgerFullLogged;
 
     public CoopBattleResultReconciler(AuthoritativeFleets fleets) {
         this.fleets = Objects.requireNonNull(fleets, "fleets");
@@ -250,7 +253,8 @@ public final class CoopBattleResultReconciler {
         seenBattleIds.clear();
         // A tombstone must not outlive the world it was written against: a resume may be a different
         // process, and an id is only meaningful within one campaign.
-        destroyedFleetIds.clear();
+        killLedger.reset();
+        killLedgerFullLogged = false;
     }
 
     /**
@@ -259,25 +263,33 @@ public final class CoopBattleResultReconciler {
      * "destroyed is final" rule.
      */
     public boolean isDestroyedByBattle(String coopFleetId) {
-        return coopFleetId != null && !coopFleetId.isEmpty() && destroyedFleetIds.contains(coopFleetId);
+        // P4b: the kill is a GLOBAL fact, so it lives in the R13 ledger rather than in an ad-hoc set.
+        // The ledger is idempotent by id and ordered by hostSeq, which is exactly what a fact that may
+        // arrive twice (after a drop or a resend) needs.
+        return coopFleetId != null && !coopFleetId.isEmpty() && killLedger.contains(coopFleetId);
     }
 
     /** How many kills the tombstone currently holds (diagnostics + tests). */
     public int destroyedFleetCount() {
-        return destroyedFleetIds.size();
+        return killLedger.size();
     }
 
     private void rememberDestroyed(String coopFleetId) {
         if (coopFleetId == null || coopFleetId.isEmpty()) {
             return;
         }
-        if (!destroyedFleetIds.add(coopFleetId)) {
-            return;
-        }
-        while (destroyedFleetIds.size() > DESTROYED_CAPACITY) {
-            Iterator<String> oldest = destroyedFleetIds.iterator();
-            oldest.next();
-            oldest.remove();
+        try {
+            coop.ledger.CoopFactLedger.AppendResult appended = killLedger.append(
+                    coop.ledger.CoopFact.of(coopFleetId, coop.ledger.CoopFactKind.KILL_CREDIT,
+                            killLedger.lastHostSeq() + 1L, 0L));
+            if (appended == coop.ledger.CoopFactLedger.AppendResult.FULL && !killLedgerFullLogged) {
+                killLedgerFullLogged = true;
+                CoopLog.warn(CoopBattleResultReconciler.class, "Coop kill ledger is full ("
+                        + coop.ledger.CoopFactLedger.MAX_FACTS + " facts); newest kills are not"
+                        + " remembered until it is compacted");
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopBattleResultReconciler.class, "Coop could not record a kill fact", ex);
         }
     }
 
