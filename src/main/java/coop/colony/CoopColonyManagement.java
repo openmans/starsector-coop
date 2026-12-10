@@ -88,6 +88,17 @@ import static coop.util.CoopText.requireText;
  * process. The credits are not replicated: the queue item's {@code cost} is what the acting player
  * already paid out of their own wallet, and wallets are per-player in this mod.
  *
+ * <p><b>P8: the queue is a set of op leases, not just a blob.</b> Because the queue travels as
+ * absolute state, a duplicate delivery cannot double-apply it; an op whose <em>author</em> is gone is
+ * the case that needs a model. Every entry this client queues itself is recorded in a
+ * {@link CoopColonyQueueLease} with its owner, the time and the base it was authored on, and that
+ * record decides when the op stops being pending: the base moving (it landed or was overwritten) or
+ * the lease running out (the author's client dropped and nothing has moved since). On reconnect the
+ * same table is rebuilt against the host's queue — ops the host does not have were never applied
+ * there, so they are dropped and never re-sent; ops both sides hold keep their provenance. The engine
+ * edge is hardened with it too: {@link #applyQueue} writes one entry per industry and never re-queues
+ * an industry the market already has, which is what a replayed op would otherwise do.
+ *
  * <p><b>Build progress is deliberately not on the wire.</b> {@code Industry.getBuildOrUpgradeProgress}
  * returns a 0..1 fraction that reads {@code 0} whenever the industry is disrupted
  * ({@code BaseIndustry.java:491-498}), the absolute-days field is only reachable through a
@@ -949,6 +960,12 @@ public final class CoopColonyManagement {
      * <p><b>Pending applies.</b> A market whose inbound report failed to reach the engine is parked
      * here by {@link #markPendingApply} and reports nothing until it is resolved — see that method for
      * why the alternative is a silent rollback of the other player's edit.
+     *
+     * <p><b>Queue leases (P8).</b> The same tick keeps a {@link CoopColonyQueueLease} per market: the
+     * queue ops this client queued itself, with their author and the base they were authored on. See
+     * {@link #trackQueue} for the steady-state pass and {@link #adoptHostQueue} for the reconnect
+     * rebuild. Unlike the hashes above, the ledger survives {@link #armBaseline()}: it records local
+     * actions, not claims about the peer, and the reconnect is where it is read.
      */
     public static final class Poll {
         private final Map<String, String> syncedContent = new LinkedHashMap<>();
@@ -960,6 +977,16 @@ public final class CoopColonyManagement {
          */
         private final Map<String, String> syncedStable = new LinkedHashMap<>();
         private final Map<String, PendingApply> pendingApplies = new LinkedHashMap<>();
+        /**
+         * P8: the queue ops this client queued on its own markets and has not yet seen settled, one
+         * record per {@code marketId + industryId}. It is a record of <em>local</em> actions, not a
+         * claim about the peer, which is why {@link #armBaseline()} leaves it alone: the reconnect is
+         * exactly when it earns its keep, and the host's first state reconciles it through
+         * {@link #adoptHostQueue}. {@link #reset()} does clear it — a new session's ops are new ops.
+         */
+        private final CoopColonyQueueLease queueLeases = new CoopColonyQueueLease();
+        /** The queue of the last state known to be shared, per market: the left side of the queue diff. */
+        private final Map<String, List<QueueItem>> syncedQueue = new LinkedHashMap<>();
         private long counter;
         private boolean baselineArmed = true;
 
@@ -967,12 +994,18 @@ public final class CoopColonyManagement {
         public void armBaseline() {
             syncedContent.clear();
             syncedStable.clear();
+            syncedQueue.clear();
             pendingApplies.clear();
             baselineArmed = true;
         }
 
+        /** The queue ledger this poll drives. Exposed for diagnostics and tests. */
+        public CoopColonyQueueLease queueLeases() {
+            return queueLeases;
+        }
+
         /**
-         * One tick.
+         * One tick, on the caller's clock.
          *
          * @param baselineSend true for the engine that owns the reconnect baseline (the host). Ignored
          *                     once the baseline tick has been consumed.
@@ -980,9 +1013,35 @@ public final class CoopColonyManagement {
          */
         public List<State> poll(String actingPlayerId, Collection<MarketAPI> markets,
                                 boolean baselineSend) {
+            return poll(actingPlayerId, markets, baselineSend, System.currentTimeMillis());
+        }
+
+        /**
+         * One tick.
+         *
+         * <p>The clock is a parameter rather than a read so the lease expiry below is replayable: a
+         * test decides when a TTL has passed instead of sleeping through it.
+         *
+         * @param nowMillis    the caller's clock, for the queue leases
+         * @param baselineSend true for the engine that owns the reconnect baseline (the host). Ignored
+         *                     once the baseline tick has been consumed.
+         * @return the states to send, in market order; empty when nothing changed.
+         */
+        public List<State> poll(String actingPlayerId, Collection<MarketAPI> markets,
+                                boolean baselineSend, long nowMillis) {
             boolean baseline = baselineArmed;
             baselineArmed = false;
             List<State> reports = new ArrayList<>();
+            // P8: the clock is the only exit for an op whose author is gone and whose market has not
+            // moved since, so it is swept every tick rather than only on the reconnect edge.
+            for (CoopColonyQueueLease.Entry dropped
+                    : queueLeases.expire(nowMillis, QUEUE_LEASE_TTL_MILLIS)) {
+                CoopLog.warn(CoopColonyManagement.class, "Coop colony queue op "
+                        + dropped.industryId() + " on " + dropped.marketId() + " queued by "
+                        + dropped.ownerId() + " was never confirmed within "
+                        + QUEUE_LEASE_TTL_MILLIS + " ms; its lease is dropped"
+                        + " (the entry itself stays queued here)");
+            }
             if (markets == null) {
                 return reports;
             }
@@ -1006,13 +1065,22 @@ public final class CoopColonyManagement {
                         pendingApplies.remove(market.getId());
                         syncedContent.put(market.getId(), content);
                         syncedStable.put(market.getId(), stable);
+                        syncedQueue.put(market.getId(), current.queue());
                     }
                     continue;
                 }
                 String previousStable = syncedStable.get(market.getId());
+                // P8: a baseline says nothing about which entries are new -- every market is being
+                // shipped wholesale -- so the ledger is only carried forward there. Reconciling it
+                // against the host's queue is adoptHostQueue's job, on the inbound side.
+                if (!baseline) {
+                    trackQueue(market.getId(), current.queue(), actingPlayerId, previousStable,
+                            stable, nowMillis);
+                }
                 boolean send = baseline ? baselineSend : !content.equals(syncedContent.get(market.getId()));
                 syncedContent.put(market.getId(), content);
                 syncedStable.put(market.getId(), stable);
+                syncedQueue.put(market.getId(), current.queue());
                 if (send) {
                     State report = current.withReportId(nextReportId(actingPlayerId));
                     // A baseline is the host's canonical state on a session edge, not an edit: an
@@ -1025,6 +1093,82 @@ public final class CoopColonyManagement {
                 }
             }
             return reports;
+        }
+
+        /**
+         * One tick of the queue ledger for one market.
+         *
+         * <p>Records whose base the market has moved off are settled <em>first</em>: that is the normal
+         * end of a healthy op, because the tick that recorded it is the tick that shipped the state
+         * carrying it, and the base under it is a different one by the next tick. Then records whose
+         * entry has left the queue are forgotten — built, cancelled, removed — and finally the entries
+         * that appeared since the last shared state are recorded. Records already held are left alone;
+         * {@link CoopColonyQueueLease#enqueue} is idempotent, so a repeat sighting cannot push a
+         * deadline out and keep a departed client's op alive.
+         *
+         * @param baseFingerprint   the stable fingerprint of the last state both engines held: the base
+         *                          the report built in this tick will name, and the base the op was
+         *                          authored on
+         * @param stableFingerprint what the market holds right now, which is what {@code accepts} judges
+         */
+        private void trackQueue(String marketId, List<QueueItem> currentQueue, String actingPlayerId,
+                                String baseFingerprint, String stableFingerprint, long nowMillis) {
+            for (CoopColonyQueueLease.Entry held : queueLeases.pendingFor(marketId)) {
+                if (held.baseHash().isEmpty() || queueLeases.accepts(held, stableFingerprint)) {
+                    continue;
+                }
+                queueLeases.release(marketId, held.industryId());
+                CoopLog.info(CoopColonyManagement.class, "Coop colony queue op "
+                        + held.industryId() + " on " + marketId + " queued by " + held.ownerId()
+                        + " is settled: the base it was queued on has moved");
+            }
+            queueLeases.forgetMissing(marketId, currentQueue);
+            List<QueueItem> shared = syncedQueue.get(marketId);
+            if (shared == null) {
+                shared = List.of();
+            }
+            for (QueueItem item : currentQueue) {
+                if (containsIndustry(shared, item.industryId())) {
+                    continue;
+                }
+                queueLeases.enqueue(marketId, item, actingPlayerId, nowMillis, baseFingerprint);
+            }
+        }
+
+        /**
+         * P8: reconcile the queue ledger against {@code hostQueue} — the host's canonical queue — and
+         * report what moved.
+         *
+         * <p>Called from {@link #markSynced} with the queue of the state that just became shared, which
+         * covers both directions: a state this engine sent carries its own queue (nothing to reconcile)
+         * and a state it applied carries the peer's (everything to reconcile). The reconnect case is
+         * the second one: ops queued while the channel was down that the host does not have were never
+         * applied there, so their leases go and nothing re-sends them; the host's own entries are
+         * adopted as the new shared queue.
+         *
+         * @return the breakdown; {@link CoopColonyQueueLease.Rebuild#isUnchanged()} when the host's
+         *         queue held nothing this client did not already hold. Also refreshes the left side of
+         *         the next queue diff to the host's queue.
+         */
+        public CoopColonyQueueLease.Rebuild adoptHostQueue(String marketId,
+                                                          List<QueueItem> hostQueue) {
+            CoopColonyQueueLease.Rebuild rebuilt = queueLeases.rebuildAfterReconnect(marketId, hostQueue);
+            syncedQueue.put(marketId, rebuilt.queue());
+            if (!rebuilt.isUnchanged()) {
+                CoopLog.info(CoopColonyManagement.class, "Coop colony queue for " + marketId
+                        + " rebuilt against the shared state: kept=" + rebuilt.keep().size()
+                        + " dropped=" + rebuilt.drop().size() + " adopted=" + rebuilt.adopt().size());
+            }
+            return rebuilt;
+        }
+
+        private static boolean containsIndustry(List<QueueItem> queue, String industryId) {
+            for (QueueItem item : queue) {
+                if (item != null && item.industryId().equals(industryId)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         /**
@@ -1042,6 +1186,11 @@ public final class CoopColonyManagement {
             pendingApplies.remove(state.marketId());
             syncedContent.put(state.marketId(), state.contentHash());
             syncedStable.put(state.marketId(), state.stableContentFingerprint());
+            // P8: the state that just became shared is also the answer to "what is queued now", so the
+            // ledger is reconciled against its queue here rather than on a timer of its own. On the
+            // reconnect edge this is where the guest's pre-drop ops are measured against the host's
+            // canonical queue and dropped if the host never got them.
+            adoptHostQueue(state.marketId(), state.queue());
         }
 
         /**
@@ -1093,6 +1242,11 @@ public final class CoopColonyManagement {
             return pendingApplies.size();
         }
 
+        /** Test/diagnostic seam: how many queue ops this client is still carrying a lease on. */
+        public int queueLeaseCount() {
+            return queueLeases.size();
+        }
+
         private String nextReportId(String actingPlayerId) {
             return (actingPlayerId == null || actingPlayerId.isBlank() ? "local" : actingPlayerId)
                     + ":poll:" + (++counter);
@@ -1103,6 +1257,8 @@ public final class CoopColonyManagement {
             counter = 0;
             syncedContent.clear();
             syncedStable.clear();
+            syncedQueue.clear();
+            queueLeases.reset();
             pendingApplies.clear();
             baselineArmed = true;
         }
@@ -1115,6 +1271,14 @@ public final class CoopColonyManagement {
 
     /** How many times one inbound report is handed to the engine before the retries stop. */
     public static final int PENDING_APPLY_ATTEMPTS = 3;
+
+    /**
+     * P8: how long a queued op stays pending while nothing settles it.
+     *
+     * <p>The default of {@link CoopColonyQueueLease#DEFAULT_TTL_MILLIS}, named here because this is
+     * where the clock that enforces it lives. See that constant for why the number is what it is.
+     */
+    public static final long QUEUE_LEASE_TTL_MILLIS = CoopColonyQueueLease.DEFAULT_TTL_MILLIS;
 
     /** One market's unapplied inbound report, with the attempts already spent on it. */
     private static final class PendingApply {
@@ -1506,6 +1670,14 @@ public final class CoopColonyManagement {
      * does not touch it. Clearing before rewriting is also what keeps a re-applied report — or a
      * {@code COLONY_FOUNDED} landing on a market that already has entries — from appending duplicates.
      *
+     * <p><b>P8: an op is written at most once.</b> What is written is
+     * {@link #writableQueue}, not the report's list: {@code ConstructionQueue.addToEnd} appends
+     * unconditionally, so a queue that names one industry twice would build it twice, and a queue that
+     * names one this market already has would build a second copy of something standing there. Both
+     * arrive in practice — a replayed report, a founding event that lost its dedup across a session
+     * boundary, an op a departed client is no longer alive to confirm — so the refusal belongs here,
+     * at the single point where the engine is written, rather than at every producer.
+     *
      * <p>Package-visible on the list rather than the report because {@link CoopColonySync} reconciles
      * a freshly built mirror's queue through the same code.
      */
@@ -1518,13 +1690,49 @@ public final class CoopColonyManagement {
         if (items == null) {
             return;
         }
-        if (matches(items, wanted)) {
+        List<QueueItem> writable = writableQueue(market, wanted);
+        if (matches(items, writable)) {
             return;
         }
         items.clear();
-        for (QueueItem item : wanted) {
+        for (QueueItem item : writable) {
             queue.addToEnd(item.industryId(), item.cost());
         }
+    }
+
+    /**
+     * The queue entries that may actually be written to {@code market}: the first occurrence of each
+     * industry, and none for an industry the market already has.
+     *
+     * <p>The second rule is the one that costs something to reason about. A queued industry that has
+     * already been built is <em>not</em> in the queue any more — vanilla pops the entry when
+     * {@code buildNextInQueue} starts it — so an entry naming an industry this market already carries
+     * can only be a second application of an op that already landed. Writing it would queue a build of
+     * a finished industry: paid for twice, and in the mirror's case never paid for at all.
+     *
+     * <p>{@code CoopColonySync.applyFounded} reconciles a founding's industries <em>before</em> its
+     * queue, and a founding event's queue is captured after its industry pass, so the two sets are
+     * disjoint there and this filter is a no-op on that path.
+     */
+    static List<QueueItem> writableQueue(MarketAPI market, List<QueueItem> wanted) {
+        if (wanted == null || wanted.isEmpty()) {
+            return List.of();
+        }
+        Set<String> seen = new LinkedHashSet<>();
+        List<QueueItem> out = new ArrayList<>(wanted.size());
+        for (QueueItem item : wanted) {
+            if (item == null || !seen.add(item.industryId())) {
+                continue;
+            }
+            if (market != null && market.hasIndustry(item.industryId())) {
+                CoopLog.warn(CoopColonyManagement.class, "Coop COLONY_MGMT queue names industry "
+                        + item.industryId() + ", which market " + market.getId()
+                        + " already has; not queued again");
+                continue;
+            }
+            out.add(item);
+        }
+        return List.copyOf(out);
     }
 
     private static boolean matches(List<ConstructionQueue.ConstructionQueueItem> items,
