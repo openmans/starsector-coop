@@ -1415,6 +1415,15 @@ public final class CoopCampaignReplicator
 
     // ---- Phase 20 M6: market open-snapshot gate ------------------------------------------------
 
+    /**
+     * P0: a market shelf is GLOBAL state - it outlives the cell a player sits in and every peer must
+     * see the same stock. {@code COLONY_CHANGE} is the registered GLOBAL kind for a settlement's
+     * economy (in the engine a market <em>is</em> the colony object), and the cache keys by kind, so
+     * a later colony-state entry under the same id cannot overwrite the shelf.
+     */
+    private static final coop.cell.CoopCellPolicy.Kind MARKET_CELL_KIND =
+            coop.cell.CoopCellPolicy.Kind.COLONY_CHANGE;
+
     /** P9: the last canonical stock per market, so a re-dock opens from it instead of waiting. */
     private final coop.cell.CoopCellSnapshotCache cellSnapshots = new coop.cell.CoopCellSnapshotCache();
 
@@ -1493,11 +1502,12 @@ public final class CoopCampaignReplicator
      * still fresh. Returns true when the gate's whole submarket set was satisfied from the cache.
      */
     private boolean adoptCachedCellState(String marketId, long nowMillis) {
-        if (marketId == null || marketId.isBlank() || !cellSnapshots.has(marketId, nowMillis)) {
+        if (marketId == null || marketId.isBlank()
+                || !cellSnapshots.has(MARKET_CELL_KIND, marketId, nowMillis)) {
             return false;
         }
         java.util.List<coop.cell.CoopCellSnapshotCache.Entry> cached =
-                cellSnapshots.all(marketId, nowMillis);
+                cellSnapshots.all(MARKET_CELL_KIND, marketId, nowMillis);
         boolean satisfied = false;
         for (coop.cell.CoopCellSnapshotCache.Entry entry : cached) {
             try {
@@ -3300,7 +3310,8 @@ public final class CoopCampaignReplicator
         }
         // P9: keep the canonical stock of this cell. A re-dock inside the TTL opens from here instead
         // of sitting behind the sync gate until the host answers.
-        cellSnapshots.put(marketId, submarketId, assembledStock, submarketCount, now());
+        cellSnapshots.put(MARKET_CELL_KIND, marketId, submarketId, assembledStock, submarketCount,
+                now());
         CoopLog.info(CoopCampaignReplicator.class, "Coop applied MARKET_SNAPSHOT market=" + marketId
                 + hostSuffix(marketId, wireMarketId)
                 + " submarket=" + submarketId + " of " + submarketCount + " items=" + items.size());
