@@ -378,13 +378,14 @@ public class CoopNetPump implements EveryFrameScript {
             new CoopStreamCadence(FLEET_SNAPSHOT_INTERVAL_MILLIS);
     private long nextGuestSnapshotAtMillis;
 
-    /** Item 2.3: guest whose fleet restore is owed once the session is live, or null. */
-    private String pendingGuestRestorePlayerId;
     /**
-     * The snapshot that restore refers to, pinned when the guest is accepted. Re-resolving it on the
-     * live-session frame would let a different guest's snapshot land if the store moved in between.
+     * Item 2.3, Phase 27: the fleet restores owed once the session is live, keyed by guest player
+     * id. A single slot lost every guest but the last when several joined before the session went
+     * live, and the message that carried it was a broadcast - so the last guest's record was written
+     * into every other guest's world. Each entry stays until its own guest has been sent its record.
      */
-    private coop.save.CoopGuestSnapshot pendingGuestRestoreSnapshot;
+    private final java.util.Map<String, coop.save.CoopGuestSnapshot> pendingGuestRestores =
+            new java.util.LinkedHashMap<>();
     /** Guest: this launch adopted the host campaign, so a restore is welcome; cleared on apply. */
     private boolean guestFreshlyAdoptedCampaign;
     private static final int LIVE_SAVE_SYNC_CHUNK_BYTES = 32 * 1024;
@@ -6122,10 +6123,9 @@ public class CoopNetPump implements EveryFrameScript {
         }
         // The slot is free, so the next guest owes its own seed-lock ack before it counts as one.
         guestSeedLockAcked = false;
-        // A restore armed for this guest must not outlive its session: left standing, the next guest
+        // A restore armed for a guest must not outlive its session: left standing, the next guest
         // to be admitted would be sent THIS guest's fleet.
-        pendingGuestRestorePlayerId = null;
-        pendingGuestRestoreSnapshot = null;
+        pendingGuestRestores.clear();
         // 0.1.1: and the receiver's dedup ids go with the session that minted them. They are seqs
         // from ONE session's envelope counter, which the next session starts over, so carrying them
         // across would let a new session's first MARKET_TXN read as a duplicate of the old one's.
@@ -10628,8 +10628,7 @@ public class CoopNetPump implements EveryFrameScript {
                     FEED_WARN_COLOR);
             return;
         }
-        pendingGuestRestorePlayerId = playerId.trim();
-        pendingGuestRestoreSnapshot = match.snapshot();
+        pendingGuestRestores.put(playerId.trim(), match.snapshot());
         CoopLog.info(CoopNetPump.class, "Coop holding a guest fleet restore for " + playerId
                 + " until the session is live (matchedBy=" + match.matchedBy()
                 + " legacyKey=" + match.legacyKey() + ")");
@@ -10646,37 +10645,55 @@ public class CoopNetPump implements EveryFrameScript {
     }
 
     /**
-     * Host: sends the armed restore once, on the first live-session frame. Called right after the
-     * inbound drain, so a LOBBY_ACCEPT sent this frame is already answered by a guest that is in
-     * the campaign rather than on the lobby screen.
+     * Host: sends each armed restore once, on the first live-session frame in which its guest is
+     * attached. Called right after the inbound drain, so a LOBBY_ACCEPT sent this frame is already
+     * answered by a guest that is in the campaign rather than on the lobby screen.
+     *
+     * <p><b>One guest at a time.</b> The record is addressed to its own player id, never broadcast:
+     * a broadcast restore applies one guest's ships and credits to every other guest's world, which
+     * is the multi-guest version of the identity bug {@code CoopGuestSnapshotResolver} exists to
+     * prevent. The attachment check also keeps a stale row from degrading {@code sendTo} into that
+     * broadcast, the same guard {@code kickGuest} carries.
      */
     private void maybeSendGuestSnapshotRestore() {
-        String playerId = pendingGuestRestorePlayerId;
-        if (playerId == null) {
+        if (pendingGuestRestores.isEmpty()) {
             return;
         }
         if (service.role() != CoopConnectionRole.HOST || !isGameplaySessionActive()
                 || !service.isConnected()) {
             return;
         }
-        pendingGuestRestorePlayerId = null;
-        coop.save.CoopGuestSnapshot snapshot = pendingGuestRestoreSnapshot;
-        pendingGuestRestoreSnapshot = null;
-        if (snapshot == null) {
-            CoopLog.warn(CoopNetPump.class, "Coop dropped a pending guest fleet restore for " + playerId
-                    + ": no snapshot was pinned when the guest was accepted, so there is nothing to send");
-            return;
-        }
-        try {
-            CoopMessages.Message message = CoopMessages.guestSnapshotRestore(
-                    sessionState.sessionId(), service.nextSeq(), clockMillis.getAsLong(),
-                    snapshot.encodeBody());
-            service.send(message);
-            log("outbound", message);
-            CoopLog.info(CoopNetPump.class, "Coop sent the stored fleet restore to " + playerId
-                    + " (" + snapshot.summary() + ")");
-        } catch (RuntimeException | LinkageError ex) {
-            CoopLog.warn(CoopNetPump.class, "Failed to send GUEST_SNAPSHOT_RESTORE", ex);
+        java.util.Iterator<java.util.Map.Entry<String, coop.save.CoopGuestSnapshot>> restores =
+                pendingGuestRestores.entrySet().iterator();
+        while (restores.hasNext()) {
+            java.util.Map.Entry<String, coop.save.CoopGuestSnapshot> restore = restores.next();
+            String playerId = restore.getKey();
+            if (!service.isPeerAttached(playerId)) {
+                // Skip this frame, not the record: a guest inside its per-peer grace window may
+                // still walk back in, and its restore has to be waiting when the link returns.
+                continue;
+            }
+            coop.save.CoopGuestSnapshot snapshot = restore.getValue();
+            if (snapshot == null) {
+                restores.remove();
+                CoopLog.warn(CoopNetPump.class, "Coop dropped a pending guest fleet restore for "
+                        + playerId + ": no snapshot was pinned when the guest was accepted, so"
+                        + " there is nothing to send");
+                continue;
+            }
+            try {
+                CoopMessages.Message message = CoopMessages.guestSnapshotRestore(
+                        sessionState.sessionId(), service.nextSeq(), clockMillis.getAsLong(),
+                        snapshot.encodeBody());
+                service.sendTo(playerId, message);
+                restores.remove();
+                log("outbound", message);
+                CoopLog.info(CoopNetPump.class, "Coop sent the stored fleet restore to " + playerId
+                        + " (" + snapshot.summary() + ")");
+            } catch (RuntimeException | LinkageError ex) {
+                CoopLog.warn(CoopNetPump.class, "Failed to send GUEST_SNAPSHOT_RESTORE to "
+                        + playerId, ex);
+            }
         }
     }
 
@@ -10692,7 +10709,13 @@ public class CoopNetPump implements EveryFrameScript {
             // Phase 21 red-team item 12: the stats page's net-worth column is credits, and this is the
             // only place the guest's credits ever reach the host. Sampled from the snapshot cadence
             // rather than from the 1 Hz host sample, which has nothing to read them from.
-            String guestId = sessionState.remotePlayerId();
+            // The sender, not the session's primary guest: with two or three guests, every snapshot
+            // used to land on whichever guest happened to be primary, so the stats page showed one
+            // player's credits for all of them and the others stayed at zero.
+            String guestId = message.senderId();
+            if (guestId == null || guestId.isEmpty()) {
+                guestId = sessionState.remotePlayerId();
+            }
             if (guestId != null && !guestId.isEmpty()) {
                 sessionStats().noteNetWorth(guestId, (long) snapshot.getCredits());
             }
