@@ -185,6 +185,16 @@ public final class CoopSandboxArena {
      * Adds a hull to the roster and returns the stored record (with its arena id assigned).
      * The caller's record may carry id 0; the arena is the one authority on ids.
      */
+    /**
+     * R11.3: a hull the player spawned is a target on a range, so the default is <b>no AI</b> - it
+     * stands where it was put until somebody turns AI on. The live test that produced this rule:
+     * "корабли сразу улетают".
+     */
+    public CoopSandboxShip add(String hullId, String variantId, String name, int team,
+                               String authorPlayerId, long nowMillis) {
+        return add(hullId, variantId, name, team, false, authorPlayerId, nowMillis);
+    }
+
     public CoopSandboxShip add(String hullId, String variantId, String name, int team,
                                boolean aiEnabled, String authorPlayerId, long nowMillis) {
         long id = nextShipId++;

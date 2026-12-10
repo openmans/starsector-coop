@@ -801,8 +801,18 @@ public final class CoopSandboxAuthority {
             if (!ownerPlayerId.isEmpty() && live != null) {
                 live.registerSandboxOwner(memberId, ownerPlayerId);
             }
+            // R11.3 (live test: "корабли сразу улетают"): a spawned hull must stay where it was put
+            // unless the player turns AI on. The arena row carries aiEnabled=false, which parks the
+            // ship on the idle AI a few lines below; the velocity is zeroed here so nothing coasts off
+            // before that lands.
             CoopSandboxShip entry = arena.add(hullId, variant.getHullVariantId(),
-                    ship.getName(), team, true, authorPlayerId, nowMillis);
+                    ship.getName(), team, authorPlayerId, nowMillis);
+            try {
+                ship.getVelocity().set(0f, 0f);
+                ship.setAngularVelocity(0f);
+            } catch (RuntimeException | LinkageError ignored) {
+                // A ship mid-deploy can refuse the write; the idle AI still holds it.
+            }
             shipsById.put(entry.id(), ship);
             memberIdById.put(entry.id(), memberId);
             fitsById.put(entry.id(), value);

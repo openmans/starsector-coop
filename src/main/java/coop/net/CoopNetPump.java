@@ -729,6 +729,8 @@ public class CoopNetPump implements EveryFrameScript {
     private boolean sandboxGuestReleasedSeat;
     /** When the session was armed for a sandbox that has not produced a battle yet; 0 when none. */
     private long sandboxArmedAtMillis;
+    /** R11.3: the guest's "you can open the panel" line is said once per arena. */
+    private boolean sandboxGuestAnnounced;
     /** How long an armed sandbox may wait for its combat frame before the arm is released. */
     private static final long SANDBOX_ARM_TIMEOUT_MILLIS = 15_000L;
     /** The filter the hull list was last built for, and the list itself; rebuilding 1,500 hulls per
@@ -1377,6 +1379,9 @@ public class CoopNetPump implements EveryFrameScript {
         this.npcFleetRegistry = new CoopFleetMirrorRegistry(CoopFleetMirror::new, clockMillis);
         this.campaignReplicator = new CoopCampaignReplicator(service, sessionState, clockMillis);
         this.battleBridge = new CoopBattleBridge(service, sessionState, clockMillis, pauseCoordinator);
+        // R11.3: the sandbox panel must answer its own keys for ANY player in the arena, not only
+        // for one who is piloting (the live-combat hook is the piloting path).
+        this.battleBridge.setSandboxInputHook(this::handleSandboxPanelInput);
         this.battleBridge.setCombatInboundDrainer(this::drainCombatInbound);
         // R9.3: the ally battle's join/result used to be polled only from the campaign tick, which is
         // stopped for the duration of the battle it is supposed to describe. The combat frame is the
@@ -14917,6 +14922,10 @@ public class CoopNetPump implements EveryFrameScript {
             sandboxClientRevision = 0L;
             sandboxClientEventSeq = 0L;
             sandboxArmedAtMillis = clockMillis.getAsLong();
+            postFeed("sandbox-arm", clockMillis.getAsLong(),
+                    coop.ui.CoopUiLang.tr("Sandbox: F10 opens the panel (spawn, fit, seat, AI).",
+                            "Песочница: F10 открывает панель (спавн, фит, посадка, AI)."),
+                    FEED_GOOD_COLOR);
             sandboxHostMemberId = hostMember.getId();
             sandboxTargetMemberId = targetMember == null ? "" : targetMember.getId();
 
@@ -15229,6 +15238,14 @@ public class CoopNetPump implements EveryFrameScript {
                            java.util.List<com.fs.starfarer.api.input.InputEventAPI> events,
                            long nowMillis) {
         try {
+            if (sandboxClientState != null && !sandboxGuestAnnounced) {
+                sandboxGuestAnnounced = true;
+                postFeed("sandbox-guest", clockMillis.getAsLong(),
+                        coop.ui.CoopUiLang.tr("Sandbox: you are the guest - F10 opens the panel.",
+                                "Песочница: вы гость - панель открывается на F10."),
+                        FEED_GOOD_COLOR);
+                CoopLog.info(CoopNetPump.class, "Coop sandbox: guest panel armed (F10)");
+            }
             if (sandboxClientState == null && !sandboxStateRequested) {
                 sandboxStateRequested = true;
                 sendSandboxOpFrame(coop.sandbox.CoopSandboxOp.state(
@@ -15272,6 +15289,7 @@ public class CoopNetPump implements EveryFrameScript {
             }
             if (now - sandboxArmedAtMillis > SANDBOX_ARM_TIMEOUT_MILLIS) {
                 sandboxArmedAtMillis = 0L;
+            sandboxGuestAnnounced = false;
                 sandboxInvites.reset();
                 liveCombatSession.endBattle();
                 sandboxAuthority = null;
@@ -15655,6 +15673,8 @@ public class CoopNetPump implements EveryFrameScript {
         } else {
             sandboxPanel.open();
             sandboxPanel.setTab(coop.sandbox.CoopSandboxPanel.Tab.SPAWN);
+            CoopLog.info(CoopNetPump.class, "Coop sandbox: panel opened by " + service.role()
+                    + " (-" + (sandboxClientState == null ? "no" : "with") + " client state-)");
         }
         sandboxOverlay.update(sandboxPanel, true);
     }

@@ -21,6 +21,24 @@ class CoopSandboxArenaTest {
         return arena.add("wolf", "wolf_Standard", name, team, true, "host", 1_000L);
     }
 
+    /**
+     * R11.3, live test: "корабли сразу улетают". A spawned hull is a target on a range: the default
+     * must be no AI, so it stands where it was put until the player turns AI on.
+     */
+    @Test
+    void aSpawnedHullStandsStillByDefault() {
+        CoopSandboxArena arena = new CoopSandboxArena("arena-1", "host", "guest");
+        CoopSandboxShip ship = arena.add("wolf", "wolf_Assault", "Target", CoopSandboxShip.TEAM_PLAYER,
+                "player-a", 1000L);
+
+        assertFalse(ship.aiEnabled(), "a fresh spawn must not patrol off the range");
+        assertEquals(1, arena.stats().spawns());
+
+        ship = arena.add("wolf", "wolf_Assault", "Awake", CoopSandboxShip.TEAM_PLAYER,
+                true, "player-a", 2000L);
+        assertTrue(ship.aiEnabled(), "the explicit form still allows an AI-driven hull");
+    }
+
     @Test
     void addingAHullAssignsAnArenaIdAndCountsTheSpawn() {
         CoopSandboxArena arena = arena();

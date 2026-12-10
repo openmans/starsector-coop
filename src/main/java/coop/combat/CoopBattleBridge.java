@@ -1478,6 +1478,18 @@ public final class CoopBattleBridge {
     }
 
     private LiveCombatHook liveCombatHook;
+    /** R11.3: the sandbox panel's own input, independent of who is piloting. */
+    private SandboxInputHook sandboxInputHook;
+
+    /** Claims sandbox panel keys and clicks; returns true when it consumed something. */
+    @FunctionalInterface
+    public interface SandboxInputHook {
+        boolean handle(List<com.fs.starfarer.api.input.InputEventAPI> events);
+    }
+
+    public void setSandboxInputHook(SandboxInputHook hook) {
+        this.sandboxInputHook = hook;
+    }
     /** R9.3: the ally-battle poll, forwarded from the combat frame; see {@link #setAllyBattlePoller}. */
     private Runnable allyBattlePoller;
 
@@ -1530,6 +1542,20 @@ public final class CoopBattleBridge {
     public void preCoreInput(List<com.fs.starfarer.api.input.InputEventAPI> events) {
         if (events == null || events.isEmpty() || !isSessionActive()) {
             return;
+        }
+        // R11.3 (live test: the invited guest could not do anything in the sandbox): the panel's keys
+        // and clicks used to be reachable only through the live-combat hook, which exists while a
+        // player is piloting. A guest who is not seated never got one, so the sandbox UI was drawn and
+        // dead. This hook is installed for the whole session and answers for itself.
+        SandboxInputHook sandboxInput = sandboxInputHook;
+        if (sandboxInput != null) {
+            try {
+                if (sandboxInput.handle(events)) {
+                    return;
+                }
+            } catch (RuntimeException | LinkageError ignored) {
+                // A panel that cannot claim a key must not take the battle down with it.
+            }
         }
         // R5: while the PvP verdict is up, Enter/a click belongs to the result screen - it must not
         // also fire a weapon under it.
