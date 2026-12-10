@@ -87,6 +87,12 @@ public final class CoopLauncherConfig {
     public static final String AUTO_UPDATE = CoopOptionsRegistry.AUTO_UPDATE;
 
     /**
+     * Experimental channel: the launcher owns this key, and the mod reads it at launch. On, the
+     * features under {@code docs/EXPERIMENTAL.md} run; off, this is the stable build.
+     */
+    public static final String EXPERIMENTAL = CoopOptionsRegistry.EXPERIMENTAL;
+
+    /**
      * The order launcher-owned keys are written in, so two runs over the same settings produce the
      * same file and a diff is readable.
      */
@@ -119,7 +125,8 @@ public final class CoopLauncherConfig {
             ADOPT_CAMPAIGN_ID,
             EXPECTED_CAMPAIGN_ID,
             LAUNCHER_MOD_JAR_DIGESTS,
-            AUTO_UPDATE);
+            AUTO_UPDATE,
+            EXPERIMENTAL);
 
     /** The bridge port a hosting launcher uses when no port was typed. */
     public static final int HOST_BRIDGE_PORT = 7801;

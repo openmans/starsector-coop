@@ -1158,6 +1158,8 @@ public class CoopNetPump implements EveryFrameScript {
     private static final long EMPTY_DIALOG_GRACE_MILLIS =
             coop.ui.CoopEmptyDialogPolicy.GRACE_MILLIS;
     private long emptyDialogSinceMillis;
+    /** P4a (experimental): one log line a minute, not one a frame. */
+    private long calendarCatchUpLoggedAt;
     /** R13 live test (crash after an auto-resolved fight): when the incoherent-battle sweep last ran. */
     private long lastBattleShapeSweepMillis;
     private static final long BATTLE_SHAPE_SWEEP_MILLIS = 1_000L;
@@ -9101,6 +9103,54 @@ public class CoopNetPump implements EveryFrameScript {
         }
     }
 
+    /**
+     * P4a, experimental channel only: close the calendar gap to the host's day.
+     *
+     * <p>Off by default twice over - {@code coop.experimental} (per client, launch) and
+     * {@code coop.syncCalendar} (host policy). One day per tick: a single jump of months would fire
+     * vanilla's monthly tick once per skipped month in the same frame, and that is the part that
+     * needs eyes on it rather than a green build.
+     */
+    private void tryCalendarCatchUp(SectorAPI sector, CoopTimeLock.TimeSnapshot snapshot) {
+        if (sector == null || snapshot == null || service.role() != CoopConnectionRole.GUEST) {
+            return;
+        }
+        try {
+            if (!coop.config.CoopOptionsStore.system().bool(coop.config.CoopOptionsRegistry.EXPERIMENTAL)) {
+                return;
+            }
+            if (!optionsPolicy.appliedBool(coop.config.CoopOptionsRegistry.SYNC_CALENDAR)) {
+                return;
+            }
+            com.fs.starfarer.api.campaign.CampaignClockAPI clock = sector.getClock();
+            if (clock == null) {
+                return;
+            }
+            int days = coop.time.CoopCalendarCatchUp.daysToAdvance(
+                    snapshot.timestampMillis(), clock.getTimestamp(), 1);
+            if (days <= 0) {
+                return;
+            }
+            java.util.GregorianCalendar before = (java.util.GregorianCalendar) clock.getCal().clone();
+            java.util.GregorianCalendar after = (java.util.GregorianCalendar) before.clone();
+            after.add(java.util.Calendar.DAY_OF_MONTH, days);
+            int yearDelta = after.get(java.util.Calendar.YEAR) - before.get(java.util.Calendar.YEAR);
+            int cycle = clock.getCycle() + yearDelta;
+            int month = after.get(java.util.Calendar.MONTH);
+            int day = after.get(java.util.Calendar.DAY_OF_MONTH);
+            clock.set(cycle, month, day);
+            if (calendarCatchUpLoggedAt == 0L
+                    || clockMillis.getAsLong() - calendarCatchUpLoggedAt > 60_000L) {
+                calendarCatchUpLoggedAt = clockMillis.getAsLong();
+                CoopLog.info(CoopNetPump.class, "Coop experimental: calendar caught up by " + days
+                        + " day(s) to the host's date (cycle " + cycle + ", month " + month
+                        + ", day " + day + ")");
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop experimental calendar catch-up failed", ex);
+        }
+    }
+
     private void syncGuestSharedPauseIntent() {
         if (!service.isConnected()) {
             return;
@@ -9933,6 +9983,7 @@ public class CoopNetPump implements EveryFrameScript {
                         latestTimeSnapshot.pausedBy());
             }
             timeLock.apply(appliedSnapshot);
+            tryCalendarCatchUp(Global.getSector(), latestTimeSnapshot);
             // The guest's clock mirrors the host snapshot; record it so the guest pause key resolves
             // against the observed state instead of blindly toggling a private intent.
             pauseCoordinator.setObservedPaused(appliedSnapshot.paused());

@@ -161,6 +161,8 @@ public final class CoopLauncherApp {
     private boolean updateNoticeShown;
     /** Auto-update switch; off unless the player turns it on. */
     private JCheckBox autoUpdateBox;
+    /** R13 experimental channel: the launcher owns the key, the mod reads it at launch. */
+    private JCheckBox experimentalBox;
     /** Set when a staged download is in flight, so two checks cannot start two downloads. */
     private final AtomicBoolean updateStageRunning = new AtomicBoolean(false);
     /** A swap finished before the window existed, reported once the log pane is up. */
@@ -805,6 +807,14 @@ public final class CoopLauncherApp {
         autoUpdateBox.setName("autoUpdateBox");
         autoUpdateBox.addActionListener(event -> saveAutoUpdatePreference());
         translationCard.body.add(autoUpdateBox, wideRow(1));
+
+        experimentalBox = flag("Experimental mode (R13 features under test)",
+                "Enables the features listed in docs/EXPERIMENTAL.md: today the guest's calendar"
+                        + " catches up to the host's date. Off is the stable build. Per client: your"
+                        + " partner can stay stable while you test.");
+        experimentalBox.setName("experimentalBox");
+        experimentalBox.addActionListener(event -> saveExperimentalPreference());
+        translationCard.body.add(experimentalBox, wideRow(1));
 
         // ---- Log ---------------------------------------------------------------------------
         Card logCard = buildDrawer();
@@ -1551,6 +1561,9 @@ public final class CoopLauncherApp {
         setFlag(ffDisableBox, CoopLauncherConfig.FF_DISABLE);
         setFlag(clockDisableBox, CoopLauncherConfig.CLOCK_DISABLE);
         setFlag(allowGameVersionMismatchBox, CoopLauncherConfig.ALLOW_GAME_VERSION_MISMATCH);
+        if (experimentalBox != null) {
+            setFlag(experimentalBox, CoopLauncherConfig.EXPERIMENTAL);
+        }
         if (autoUpdateBox != null) {
             setFlag(autoUpdateBox, CoopLauncherConfig.AUTO_UPDATE);
         }
@@ -3692,6 +3705,36 @@ public final class CoopLauncherApp {
      * Persists the auto-update switch immediately. It changes what a game exit and the next
      * launcher start do, so waiting for the next Launch would be a lie about when it applies.
      */
+    private void saveExperimentalPreference() {
+        if (experimentalBox == null) {
+            return;
+        }
+        boolean on = experimentalBox.isSelected();
+        if (layout == null) {
+            append(tr("Choose the Starsector folder first: the experimental switch is stored in its"
+                            + " saves/common folder.",
+                    "Сначала выберите папку Starsector: переключатель эксперимента хранится в её папке"
+                            + " saves/common."));
+            return;
+        }
+        try {
+            boolean written = CoopLauncherConfig.setValue(layout.coopOptions(),
+                    CoopLauncherConfig.EXPERIMENTAL, on ? "true" : "");
+            LOG.info("Experimental mode " + (on ? "on" : "off") + (written ? " (saved)" : " (unchanged)"));
+            append(on
+                    ? tr("Experimental mode ON: R13 features under test are active after the next"
+                            + " launch. Expect rough edges - see docs/EXPERIMENTAL.md.",
+                    "Экспериментальный режим ВКЛЮЧЁН: после следующего запуска работают функции R13 из"
+                            + " docs/EXPERIMENTAL.md. Ждите шероховатостей - список известных там же.")
+                    : tr("Experimental mode off: stable behaviour.", "Экспериментальный режим выключен."));
+        } catch (Exception ex) {
+            LOG.warn("Could not save " + CoopLauncherConfig.EXPERIMENTAL, ex);
+            experimentalBox.setSelected(!on);
+            append(tr("Could not save the experimental switch: " + ex.getMessage(),
+                    "Не удалось сохранить переключатель эксперимента: " + ex.getMessage()));
+        }
+    }
+
     private void saveAutoUpdatePreference() {
         if (autoUpdateBox == null) {
             return;

@@ -250,6 +250,16 @@ public final class CoopOptionsRegistry {
     public static final String ALLOW_GUEST_PAUSE = "coop.allowGuestPause";
     public static final String PAUSE_ON_GUEST_SCREENS = "coop.pauseOnGuestScreens";
     public static final String LIVE_WORLD_IN_COMBAT = "coop.liveWorldInCombat";
+
+    /**
+     * Experimental channel. Off by default; when on, the mod lets the R13 features that are not
+     * shipped yet run (see {@code docs/EXPERIMENTAL.md}). Per client, read at launch: a guest that
+     * has it off plays the stable behaviour whatever the host does.
+     */
+    public static final String EXPERIMENTAL = "coop.experimental";
+
+    /** P4a, experimental only: the guest advances its campaign calendar to the host's date. */
+    public static final String SYNC_CALENDAR = "coop.syncCalendar";
     /**
      * P3 preparation (R13): the guest stops culling NPC fleets in the one cell it owns - the
      * location its local player fleet is standing in - and keeps culling every other cell. Off by
@@ -401,6 +411,17 @@ public final class CoopOptionsRegistry {
                         + " touch the two hardwired pause intents: interaction dialogs (the market"
                         + " open-snapshot model trades against open-time state, so that pause is"
                         + " correctness) and combat auto-pause. Wired in milestone 2."));
+        options.add(boolOption(EXPERIMENTAL, Tier.LAUNCH, "false", "R13 experimental", "next launch",
+                ApplyBoundary.IMMEDIATE,
+                "Experimental channel. On: features under R13 that are not shipped yet run in this"
+                        + " session (today: calendar catch-up). Off is the stable build. It is"
+                        + " per client on purpose - one player may test while the other stays stable,"
+                        + " and nothing is shared that the other side did not enable."));
+        options.add(boolOption(SYNC_CALENDAR, Tier.POLICY, "false", "P4a (R13 experimental)",
+                "immediately", ApplyBoundary.IMMEDIATE,
+                "P4a, experimental. true makes the guest advance its campaign calendar to the host's"
+                        + " day, one day per tick, so mission deadlines and colony income agree. Off is"
+                        + " the shipped behaviour: the day rides the snapshot but is not applied."));
         options.add(boolOption(LIVE_WORLD_IN_COMBAT, Tier.POLICY, "true",
                 "Bannerlord Combat Mode", "immediately", ApplyBoundary.IMMEDIATE,
                 "true keeps the shared campaign world running at 1x speed (disabling fast-forward)"
