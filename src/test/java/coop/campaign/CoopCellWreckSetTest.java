@@ -298,6 +298,32 @@ class CoopCellWreckSetTest {
         assertThrows(IllegalStateException.class, () -> set.snapshot(CELL_A, 4L, null));
     }
 
+    @Test
+    void liveIdsReadsASortedCellWithoutAdvancingItsSnapshotVersion() {
+        set.add(CELL_A, "wreck:c");
+        set.add(CELL_A, "wreck:a");
+        set.add(CELL_B, "wreck:b");
+
+        assertEquals(List.of("wreck:a", "wreck:c"), set.liveIds(CELL_A));
+        assertEquals(List.of("wreck:b"), set.liveIds(CELL_B));
+        assertTrue(set.liveIds("SYSTEM:nowhere").isEmpty());
+
+        // The read must not burn a version: the cell's first snapshot may still use seq 0.
+        assertEquals(0L, set.snapshot(CELL_A, 0L, null).seq());
+    }
+
+    @Test
+    void aTombstonedWreckLeavesTheLiveIdsOfEveryCell() {
+        set.add(CELL_A, "wreck:a");
+        set.add(CELL_B, "wreck:b");
+
+        set.tombstone("wreck:a");
+
+        assertTrue(set.liveIds(CELL_A).isEmpty());
+        assertEquals(List.of("wreck:b"), set.liveIds(CELL_B));
+        assertEquals(1, set.size());
+    }
+
     // ---- bounded memory ----------------------------------------------------------------------
 
     @Test
