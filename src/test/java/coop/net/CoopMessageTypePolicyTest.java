@@ -99,7 +99,8 @@ class CoopMessageTypePolicyTest {
             CoopMessages.Type.ALLY_ECONOMY,
             CoopMessages.Type.MAP_MARK,
             CoopMessages.Type.SAVE_STATUS,
-            CoopMessages.Type.CANONICAL_REQUEST);
+            CoopMessages.Type.CANONICAL_REQUEST,
+            CoopMessages.Type.LEDGER_CATCHUP);
 
     // ---- table: CoopNetService.coalesceKey(Message) ------------------------------------------
     // Whitelist of whole-state snapshots that may supersede a queued copy of themselves; every
@@ -282,7 +283,10 @@ class CoopMessageTypePolicyTest {
             // the drop; the authority answers again (a battle that ended in the gap is refused with
             // no-battle, which the client says out loud).
             CoopMessages.Type.COMBAT_REINFORCE,
-            CoopMessages.Type.SESSION_LOAD);
+            CoopMessages.Type.SESSION_LOAD,
+            // P4b: a batch of global facts does not become false when the socket that carried it
+            // dies, and the receiver's dedupe-by-id absorbs a copy replayed on the replacement.
+            CoopMessages.Type.LEDGER_CATCHUP);
 
     // ---- table: CoopNetPump.isTerminalRejectType(Type) ---------------------------------------
     // The peer's verdicts on a join, dispatched a few lines early out of the pre-drop drain so
@@ -598,5 +602,27 @@ class CoopMessageTypePolicyTest {
             assertTrue(CONTROL_PLANE.contains(type),
                     type + " is a terminal reject type and should also be control-plane");
         }
+    }
+
+    /**
+     * P4b: the catch-up channel is ordinary session traffic between two proven peers. It is not
+     * reliable one-shot - the planner re-offers every unacknowledged fact and the receiver dedupes
+     * by id - but a batch written just before a drop does describe facts that stay true, so it
+     * survives the edge. It is never coalesced (two batches carry different facts) and it is sent
+     * after the resume accept, never while the peer is still unproven.
+     */
+    @Test
+    void theLedgerCatchUpIsRederivableSessionTrafficThatSurvivesTheDropEdge() {
+        CoopMessages.Type type = CoopMessages.Type.LEDGER_CATCHUP;
+        assertFalse(CoopMessages.isReliableOneShot(type),
+                "the planner's unacknowledged-fact resend is the retry, not the reliable layer");
+        assertTrue(CoopNetPump.survivesTheDropEdge(type));
+        assertNull(CoopNetService.coalesceKey(message(type)),
+                "a coalesced batch would replace different facts with different ones");
+        assertFalse(CoopNetService.isConnectionScopedControl(type));
+        assertFalse(CoopNetPump.isControlPlane(type));
+        assertFalse(CoopNetPump.allowedDuringReconnectGrace(type),
+                "sent after the accept, so it needs no unproven-window slot");
+        assertFalse(CoopNetPump.isHighFrequency(type));
     }
 }

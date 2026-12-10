@@ -570,7 +570,27 @@ public final class CoopMessages {
          * it leaves the player staring at a divergence with a button that did nothing. A duplicate
          * is harmless: the host simply re-sends the same canonical state.
          */
-        CANONICAL_REQUEST
+        CANONICAL_REQUEST,
+        /**
+         * R13/P4b: the account of global facts a returning guest missed, and its acknowledgement.
+         * Host &rarr; guest carries a batch of up to {@code CoopFactWire.MAX_BATCH} facts (body
+         * {@code {"facts":"<delimited batch>"}}); guest &rarr; host carries the highest host
+         * sequence it holds (body {@code {"ackSeq":N}}). One type for the pair, like the other
+         * request/verdict conversations: the ack has no meaning without the batch it answers.
+         *
+         * <p><b>Only sent to a peer that advertised the vocabulary.</b> The guest names its ledger
+         * position as an optional trailing {@code ledgerSeq} on {@code SESSION_RESUME_REQUEST}; a
+         * request without the field is an older guest, and the host sends no catch-up at all rather
+         * than a frame that peer would count as invalid. That keeps the addition invisible to a
+         * build that predates it.
+         *
+         * <p><b>Not reliable one-shot.</b> The planner re-offers every unacknowledged fact on the
+         * next plan, so losing a batch costs a later resend rather than a fact. It does survive the
+         * drop edge: a batch written a frame before a socket died describes facts that are still
+         * true. The receiver appends with its ledger's dedupe-by-id, so a repeated batch applies
+         * nothing twice and is answered with the same ack.
+         */
+        LEDGER_CATCHUP
     }
 
     /**
@@ -699,6 +719,10 @@ public final class CoopMessages {
                   // Ally economy: another sample arrives in two seconds, and the panel it feeds
                   // already declares anything older than five seconds "no data".
                   ALLY_ECONOMY,
+                  // P4b: the catch-up planner re-offers every unacknowledged fact on the next plan,
+                  // and a repeated batch is a no-op in the receiver's ledger. It describes facts
+                  // that outlive the socket, not an event that happens once.
+                  LEDGER_CATCHUP,
                   PING, PONG, UDP_PROBE, PATH_PROBE -> false;
         };
     }
@@ -908,10 +932,34 @@ public final class CoopMessages {
      */
     public static Message sessionResumeRequest(String sessionId, long seq, long sentAtMillis,
                                                String playerId) {
+        return resumeRequestWithLedger(sessionId, seq, sentAtMillis, playerId, null);
+    }
+
+    /**
+     * P4b: the same request, naming the highest host-ledger sequence this guest holds. The extra
+     * field is the guest's advertisement that it speaks {@link Type#LEDGER_CATCHUP}: a host that
+     * sees it answers the accepted resume with the missed global facts, and a host that does not
+     * (or a guest that never sends this overload) is byte-compatible with the pre-P4b request, so
+     * no catch-up is offered to a peer that could not read one.
+     */
+    public static Message sessionResumeRequest(String sessionId, long seq, long sentAtMillis,
+                                               String playerId, long ledgerSeq) {
+        return resumeRequestWithLedger(sessionId, seq, sentAtMillis, playerId,
+                Long.valueOf(Math.max(0L, ledgerSeq)));
+    }
+
+    private static Message resumeRequestWithLedger(String sessionId, long seq, long sentAtMillis,
+                                                   String playerId, Long ledgerSeq) {
         String session = requireText(sessionId, "sessionId");
-        return new Message(Type.SESSION_RESUME_REQUEST, session, seq, sentAtMillis,
-                "{\"sessionId\":\"" + escapeJson(session) + "\","
-                        + "\"playerId\":\"" + escapeJson(requireText(playerId, "playerId")) + "\"}");
+        StringBuilder body = new StringBuilder(96);
+        body.append("{\"sessionId\":\"").append(escapeJson(session)).append("\",")
+                .append("\"playerId\":\"").append(escapeJson(requireText(playerId, "playerId")))
+                .append('"');
+        if (ledgerSeq != null) {
+            body.append(",\"ledgerSeq\":").append(ledgerSeq.longValue());
+        }
+        body.append('}');
+        return new Message(Type.SESSION_RESUME_REQUEST, session, seq, sentAtMillis, body.toString());
     }
 
     /** Host &rarr; guest: the resume was accepted; the full session-start rebroadcast follows it. */
@@ -956,6 +1004,45 @@ public final class CoopMessages {
     /** The reject text, or "" when the sender did not supply one. */
     public static String parseResumeRejectReason(Message message) {
         return optionalPayloadString(message, "reason", "");
+    }
+
+    /**
+     * P4b: the host-ledger sequence a resume request names, or {@code -1} when the field is absent.
+     * The sentinel is the capability test: a pre-P4b guest cannot name a position, so the host must
+     * not answer it with a {@link Type#LEDGER_CATCHUP} frame it would count as invalid.
+     */
+    public static long parseResumeLedgerSeq(Message message) {
+        return optionalPayloadLong(message, "ledgerSeq", -1L);
+    }
+
+    /**
+     * P4b: one batch of global facts the returning guest missed, in host order. The body is the
+     * delimited {@link coop.ledger.CoopFactWire#encode(java.util.List) batch encoding}, carried as
+     * one opaque string like every other nested body on this wire.
+     */
+    public static Message ledgerCatchUp(String sessionId, long seq, long sentAtMillis, String factsBody) {
+        return new Message(Type.LEDGER_CATCHUP, requireText(sessionId, "sessionId"), seq, sentAtMillis,
+                "{\"facts\":\"" + escapeJson(factsBody == null ? "" : factsBody) + "\"}");
+    }
+
+    /** The batch body carried by a {@link Type#LEDGER_CATCHUP} host-to-guest frame. */
+    public static String parseLedgerCatchUpFacts(Message message) {
+        return requiredPayloadString(message, "facts");
+    }
+
+    /**
+     * P4b: the guest's answer to a catch-up batch — the highest host sequence its ledger now holds.
+     * A duplicate batch is answered with the same value, which is what lets a resent batch stop at
+     * the host instead of being re-planned forever.
+     */
+    public static Message ledgerCatchUpAck(String sessionId, long seq, long sentAtMillis, long ackSeq) {
+        return new Message(Type.LEDGER_CATCHUP, requireText(sessionId, "sessionId"), seq, sentAtMillis,
+                "{\"ackSeq\":" + Math.max(0L, ackSeq) + "}");
+    }
+
+    /** The acknowledged sequence of a {@link Type#LEDGER_CATCHUP} guest-to-host frame. */
+    public static long parseLedgerCatchUpAckSeq(Message message) {
+        return optionalPayloadLong(message, "ackSeq", 0L);
     }
 
     public static Message lobbyHello(long seq, long sentAtMillis, CoopPlayerInfo playerInfo) {
