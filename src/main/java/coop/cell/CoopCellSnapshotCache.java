@@ -16,34 +16,88 @@ import java.util.Map;
  * behind the sync gate until the host answers. The host's next snapshot still wins: the cache is a
  * head start, never a source of truth.
  *
+ * <p>The store is payload-agnostic. Every entry is tagged with a {@link Kind} - market stock, an NPC
+ * set, a wreck set or a combat state - and carries either the assembled text of a market stock
+ * string or an opaque {@code byte[]} body. Kinds never see each other: two entries may share a cell
+ * and a part and still be different entries when their kinds differ. The original market calls
+ * ({@link #put}, {@link #get}, {@link #all}, {@link #has}) are the {@link Kind#MARKET_STOCK} view of
+ * the same store, so existing callers keep their semantics.
+ *
  * <p>Entries expire, because a market that has been ticking for hours must not be re-opened against a
- * stale shelf; and the store is bounded, because a long campaign visits many markets.
+ * stale shelf; and the store is bounded, because a long campaign visits many markets. The bound is
+ * shared across kinds - the whole cache is one budget, not one budget per kind.
  */
 public final class CoopCellSnapshotCache {
 
     /** How long a cached cell is worth adopting. */
     public static final long TTL_MILLIS = 10L * 60L * 1000L;
 
-    /** How many submarket states are kept; the oldest are evicted first. */
+    /** How many cell states are kept in total; the oldest are evicted first. */
     public static final int CAPACITY = 64;
 
+    /** What a cached cell state describes. */
+    public enum Kind {
+        /** One submarket's assembled stock, the P9 trade screen head start. */
+        MARKET_STOCK,
+        /** A set of NPC fleets present in a cell. */
+        NPC_SET,
+        /** A set of wrecks present in a cell. */
+        WRECK_SET,
+        /** A live-combat state of a cell. */
+        COMBAT_STATE
+    }
+
     /**
-     * One cached submarket.
+     * One cached cell state, whatever kind it is.
      *
-     * @param submarketId    which shop of the market
-     * @param stock          the assembled stock string exactly as the snapshot carried it
-     * @param submarketCount how many submarkets the host's open consisted of, for the sync gate
-     * @param atMillis       when it was applied here
+     * @param kind      what the payload describes
+     * @param cellKey   which cell (market id, system/location key, combat room)
+     * @param part      which part of the cell (submarket, chunk/set index, frame slot)
+     * @param text      the assembled market stock string, or empty for byte payloads
+     * @param bytes     the opaque payload, or null for text payloads; copied on write and read
+     * @param partCount how many parts the host's open consisted of, for the sync gate
+     * @param atMillis  when it was applied here
      */
-    public record Entry(String submarketId, String stock, int submarketCount, long atMillis) {
+    public record Entry(Kind kind, String cellKey, String part, String text, byte[] bytes,
+                        int partCount, long atMillis) {
         public Entry {
-            submarketId = submarketId == null ? "" : submarketId.trim();
-            stock = stock == null ? "" : stock;
+            kind = kind == null ? Kind.MARKET_STOCK : kind;
+            cellKey = cellKey == null ? "" : cellKey.trim();
+            part = part == null ? "" : part.trim();
+            text = text == null ? "" : text;
+            partCount = Math.max(1, partCount);
+            if (bytes != null) {
+                byte[] copy = new byte[bytes.length];
+                System.arraycopy(bytes, 0, copy, 0, bytes.length);
+                bytes = copy;
+            }
+        }
+
+        /** The opaque payload; a copy, so a caller cannot mutate the cached state. */
+        @Override
+        public byte[] bytes() {
+            return bytes == null ? null : bytes.clone();
+        }
+
+        /** The P9 name for the market side of a cell: the submarket id. */
+        public String submarketId() {
+            return part;
+        }
+
+        /** The P9 name for the market payload: the assembled stock string. */
+        public String stock() {
+            return text;
+        }
+
+        /** The P9 name for how many submarkets the host's open consisted of. */
+        public int submarketCount() {
+            return partCount;
         }
 
         /** Whether this entry may still be adopted at {@code nowMillis}. */
         public boolean usableAt(long nowMillis) {
-            return !stock.isEmpty() && nowMillis >= atMillis && nowMillis - atMillis <= TTL_MILLIS;
+            boolean hasPayload = bytes != null ? bytes.length > 0 : !text.isEmpty();
+            return hasPayload && nowMillis >= atMillis && nowMillis - atMillis <= TTL_MILLIS;
         }
     }
 
@@ -52,22 +106,47 @@ public final class CoopCellSnapshotCache {
     public CoopCellSnapshotCache() {
     }
 
-    private static String key(String marketId, String submarketId) {
-        return (marketId == null ? "" : marketId.trim()) + "|"
-                + (submarketId == null ? "" : submarketId.trim());
+    private static String normalize(String value) {
+        return value == null ? "" : value.trim();
     }
 
-    /** Remembers what a snapshot just applied. Ignores blank ids and blank stock. */
+    private static Kind kindOrMarket(Kind kind) {
+        return kind == null ? Kind.MARKET_STOCK : kind;
+    }
+
+    private static String key(Kind kind, String cellKey, String part) {
+        return kindOrMarket(kind).name() + "|" + cellKey + "|" + part;
+    }
+
+    /** Remembers what a market snapshot just applied. Ignores blank ids and blank stock. */
     public void put(String marketId, String submarketId, String stock, int submarketCount,
                     long nowMillis) {
-        String market = marketId == null ? "" : marketId.trim();
-        String sub = submarketId == null ? "" : submarketId.trim();
-        if (market.isEmpty() || sub.isEmpty() || stock == null || stock.isEmpty()) {
+        store(Kind.MARKET_STOCK, marketId, submarketId, stock, null, submarketCount, nowMillis);
+    }
+
+    /**
+     * Remembers an opaque payload for any cell kind. Ignores blank ids and null/empty payloads. A
+     * null kind is treated as {@link Kind#MARKET_STOCK}, the same default an {@link Entry} uses.
+     */
+    public void putBytes(Kind kind, String cellKey, String part, byte[] payload, int partCount,
+                         long nowMillis) {
+        store(kind, cellKey, part, null, payload, partCount, nowMillis);
+    }
+
+    private void store(Kind kind, String cellKey, String part, String text, byte[] payload,
+                       int partCount, long nowMillis) {
+        String cell = normalize(cellKey);
+        String slot = normalize(part);
+        String value = text == null ? "" : text;
+        boolean hasText = !value.isEmpty();
+        boolean hasBytes = payload != null && payload.length > 0;
+        if (cell.isEmpty() || slot.isEmpty() || (!hasText && !hasBytes)) {
             return;
         }
-        String key = key(market, sub);
+        Kind k = kindOrMarket(kind);
+        String key = key(k, cell, slot);
         entries.remove(key);
-        entries.put(key, new Entry(sub, stock, Math.max(1, submarketCount), nowMillis));
+        entries.put(key, new Entry(k, cell, slot, value, payload, partCount, nowMillis));
         while (entries.size() > CAPACITY) {
             Iterator<String> oldest = entries.keySet().iterator();
             if (!oldest.hasNext()) {
@@ -78,32 +157,59 @@ public final class CoopCellSnapshotCache {
         }
     }
 
-    /** The cached state of one submarket, or null when absent, expired or blank. */
+    /** The cached market stock of one submarket, or null when absent, expired or blank. */
     public Entry get(String marketId, String submarketId, long nowMillis) {
-        Entry entry = entries.get(key(marketId, submarketId));
+        Entry entry = getEntry(Kind.MARKET_STOCK, marketId, submarketId, nowMillis);
+        return entry == null || entry.text.isEmpty() ? null : entry;
+    }
+
+    /** The cached opaque payload of one part of a cell, or null when absent, expired or empty. */
+    public byte[] getBytes(Kind kind, String cellKey, String part, long nowMillis) {
+        Entry entry = getEntry(kind, cellKey, part, nowMillis);
+        if (entry == null || entry.bytes == null || entry.bytes.length == 0) {
+            return null;
+        }
+        return entry.bytes();
+    }
+
+    private Entry getEntry(Kind kind, String cellKey, String part, long nowMillis) {
+        String key = key(kind, normalize(cellKey), normalize(part));
+        Entry entry = entries.get(key);
         if (entry == null) {
             return null;
         }
         if (!entry.usableAt(nowMillis)) {
-            entries.remove(key(marketId, submarketId));
+            entries.remove(key);
             return null;
         }
         return entry;
     }
 
-    /** Every fresh submarket of one market, in insertion order. */
+    /** Every fresh market submarket of one market, in insertion order. */
     public List<Entry> all(String marketId, long nowMillis) {
-        String market = marketId == null ? "" : marketId.trim();
+        List<Entry> shops = new ArrayList<>();
+        for (Entry entry : all(Kind.MARKET_STOCK, marketId, nowMillis)) {
+            if (!entry.text.isEmpty()) {
+                shops.add(entry);
+            }
+        }
+        return shops;
+    }
+
+    /** Every fresh part of one kind of cell, in insertion order. */
+    public List<Entry> all(Kind kind, String cellKey, long nowMillis) {
+        Kind k = kindOrMarket(kind);
+        String prefix = k.name() + "|" + normalize(cellKey) + "|";
         List<Entry> fresh = new ArrayList<>();
-        for (Map.Entry<String, Entry> entry : List.copyOf(entries.entrySet())) {
-            if (!entry.getKey().startsWith(market + "|")) {
+        for (Map.Entry<String, Entry> stored : List.copyOf(entries.entrySet())) {
+            if (!stored.getKey().startsWith(prefix)) {
                 continue;
             }
-            if (!entry.getValue().usableAt(nowMillis)) {
-                entries.remove(entry.getKey());
+            if (!stored.getValue().usableAt(nowMillis)) {
+                entries.remove(stored.getKey());
                 continue;
             }
-            fresh.add(entry.getValue());
+            fresh.add(stored.getValue());
         }
         return fresh;
     }
@@ -111,6 +217,29 @@ public final class CoopCellSnapshotCache {
     /** Whether anything fresh is cached for this market - the check the gate does first. */
     public boolean has(String marketId, long nowMillis) {
         return !all(marketId, nowMillis).isEmpty();
+    }
+
+    /** Whether anything fresh of this kind is cached for the cell. */
+    public boolean has(Kind kind, String cellKey, long nowMillis) {
+        return !all(kind, cellKey, nowMillis).isEmpty();
+    }
+
+    /**
+     * Drops every entry that can no longer be adopted at {@code nowMillis}. Eager cleanup for a
+     * moment the caller knows is worth paying for - reads still expire lazily on their own.
+     *
+     * @return how many entries were dropped
+     */
+    public int prune(long nowMillis) {
+        int removed = 0;
+        Iterator<Map.Entry<String, Entry>> iterator = entries.entrySet().iterator();
+        while (iterator.hasNext()) {
+            if (!iterator.next().getValue().usableAt(nowMillis)) {
+                iterator.remove();
+                removed++;
+            }
+        }
+        return removed;
     }
 
     public int size() {
