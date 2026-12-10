@@ -555,6 +555,43 @@ class CoopNetPumpTest {
         assertEquals(List.of(true, true), timeLock.inputBlockerStates);
     }
 
+    /**
+     * R13 live test 0.6.11: the host pressed pause while a menu was open and the picture juddered -
+     * vanilla pauses the local campaign for its screens and the pump was fighting it. The local pause
+     * now stands, which makes one thing essential: the wire must carry the SHARED pause, not the
+     * local one, or a menu on the host freezes a partner who is not in his system.
+     */
+    @Test
+    void theWireCarriesTheSharedPauseNotTheLocalScreenPause() {
+        com.fs.starfarer.api.campaign.CampaignClockAPI clock =
+                (com.fs.starfarer.api.campaign.CampaignClockAPI) java.lang.reflect.Proxy.newProxyInstance(
+                        com.fs.starfarer.api.campaign.CampaignClockAPI.class.getClassLoader(),
+                        new Class<?>[]{com.fs.starfarer.api.campaign.CampaignClockAPI.class},
+                        (proxy, method, args) -> switch (method.getName()) {
+                            case "getTimestamp" -> 222333444L;
+                            case "getDay" -> 17;
+                            default -> null;
+                        });
+        com.fs.starfarer.api.campaign.SectorAPI pausedSector =
+                (com.fs.starfarer.api.campaign.SectorAPI) java.lang.reflect.Proxy.newProxyInstance(
+                        com.fs.starfarer.api.campaign.SectorAPI.class.getClassLoader(),
+                        new Class<?>[]{com.fs.starfarer.api.campaign.SectorAPI.class},
+                        (proxy, method, args) -> switch (method.getName()) {
+                            case "isPaused" -> true;
+                            case "getClock" -> clock;
+                            default -> null;
+                        });
+        Global.setSector(pausedSector);
+
+        coop.time.CoopTimeLock lock = new coop.time.CoopTimeLock();
+
+        assertTrue(lock.capture(1L, "host", null).paused(),
+                "no override: the clock is read as before");
+        assertFalse(lock.capture(1L, "host", false).paused(),
+                "a local screen pause must not travel as the shared pause");
+        assertTrue(lock.capture(1L, "host", true).paused());
+    }
+
     @Test
     void aBlockingScreenOpensAndClosesWithoutSendingAPauseIntent() {
         RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
@@ -7313,6 +7350,13 @@ class CoopNetPumpTest {
 
         @Override
         public CoopTimeLock.TimeSnapshot capture(long sentAtMillis, String pausedBy) {
+            return capture(sentAtMillis, pausedBy, null);
+        }
+
+        /** The pump captures through this one now; the fake keeps its scripted snapshot. */
+        @Override
+        public CoopTimeLock.TimeSnapshot capture(long sentAtMillis, String pausedBy,
+                                                 Boolean sharedPaused) {
             capturedPauseHolders.add(pausedBy);
             return new CoopTimeLock.TimeSnapshot(
                     snapshot.paused(),

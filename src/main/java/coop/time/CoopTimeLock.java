@@ -51,6 +51,20 @@ public class CoopTimeLock {
      *                 {@code guest screen}, {@code combat}), or {@code ""}/null for nobody
      */
     public TimeSnapshot capture(long sentAtMillis, String pausedBy) {
+        return capture(sentAtMillis, pausedBy, null);
+    }
+
+    /**
+     * The same capture, with the shared pause supplied instead of read from the local clock.
+     *
+     * <p>The local clock is not the shared one: a menu, an interaction dialog or a core tab pauses
+     * <em>this</em> world (vanilla does, and the engine needs it), while the partner is not to be
+     * frozen for it. Reading {@code sector.isPaused()} here would send that private pause over the
+     * wire as if it were the shared one.
+     *
+     * @param sharedPaused the shared state ({@code effectivePaused()}), or null to read the clock
+     */
+    public TimeSnapshot capture(long sentAtMillis, String pausedBy, Boolean sharedPaused) {
         SectorAPI sector = requireSector();
         CampaignClockAPI clock = sector.getClock();
         // Phase 7b: during a session fast-forward runs in vanilla's toggle mode, so this bit is the
@@ -58,7 +72,7 @@ public class CoopTimeLock {
         // mirrors. CampaignUIAPI.isFastForward() is the public getter for that exact field.
         boolean fastForward = hostFastForward(sector);
         return new TimeSnapshot(
-                sector.isPaused(),
+                sharedPaused != null ? sharedPaused : sector.isPaused(),
                 fastForward,
                 clock.getTimestamp(),
                 clock.getDay(),

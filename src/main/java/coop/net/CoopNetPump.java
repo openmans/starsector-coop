@@ -8862,7 +8862,15 @@ public class CoopNetPump implements EveryFrameScript {
             // whatever the option says; the value is kept so a stored option file still round-trips.
             pauseCoordinator.setLiveWorldInCombat(
                     optionsPolicy.appliedBool(coop.config.CoopOptionsRegistry.LIVE_WORLD_IN_COMBAT));
-            boolean effective = pauseCoordinator.effectivePaused();
+            // R13: a screen is not a pause FOR THE PARTNER. It is still a pause for this world, and
+            // the engine needs it to stay one: vanilla pauses the campaign for its own screens (menu,
+            // interaction dialog, core tabs) and re-asserts that state, so forcing setPaused(false)
+            // under an open screen makes the two loop and the picture judder (live test: "я ставлю
+            // паузу ... и всё начинает подёргиваться"). The local clock is therefore the OR of the
+            // shared intents and this client's own screen pause, while only the shared part travels.
+            boolean localScreenPause = screenOrDialogOpen(sector)
+                    || pauseCoordinator.localClusterPauseLatch();
+            boolean effective = pauseCoordinator.effectivePaused() || localScreenPause;
             if (observed != effective) {
                 sector.setPaused(effective);
             }
@@ -9906,10 +9914,18 @@ public class CoopNetPump implements EveryFrameScript {
             // engine is stopped - exactly what "пауза не общая, если мы в разных пространствах"
             // means. An unscoped token (older peer) applies everywhere, as before.
             CoopTimeLock.TimeSnapshot appliedSnapshot = latestTimeSnapshot;
-            if (latestTimeSnapshot.paused()
-                    && !coop.time.CoopPauseWire.appliesHere(latestTimeSnapshot.pausedBy(),
-                            localPauseClusterKey(clockMillis.getAsLong()))) {
-                appliedSnapshot = new CoopTimeLock.TimeSnapshot(false,
+            // R13: this client's own screen and its own pause press stop THIS world even when the
+            // host's pause belongs to another cluster - and vanilla's screens have to keep pausing
+            // it locally, or the engine's own pause/repopulate cycle fights setPaused(false) and the
+            // picture judders.
+            boolean localHold = screenOrDialogOpen(Global.getSector())
+                    || pauseCoordinator.localClusterPauseLatch();
+            boolean hostApplies = latestTimeSnapshot.paused()
+                    && coop.time.CoopPauseWire.appliesHere(latestTimeSnapshot.pausedBy(),
+                            localPauseClusterKey(clockMillis.getAsLong()));
+            boolean pausedForMe = hostApplies || localHold;
+            if (latestTimeSnapshot.paused() != pausedForMe) {
+                appliedSnapshot = new CoopTimeLock.TimeSnapshot(pausedForMe,
                         latestTimeSnapshot.fastForward(),
                         latestTimeSnapshot.timestampMillis(),
                         latestTimeSnapshot.campaignDay(),
@@ -10007,7 +10023,8 @@ public class CoopNetPump implements EveryFrameScript {
         }
 
         try {
-            CoopTimeLock.TimeSnapshot snapshot = timeLock.capture(now, hostPauseHolder());
+            CoopTimeLock.TimeSnapshot snapshot = timeLock.capture(now, hostPauseHolder(),
+                    pauseCoordinator.effectivePaused());
             CoopMessages.Message message = CoopMessages.timeSnapshot(
                     sessionState.sessionId(),
                     service.nextSeq(),
