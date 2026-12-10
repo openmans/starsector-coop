@@ -9423,6 +9423,14 @@ public class CoopNetPump implements EveryFrameScript {
                 applied = !gated && pauseCoordinator.applyClusterPauseIntent(
                         message.senderId(), paused, intentSeq, clusterKey, explicit);
             }
+        } else if (source == CoopMessages.PauseSource.KEY && !paused) {
+            // R13 live requirement 0.1.D in the unscoped branch too: a press while the world is
+            // paused is a release of whatever holds it, including the host's own intent and the
+            // other guest's. A peer that could not compute a cluster key sends no key at all, and
+            // it still must be able to un-stick the partner - otherwise "снять может любой" is true
+            // only for players who happen to be in a named place.
+            pauseCoordinator.forceReleaseAllPauses();
+            applied = true;
         } else {
             applied = source == CoopMessages.PauseSource.SCREEN
                     ? pauseCoordinator.applyGuestScreenPauseIntent(

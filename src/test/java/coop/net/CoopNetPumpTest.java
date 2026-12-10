@@ -619,6 +619,33 @@ class CoopNetPumpTest {
         assertFalse(sector.paused);
     }
 
+    /**
+     * R13 live requirement 0.1.D, the branch a peer without a cluster key takes: a key press while the
+     * world is paused releases every hold, whatever stamped the pause. Without this, "снять может
+     * любой" only worked for players standing in a named place.
+     */
+    @Test
+    void anUnscopedGuestKeyPressLiftsEveryHoldIncludingTheScreenOne() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        RecordingSector sector = new RecordingSector(false);
+        Global.setSector(sector.proxy());
+        service.inbound.add(CoopMessages.pauseIntent(
+                "session-a", 8L, 1200L, CoopMessages.PauseSource.SCREEN, true, 1L));
+        CoopNetPump pump = pumpWithTimeLock(service, session, () -> 1300L, new RecordingTimeLock(
+                new CoopTimeLock.TimeSnapshot(false, false, 222333444L, 17L, 1000L, "")));
+        pump.advance(0f);
+        assertTrue(sector.paused, "the guest's screen pause is holding the world");
+
+        // No cluster key at all: the frame an older peer, or a client that could not compute one,
+        // sends when the player presses pause while already paused.
+        service.inbound.add(CoopMessages.pauseIntent(
+                "session-a", 9L, 1400L, CoopMessages.PauseSource.KEY, false, 2L));
+        pump.advance(0f);
+
+        assertFalse(sector.paused, "an unscoped release must lift the hold");
+    }
+
     @Test
     void hostHoldsCampaignPausedUntilGameplaySessionIsActive() {
         RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);

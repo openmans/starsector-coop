@@ -607,6 +607,61 @@ class CoopSharedPauseCoordinatorTest {
      * R13, second live run: the host pressed pause in hyperspace and the guest, sitting in a system,
      * froze with him. The press is scoped to the cluster it was cast in.
      */
+    /**
+     * R13 live requirement 0.1.D, "паузу должен снять любой, принудительно": a press by either player
+     * while the world is already paused lifts every hold, including the other side's. Nothing about
+     * this path had a test.
+     */
+    @Test
+    void aReleaseLiftsEveryHoldIncludingTheOtherSides() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.setAllowGuestPause(true);
+        coordinator.setLocalClusterKey("core:jangala");
+        coordinator.setHostPauseIntent(true, "core:jangala");
+        coordinator.applyGuestKeyPauseIntent("guest-a", true, 1L);
+        coordinator.applyGuestScreenPauseIntent("guest-a", true, 2L);
+        coordinator.applyClusterPauseIntent("guest-a", true, 3L, "core:jangala");
+        assertTrue(coordinator.effectivePaused(), "all holds are on");
+
+        coordinator.forceReleaseAllPauses();
+
+        assertFalse(coordinator.effectivePaused(), "a release wins over every hold");
+        assertFalse(coordinator.hostPauseIntent());
+        assertEquals(null, coordinator.hostPauseClusterKey(), "the stamp goes with the intent");
+        assertFalse(coordinator.guestKeyPauseIntent());
+        assertFalse(coordinator.guestScreenPauseIntent());
+    }
+
+    @Test
+    void theHostsPressWhilePausedIsAReleaseNotASecondPause() {
+        // The player cannot press "pause" again to mean pause: with the world already stopped, his
+        // press is the only gesture that can un-stick a partner's hold.
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.setAllowGuestPause(true);
+        coordinator.applyGuestKeyPauseIntent("guest-a", true, 1L);
+        coordinator.setObservedPaused(true);
+
+        coordinator.onHostPauseKey();
+
+        assertFalse(coordinator.effectivePaused(), "his press lifted the guest's hold");
+        assertFalse(coordinator.hostPauseIntent(), "and did not add a pause of his own");
+    }
+
+    @Test
+    void aFrameFromBeforeTheReleaseCannotResurrectIt() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.setAllowGuestPause(true);
+        coordinator.applyGuestKeyPauseIntent("guest-a", true, 5L);
+        coordinator.forceReleaseAllPauses();
+
+        assertFalse(coordinator.applyGuestKeyPauseIntent("guest-a", true, 5L),
+                "the same seq is refused after the release");
+        assertFalse(coordinator.effectivePaused(), "so the old frame cannot bring the pause back");
+        assertTrue(coordinator.applyGuestKeyPauseIntent("guest-a", true, 6L),
+                "a genuinely new press is still accepted");
+        assertTrue(coordinator.effectivePaused());
+    }
+
     @Test
     void theHostsPressOnlyHoldsInTheClusterHePressedIn() {
         CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
