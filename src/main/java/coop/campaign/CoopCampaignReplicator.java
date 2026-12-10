@@ -796,6 +796,9 @@ public final class CoopCampaignReplicator
             releaseMarketSyncGate("session teardown");
             marketSyncGate.clear();
         }
+        // P9: a new session may be a different campaign; a cell snapshot from the previous one is not
+        // a head start, it is a lie about this world.
+        cellSnapshots.clear();
         worldLedger.clear();
         // Salvage-watcher baseline too: leaving it populated meant that on reconnect in the same
         // system, every entity consumed last session looked "newly missing" and was re-reported as a
@@ -1412,6 +1415,9 @@ public final class CoopCampaignReplicator
 
     // ---- Phase 20 M6: market open-snapshot gate ------------------------------------------------
 
+    /** P9: the last canonical stock per market, so a re-dock opens from it instead of waiting. */
+    private final coop.cell.CoopCellSnapshotCache cellSnapshots = new coop.cell.CoopCellSnapshotCache();
+
     private final CoopMarketSyncGate marketSyncGate = new CoopMarketSyncGate();
 
     /** Test/bridge seam: the pure gate state behind {@link #tickMarketSyncGate()}. */
@@ -1444,6 +1450,12 @@ public final class CoopCampaignReplicator
         }
         try {
             long nowMillis = now();
+            // P9: a cell we visited recently already has canonical stock here. Adopt it first: the
+            // player who just docked does not wait for a round trip to see a shelf we already know.
+            if (adoptCachedCellState(marketSyncGate.pendingMarketId(), nowMillis)) {
+                releaseMarketSyncGate("adopted from the local cell snapshot");
+                return;
+            }
             if (marketSyncGate.pollTimedOut(nowMillis)) {
                 CoopLog.warn(CoopCampaignReplicator.class,
                         "Coop market sync gate timed out after " + CoopMarketSyncGate.TIMEOUT_MILLIS
@@ -1474,6 +1486,41 @@ public final class CoopCampaignReplicator
             releaseMarketSyncGate("gate failure");
             marketSyncGate.clear();
         }
+    }
+
+    /**
+     * P9: apply the cached canonical stock of the pending market, if this client has it and it is
+     * still fresh. Returns true when the gate's whole submarket set was satisfied from the cache.
+     */
+    private boolean adoptCachedCellState(String marketId, long nowMillis) {
+        if (marketId == null || marketId.isBlank() || !cellSnapshots.has(marketId, nowMillis)) {
+            return false;
+        }
+        java.util.List<coop.cell.CoopCellSnapshotCache.Entry> cached =
+                cellSnapshots.all(marketId, nowMillis);
+        boolean satisfied = false;
+        for (coop.cell.CoopCellSnapshotCache.Entry entry : cached) {
+            try {
+                java.util.List<CoopMarketSync.StockItem> items =
+                        CoopMarketSync.decodeStock(entry.stock());
+                marketSync.applySnapshot(marketId, entry.submarketId(), items);
+                applySnapshotToEngine(marketId, entry.submarketId(), items);
+                satisfied = marketSyncGate.onResolved(marketId, entry.submarketId(),
+                        entry.submarketCount()) || satisfied;
+            } catch (RuntimeException | LinkageError ex) {
+                CoopLog.warn(CoopCampaignReplicator.class,
+                        "Coop could not adopt the cached cell state of " + marketId
+                                + "/" + entry.submarketId(), ex);
+                return false;
+            }
+        }
+        if (satisfied) {
+            CoopLog.info(CoopCampaignReplicator.class, "Coop adopted the cached cell state of "
+                    + marketId + " (" + cached.size() + " submarket(s), "
+                    + (nowMillis - cached.get(0).atMillis()) + " ms old); the host's next snapshot"
+                    + " still overwrites it");
+        }
+        return satisfied;
     }
 
     /** Re-enable whatever the gate disabled. Total: a missing dialog just means nothing to restore. */
@@ -3251,6 +3298,9 @@ public final class CoopCampaignReplicator
         if (!applied) {
             return;
         }
+        // P9: keep the canonical stock of this cell. A re-dock inside the TTL opens from here instead
+        // of sitting behind the sync gate until the host answers.
+        cellSnapshots.put(marketId, submarketId, assembledStock, submarketCount, now());
         CoopLog.info(CoopCampaignReplicator.class, "Coop applied MARKET_SNAPSHOT market=" + marketId
                 + hostSuffix(marketId, wireMarketId)
                 + " submarket=" + submarketId + " of " + submarketCount + " items=" + items.size());

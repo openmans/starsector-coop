@@ -8898,6 +8898,63 @@ public class CoopNetPump implements EveryFrameScript {
         }
     }
 
+    // ---- P3: cell ownership ---------------------------------------------------------------
+
+    /** P3: who may write the cell this player is in, with one log line per transition. */
+    private final coop.cell.CoopCellLeaseLifecycle cellLeases = new coop.cell.CoopCellLeaseLifecycle();
+    private String leasedCellKey = "";
+    private String lastLeaseOutcome = "";
+    private long lastCellLeaseTickMillis;
+
+    /**
+     * P3: keep this player's cell lease current.
+     *
+     * <p>Once a second: leave the cell we were in (if we moved), take or renew the one we are in, and
+     * drop leases whose owner went silent. The log line per transition is the acceptance evidence the
+     * roadmap asks for - "one adopt and no merge attempts; we parted, we left".
+     */
+    private void tickCellLeases(long nowMillis) {
+        if (nowMillis - lastCellLeaseTickMillis < 1_000L) {
+            return;
+        }
+        lastCellLeaseTickMillis = nowMillis;
+        try {
+            String cell = localPauseClusterKey(nowMillis);
+            String me = sessionState.localPlayerId();
+            if (me == null || me.isBlank()) {
+                return;
+            }
+            if (!leasedCellKey.isEmpty() && !leasedCellKey.equals(cell)) {
+                cellLeases.leave(leasedCellKey, me, nowMillis);
+                CoopLog.info(CoopNetPump.class, "Coop cell lease: left cell=" + leasedCellKey);
+                leasedCellKey = "";
+                lastLeaseOutcome = "";
+            }
+            if (cell.isEmpty()) {
+                return;
+            }
+            coop.cell.CoopWriterRank rank = service.role() == CoopConnectionRole.HOST
+                    ? coop.cell.CoopWriterRank.HOST : coop.cell.CoopWriterRank.GUEST;
+            coop.cell.CoopCellLeaseLifecycle.Enter outcome = cellLeases.enter(cell, me, rank, nowMillis);
+            leasedCellKey = cell;
+            String key = outcome.name() + "@" + cell;
+            if (!key.equals(lastLeaseOutcome)) {
+                lastLeaseOutcome = key;
+                if (outcome == coop.cell.CoopCellLeaseLifecycle.Enter.ADOPTED) {
+                    CoopLog.info(CoopNetPump.class, "Coop cell lease: adopted cell=" + cell
+                            + " rank=" + rank);
+                } else if (outcome == coop.cell.CoopCellLeaseLifecycle.Enter.HELD_BY_OTHER) {
+                    CoopLog.info(CoopNetPump.class, "Coop cell lease: cell=" + cell
+                            + " is held by " + cellLeases.ownerOf(cell, nowMillis)
+                            + "; adopting their state instead of writing");
+                }
+            }
+            cellLeases.sweep(nowMillis);
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop cell lease tick failed", ex);
+        }
+    }
+
     // ---- R13: the cluster a pause belongs to -------------------------------------------------------
 
     /**
@@ -12765,6 +12822,7 @@ public class CoopNetPump implements EveryFrameScript {
             long now = clockMillis.getAsLong();
             guardAgainstAnEmptyDialog(now);
             sweepIncoherentBattles(sector, now);
+            tickCellLeases(now);
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopNetPump.class, "Failed to sync coop interaction gate", ex);
         }
