@@ -46,6 +46,12 @@ param(
     # not a release.
     [switch] $SkipCommitCheck,
 
+    # Experimental channel: mod_info.json carries a suffixed version (for example 0.7.0-exp.1) while
+    # coop.version keeps the stable number it advertises over the network. Skips the "must agree"
+    # check on purpose - a pre-release is not, and must never become, the version Version Checker
+    # offers to stable players.
+    [switch] $Experimental,
+
     # Passed through to scripts\build.ps1.
     [string] $BaseInstallRoot
 )
@@ -210,7 +216,7 @@ foreach ($required in @($modInfoPath, $buildGradlePath, $versionFilePath)) {
 $modInfoVersion = Get-CoopModInfoVersion -Path $modInfoPath
 Assert-CoopGradleReadsModInfoVersion -Path $buildGradlePath
 $versionFileVersion = Get-CoopVersionFileVersion -Path $versionFilePath
-if ($modInfoVersion -cne $versionFileVersion) {
+if ($modInfoVersion -cne $versionFileVersion -and -not $Experimental) {
     throw ("Version mismatch: mod_info.json says '$modInfoVersion', coop.version's modVersion says" +
         " '$versionFileVersion'. That file is what Version Checker reads over the network, so a" +
         " release that disagrees with it is never offered to players as an update. Bump" +
