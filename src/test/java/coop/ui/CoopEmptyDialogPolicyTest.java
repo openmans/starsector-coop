@@ -14,20 +14,33 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class CoopEmptyDialogPolicyTest {
 
     @Test
-    void aDialogThatHasOptionsIsNeverClosed() {
-        assertFalse(CoopEmptyDialogPolicy.shouldClose(true, false, 60_000L));
+    void aDialogThatHasOptionsIsNeverReported() {
+        assertFalse(CoopEmptyDialogPolicy.shouldReport(true, false, 60_000L));
     }
 
     @Test
-    void anOutstandingMarketSnapshotIsAWaitNotASoftlock() {
-        assertFalse(CoopEmptyDialogPolicy.shouldClose(false, true, 60_000L),
+    void anOutstandingMarketSnapshotIsAWaitNotAProblem() {
+        assertFalse(CoopEmptyDialogPolicy.shouldReport(false, true, 60_000L),
                 "the gate's own budget is 5 s; closing inside it loses the market");
     }
 
     @Test
-    void aGenuinelyEmptyDialogIsClosedAfterTheGrace() {
-        assertTrue(CoopEmptyDialogPolicy.shouldClose(false, false, CoopEmptyDialogPolicy.GRACE_MILLIS));
-        assertTrue(CoopEmptyDialogPolicy.shouldClose(false, false, 60_000L));
+    void aGenuinelyEmptyDialogIsReportedAfterTheGrace() {
+        assertTrue(CoopEmptyDialogPolicy.shouldReport(false, false, CoopEmptyDialogPolicy.GRACE_MILLIS));
+        assertTrue(CoopEmptyDialogPolicy.shouldReport(false, false, 60_000L));
+    }
+
+    @Test
+    void thePolicyOnlyReportsNeverCloses() {
+        // No "shouldClose" exists on CoopEmptyDialogPolicy any more: a dialog the player opened is
+        // the player's to close (live 0.7.0-exp.5, second player's trade window).
+        boolean hasClose = false;
+        for (java.lang.reflect.Method m : CoopEmptyDialogPolicy.class.getDeclaredMethods()) {
+            if (m.getName().equals("shouldClose")) {
+                hasClose = true;
+            }
+        }
+        assertFalse(hasClose, "the pump must not be able to dismiss a dialog without options");
     }
 
     @Test
@@ -37,8 +50,8 @@ class CoopEmptyDialogPolicyTest {
     }
 
     @Test
-    void justUnderTheGraceNothingHappens() {
-        assertFalse(CoopEmptyDialogPolicy.shouldClose(false, false,
+    void justUnderTheGraceNothingIsReported() {
+        assertFalse(CoopEmptyDialogPolicy.shouldReport(false, false,
                 CoopEmptyDialogPolicy.GRACE_MILLIS - 1));
     }
 }

@@ -13409,7 +13409,7 @@ public class CoopNetPump implements EveryFrameScript {
                 emptyDialogIdentity = identity;
                 return;
             }
-            if (!coop.ui.CoopEmptyDialogPolicy.shouldClose(false,
+            if (!coop.ui.CoopEmptyDialogPolicy.shouldReport(false,
                     campaignReplicator.marketSyncGate().pendingMarketId() != null,
                     nowMillis - emptyDialogSinceMillis)) {
                 return;
@@ -13421,17 +13421,13 @@ public class CoopNetPump implements EveryFrameScript {
                     target = t.getName().trim();
                 }
             } catch (RuntimeException ignored) {
-                // A dying dialog can refuse every read; the dismissal below is what matters.
+                // A dying dialog can refuse every read; the log line is what matters.
             }
-            CoopLog.warn(CoopNetPump.class, "Coop closed an interaction dialog with no options"
-                    + " target=\"" + target + "\" after " + EMPTY_DIALOG_GRACE_MILLIS + " ms");
-            coop.ui.CoopFeed.post(coop.ui.CoopUiLang.tr(
-                    "The window had no actions - closed it. Reopen if it happens again.",
-                    "Окно было без действий — закрыл. Если повторится, открой заново."),
-                    null, coop.ui.CoopFeed.Severity.IMPORTANT);
+            CoopLog.warn(CoopNetPump.class, "Coop interaction dialog has no options after "
+                    + (nowMillis - emptyDialogSinceMillis) + " ms target=\"" + target
+                    + "\" - leaving it open for the player");
             emptyDialogSinceMillis = 0L;
             emptyDialogIdentity = 0;
-            dialog.dismissAsCancel();
         } catch (RuntimeException | LinkageError ex) {
             emptyDialogSinceMillis = 0L;
             emptyDialogIdentity = 0;

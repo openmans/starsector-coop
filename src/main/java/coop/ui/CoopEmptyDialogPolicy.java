@@ -1,7 +1,7 @@
 package coop.ui;
 
 /**
- * Whether a dialog with an empty option panel is a softlock or a normal wait.
+ * How long a dialog with an empty option panel may stand before it is worth a log line.
  *
  * <p>Live test (0.6.9): the guest docked while the host was in hyperspace, and the client closed its
  * own trade window a second and a half later with "окно было без действий". The window was not stuck -
@@ -14,7 +14,7 @@ package coop.ui;
 public final class CoopEmptyDialogPolicy {
 
     /**
-     * How long a dialog may sit with no options before the guard closes it. Must be longer than the
+     * How long a dialog may sit with no options before the guard reports it. Must be longer than the
      * market gate's budget ({@code CoopMarketSyncGate.TIMEOUT_MILLIS} = 5000), or the guard fires
      * inside a normal wait.
      */
@@ -24,12 +24,24 @@ public final class CoopEmptyDialogPolicy {
     }
 
     /**
-     * @param hasOptions        the panel has at least one option (nothing to decide)
+     * Whether a dialog that is sitting with an empty option panel should be logged (and nothing else).
+     *
+     * <p>Live test 0.7.0-exp.5: the second player opened a trade window while the first was trading,
+     * and the client closed it with "Окно было без действий — закрыл". The window was the player's
+     * own, opened on purpose; the client has no business dismissing it. The guard that did that was
+     * a leftover from the 0.6.3 claim lock (a claim used to block the dialog and leave it empty) -
+     * the claim is informational now, and every case the guard has ever fired on has been a normal
+     * wait or a screen the player was about to use.
+     *
+     * <p>So the timer only writes a line to the log. Closing stays with the player (ESC) and with
+     * vanilla.
+     *
+     * @param hasOptions        the panel has at least one option (nothing to report)
      * @param gatePending       a market snapshot is outstanding for the open dialog
      * @param emptyForMillis    how long this dialog has been empty, in the same clock as the caller
-     * @return true when the dialog is genuinely stuck and must be dismissed
+     * @return true when the caller should log the empty dialog once
      */
-    public static boolean shouldClose(boolean hasOptions, boolean gatePending, long emptyForMillis) {
+    public static boolean shouldReport(boolean hasOptions, boolean gatePending, long emptyForMillis) {
         if (hasOptions || gatePending) {
             return false;
         }
