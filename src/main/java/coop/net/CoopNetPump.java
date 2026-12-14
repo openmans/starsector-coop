@@ -13389,7 +13389,17 @@ public class CoopNetPump implements EveryFrameScript {
             SectorAPI sector = Global.getSector();
             CampaignUIAPI ui = sector == null ? null : sector.getCampaignUI();
             InteractionDialogAPI dialog = ui == null ? null : ui.getCurrentInteractionDialog();
-            if (dialog == null || dialog.getOptionPanel() == null || hasAnyOption(dialog)) {
+            // A vanilla core UI tab (Trade/Fleet/Refit/...) sits on top of the dock dialog and
+            // OpenCoreTab.execute calls clearOptions() before showing it; the panel is only
+            // repopulated when the tab closes (coreUIDismissed -> FireAll PopulateOptions). While
+            // a core tab is open the dock dialog is still getCurrentInteractionDialog() with an
+            // empty panel, which is normal -- live 0.7.0-exp.5/exp.6: the guard called the guest's
+            // open trade screen an empty dialog and in exp.5 dismissed it (taking the trade screen
+            // with it). The player's actual screen is the core tab, so there is nothing broken here.
+            Object coreTab = ui == null ? null : ui.getCurrentCoreTab();
+            boolean coreTabOpen = coreTab != null;
+            if (dialog == null || dialog.getOptionPanel() == null || hasAnyOption(dialog)
+                    || coreTabOpen) {
                 emptyDialogSinceMillis = 0L;
                 emptyDialogIdentity = 0;
                 return;
@@ -13410,7 +13420,7 @@ public class CoopNetPump implements EveryFrameScript {
                 return;
             }
             if (!coop.ui.CoopEmptyDialogPolicy.shouldReport(false,
-                    campaignReplicator.marketSyncGate().pendingMarketId() != null,
+                    campaignReplicator.marketSyncGate().pendingMarketId() != null, coreTabOpen,
                     nowMillis - emptyDialogSinceMillis)) {
                 return;
             }
@@ -13423,9 +13433,42 @@ public class CoopNetPump implements EveryFrameScript {
             } catch (RuntimeException ignored) {
                 // A dying dialog can refuse every read; the log line is what matters.
             }
+            // Diagnostics for the next live report: say exactly whether the option panel map is
+            // empty (missing options, a vanilla/rule-population failure) or whether the trade option
+            // ids are merely present-but-disabled (the market sync gate), and what the gate and core
+            // UI state were at that moment.
+            boolean panelHasOptions = false;
+            int savedOptionCount = 0;
+            java.util.List<String> presentTrade = new java.util.ArrayList<>();
+            java.util.List<String> missingTrade = new java.util.ArrayList<>();
+            try {
+                com.fs.starfarer.api.campaign.OptionPanelAPI panel = dialog.getOptionPanel();
+                panelHasOptions = panel.hasOptions();
+                java.util.List<?> saved = panel.getSavedOptionList();
+                savedOptionCount = saved == null ? 0 : saved.size();
+                for (String id : coop.campaign.CoopMarketSyncGate.TRADE_OPTION_IDS) {
+                    if (panel.hasOption(id)) {
+                        presentTrade.add(id);
+                    } else {
+                        missingTrade.add(id);
+                    }
+                }
+            } catch (RuntimeException | LinkageError ignored) {
+                // A dying panel must not stop the warn line below.
+            }
+            coop.campaign.CoopMarketSyncGate gate = campaignReplicator.marketSyncGate();
             CoopLog.warn(CoopNetPump.class, "Coop interaction dialog has no options after "
-                    + (nowMillis - emptyDialogSinceMillis) + " ms target=\"" + target
-                    + "\" - leaving it open for the player");
+                    + (nowMillis - emptyDialogSinceMillis) + " ms target=\"" + target + "\""
+                    + " hasOptions=" + panelHasOptions
+                    + " savedOptions=" + savedOptionCount
+                    + " pendingMarketId=" + gate.pendingMarketId()
+                    + " gateArmed=" + gate.isArmed()
+                    + " gateTimedOut=" + gate.timedOut()
+                    + " gateAppliedSubmarkets=" + gate.appliedSubmarkets()
+                    + " coreTab=" + coreTab
+                    + " tradeOptionsPresent=" + presentTrade
+                    + " tradeOptionsMissing=" + missingTrade
+                    + " - leaving it open for the player");
             emptyDialogSinceMillis = 0L;
             emptyDialogIdentity = 0;
         } catch (RuntimeException | LinkageError ex) {

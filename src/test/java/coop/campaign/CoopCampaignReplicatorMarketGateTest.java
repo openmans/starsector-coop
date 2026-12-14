@@ -133,9 +133,12 @@ class CoopCampaignReplicatorMarketGateTest {
 
         replicator.onPlayerOpenedMarket(market.api(), false);
         replicator.tickMarketSyncGate();
+        assertFalse(dialog.options.enabled.get("marketOpenCoreUI"));
         replicator.onPlayerClosedMarket(market.api());
 
         assertNull(replicator.marketSyncGate().pendingMarketId());
+        assertTrue(dialog.options.enabled.get("marketOpenCoreUI"),
+                "the close path must put back what the gate disabled before forgetting the gate");
     }
 
     @Test

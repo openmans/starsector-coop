@@ -54,4 +54,20 @@ class CoopEmptyDialogPolicyTest {
         assertFalse(CoopEmptyDialogPolicy.shouldReport(false, false,
                 CoopEmptyDialogPolicy.GRACE_MILLIS - 1));
     }
+
+    @Test
+    void anEmptyDockDialogBehindAnOpenCoreTabIsNotReported() {
+        // Vanilla's OpenCoreTab.execute clears the dock dialog's option panel before showing the
+        // Trade/Fleet/Refit core UI, and OpenCoreTab.coreUIDismissed repopulates it with FireAll
+        // PopulateOptions. While the core tab is open the dock dialog is still the current
+        // interaction dialog with zero options -- live 0.7.0-exp.5/exp.6: the guest was trading
+        // while the host traded, and the guard called that trade window empty (and used to close it).
+        assertFalse(CoopEmptyDialogPolicy.shouldReport(false, false, true, 60_000L));
+    }
+
+    @Test
+    void onceTheCoreTabClosesAGenuinelyEmptyDialogIsReportedAgain() {
+        assertTrue(CoopEmptyDialogPolicy.shouldReport(false, false, false,
+                CoopEmptyDialogPolicy.GRACE_MILLIS));
+    }
 }
