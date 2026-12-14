@@ -82,6 +82,26 @@ class CoopPartnerWhereTest {
     }
 
     @Test
+    void aRemoteBattleWithNoMirrorStillNamesTheSystemAndTheFight() {
+        CoopUiLang.setRussian(true);
+
+        CoopPartnerWhere where = CoopPartnerWhere.inBattleAt("Артур", "Corvus", true, false);
+
+        assertEquals("Артур · Corvus · в бою", CoopPartnerWhere.format(where,
+                CoopHudState.SEPARATOR_DOT));
+        assertTrue(where.inBattle());
+        assertFalse(where.hasDistance());
+    }
+
+    @Test
+    void aRemoteBattleWithNoMirrorInEnglish() {
+        CoopPartnerWhere where = CoopPartnerWhere.inBattleAt("Arthur", "Corvus", false, false);
+
+        assertEquals("Arthur · Corvus · in battle", CoopPartnerWhere.format(where,
+                CoopHudState.SEPARATOR_DOT));
+    }
+
+    @Test
     void aBattleInEnglish() {
         CoopPartnerWhere where = CoopPartnerWhere.at("Arthur", "Al Gebbar", true, false, 240f, true);
 

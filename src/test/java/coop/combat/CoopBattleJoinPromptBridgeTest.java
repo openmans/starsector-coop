@@ -403,6 +403,66 @@ class CoopBattleJoinPromptBridgeTest {
         assertEquals(CoopBattleJoinPrompt.State.OFFERED, bridge.prompt().state());
     }
 
+    @Test
+    void arrivingInTheBattleSystemTurnsTheWireBannerJoinableAndSaysWhy() {
+        installSector(null);
+        bridge.onPartnerBattleStarted("guest-a", "Артур", "Corvus", Float.NaN, now[0]);
+        assertEquals(CoopBattleJoinPrompt.State.UNAVAILABLE, bridge.prompt().state());
+
+        coop.util.CoopLog.clearRecent();
+        assertTrue(bridge.onPartnerBattleStarted("guest-a", "Артур", "Corvus",
+                CoopBattleJoinArrival.decide("Corvus", "Corvus", true, 800f, 3000), now[0] + 16L));
+
+        assertEquals(CoopBattleJoinPrompt.State.OFFERED, bridge.prompt().state());
+        assertTrue(bridge.actionEnabled());
+        assertEquals("Бой · Артур · Corvus [Вступить]", bridge.bannerText());
+        assertTrue(channel.feed.stream().anyMatch(l -> l.contains("Можно вступить")),
+                channel.feed.toString());
+        assertTrue(coop.util.CoopLog.recent(20).stream()
+                        .anyMatch(l -> l.message().startsWith("Coop battle join:")
+                                && l.message().contains("joinable=true")
+                                && l.message().contains("sameSystem=true")),
+                coop.util.CoopLog.recentLines(20).toString());
+    }
+
+    @Test
+    void arrivingTooFarInTheBattleSystemNamesTheRealDistance() {
+        installSector(null);
+        bridge.onPartnerBattleStarted("guest-a", "Артур", "Corvus", Float.NaN, now[0]);
+        channel.feed.clear();
+
+        assertTrue(bridge.onPartnerBattleStarted("guest-a", "Артур", "Corvus",
+                CoopBattleJoinArrival.decide("Corvus", "Corvus", true, 20_000f, 3000),
+                now[0] + 16L));
+
+        assertFalse(bridge.actionEnabled());
+        assertTrue(channel.feed.stream().anyMatch(
+                        l -> l.contains("20000 su") && l.contains("Corvus")),
+                channel.feed.toString());
+        assertFalse(channel.feed.stream().anyMatch(l -> l.contains("другом участке карты")),
+                "we are in the fight's system: " + channel.feed);
+    }
+
+    @Test
+    void leavingTheBattleSystemReturnsToTheOtherPartOfTheMapOnce() {
+        installSector(null);
+        bridge.onPartnerBattleStarted("guest-a", "Артур", "Corvus",
+                CoopBattleJoinArrival.decide("Corvus", "Corvus", true, 800f, 3000), now[0]);
+        channel.feed.clear();
+
+        assertTrue(bridge.onPartnerBattleStarted("guest-a", "Артур", "Corvus",
+                CoopBattleJoinArrival.decide("Corvus", "Hyperspace", false, Float.NaN, 3000),
+                now[0] + 16L));
+        int linesAfterJump = channel.feed.size();
+        assertFalse(bridge.onPartnerBattleStarted("guest-a", "Артур", "Corvus",
+                CoopBattleJoinArrival.decide("Corvus", "Hyperspace", false, Float.NaN, 3000),
+                now[0] + 32L), "a repeated elsewhere frame says nothing new");
+        assertEquals(linesAfterJump, channel.feed.size());
+        assertTrue(channel.feed.stream().anyMatch(l -> l.contains("другом участке карты")),
+                channel.feed.toString());
+        assertFalse(bridge.actionEnabled());
+    }
+
     // ---- fixtures -------------------------------------------------------------------------------
 
     private static final class RecordingChannel implements CoopBattleJoinPromptBridge.Channel {

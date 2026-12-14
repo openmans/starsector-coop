@@ -151,6 +151,18 @@ public record CoopPartnerWhere(String partnerName, boolean known, boolean sameSy
                 sameSystem && hyperspace, systemName, distanceSu, inBattle, Missing.NONE);
     }
 
+    /**
+     * A partner known from the wire to be fighting in {@code systemName}, with no readable mirror
+     * (the flight snapshot of a partner inside its own battle can be missing, and its local mirror
+     * never carries the partner's own-engine {@code BattleAPI}). The row must still name the
+     * system and the fight instead of falling back to a snapshot-reason line.
+     */
+    public static CoopPartnerWhere inBattleAt(String partnerName, String systemName,
+                                              boolean sameSystem, boolean hyperspace) {
+        return new CoopPartnerWhere(partnerName, false, sameSystem,
+                hyperspace, systemName, 0f, true, Missing.FLEET_SNAPSHOT);
+    }
+
     /** True when this row has a number worth drawing. */
     public boolean hasDistance() {
         return known && sameSystem && !hyperspace && !inBattle;
@@ -186,6 +198,11 @@ public record CoopPartnerWhere(String partnerName, boolean known, boolean sameSy
         }
         String sep = separator == null ? CoopHudState.SEPARATOR_DOT : separator;
         String name = where.displayName();
+        if (where.inBattle()) {
+            // The fight is the location worth naming, mirror or not: a partner in a battle this
+            // player is not in is never described by a distance or a missing-snapshot reason.
+            return name + sep + where.displaySystem() + sep + CoopUiLang.tr("in battle", "в бою");
+        }
         if (!where.known()) {
             String reason = CoopUiLang.tr(where.missing().en(), where.missing().ru());
             if (where.hyperspace()) {
