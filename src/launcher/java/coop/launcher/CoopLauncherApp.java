@@ -161,6 +161,8 @@ public final class CoopLauncherApp {
     private boolean updateNoticeShown;
     /** Auto-update switch; off unless the player turns it on. */
     private JCheckBox autoUpdateBox;
+    /** R13 experimental channel: the launcher owns the key, the mod reads it at launch. */
+    private JCheckBox experimentalBox;
     /** Set when a staged download is in flight, so two checks cannot start two downloads. */
     private final AtomicBoolean updateStageRunning = new AtomicBoolean(false);
     /** A swap finished before the window existed, reported once the log pane is up. */
@@ -805,6 +807,14 @@ public final class CoopLauncherApp {
         autoUpdateBox.setName("autoUpdateBox");
         autoUpdateBox.addActionListener(event -> saveAutoUpdatePreference());
         translationCard.body.add(autoUpdateBox, wideRow(1));
+
+        experimentalBox = flag("Experimental mode (R13 features under test)",
+                "Enables the features listed in docs/EXPERIMENTAL.md: today the guest's calendar"
+                        + " catches up to the host's date. Off is the stable build. Per client: your"
+                        + " partner can stay stable while you test.");
+        experimentalBox.setName("experimentalBox");
+        experimentalBox.addActionListener(event -> saveExperimentalPreference());
+        translationCard.body.add(experimentalBox, wideRow(1));
 
         // ---- Log ---------------------------------------------------------------------------
         Card logCard = buildDrawer();
@@ -1551,6 +1561,9 @@ public final class CoopLauncherApp {
         setFlag(ffDisableBox, CoopLauncherConfig.FF_DISABLE);
         setFlag(clockDisableBox, CoopLauncherConfig.CLOCK_DISABLE);
         setFlag(allowGameVersionMismatchBox, CoopLauncherConfig.ALLOW_GAME_VERSION_MISMATCH);
+        if (experimentalBox != null) {
+            setFlag(experimentalBox, CoopLauncherConfig.EXPERIMENTAL);
+        }
         if (autoUpdateBox != null) {
             setFlag(autoUpdateBox, CoopLauncherConfig.AUTO_UPDATE);
         }
@@ -3232,6 +3245,7 @@ public final class CoopLauncherApp {
             return;
         }
         String version = effectiveVersion();
+        CoopUpdateCheck.Channel channel = updateChannel();
         SwingUtilities.invokeLater(() -> {
             if (updateChip != null) {
                 updateChip.setEnabled(false);
@@ -3245,7 +3259,7 @@ public final class CoopLauncherApp {
         Thread thread = new Thread(() -> {
             CoopUpdateCheck.Outcome outcome;
             try {
-                outcome = CoopUpdateCheck.check(version);
+                outcome = CoopUpdateCheck.check(version, channel);
             } finally {
                 updateCheckRunning.set(false);
             }
@@ -3253,6 +3267,15 @@ public final class CoopLauncherApp {
         }, "coop-launcher-update-check");
         thread.setDaemon(true);
         thread.start();
+    }
+
+    /**
+     * The release line this launcher follows. The experimental switch is the player's channel
+     * choice; when it is off (the default) a pre-release is never a candidate.
+     */
+    CoopUpdateCheck.Channel updateChannel() {
+        return CoopUpdateCheck.Channel.forExperimental(
+                experimentalBox != null && experimentalBox.isSelected());
     }
 
     void applyUpdateOutcome(CoopUpdateCheck.Outcome outcome, String version, boolean manual) {
@@ -3267,7 +3290,9 @@ public final class CoopLauncherApp {
         updateLaunchGate();
         refreshUpdateUiText(outcome, version);
         if (available) {
-            append("GitHub version check: version " + outcome.version()
+            append("GitHub version check: "
+                    + (outcome.experimental() ? "experimental pre-release " : "version ")
+                    + outcome.version()
                     + " is available (installed " + version + "). Both players must use"
                     + " the same release: " + outcome.url());
             boolean autoUpdateOn = autoUpdateBox != null && autoUpdateBox.isSelected();
@@ -3323,8 +3348,12 @@ public final class CoopLauncherApp {
         }
         if (updateBanner != null && updateBannerLabel != null) {
             if (available) {
-                updateBannerLabel.setText(tr(
-                        "Update v" + outcome.version() + " is available (installed v" + version
+                updateBannerLabel.setText(outcome.experimental()
+                        ? tr("Experimental update v" + outcome.version() + " is available (installed v"
+                                + version + ") — pre-release; both players need the same build.",
+                        "Экспериментальное обновление v" + outcome.version() + " (установлена v"
+                                + version + ") — pre-release; у обоих игроков должна быть одна сборка.")
+                        : tr("Update v" + outcome.version() + " is available (installed v" + version
                                 + ") — both players need the same build.",
                         "Доступно обновление v" + outcome.version() + " (установлена v" + version
                                 + ") — у обоих игроков должна быть одна сборка."));
@@ -3608,6 +3637,12 @@ public final class CoopLauncherApp {
                 // on disk before this run.
                 refreshSaveIndex("the game exited");
                 if (applied != null) {
+                    // The launcher itself still holds mods\coop\jars after the game exits, so an
+                    // exit-time swap fails exactly like "Update now" does. Hand it to the helper
+                    // instead of reporting an error the user cannot act on.
+                    if (!applied.ok() && applied.staged() && handOverStagedSwap(applied)) {
+                        return;
+                    }
                     reportExitUpdate(applied);
                 }
             });
@@ -3692,6 +3727,39 @@ public final class CoopLauncherApp {
      * Persists the auto-update switch immediately. It changes what a game exit and the next
      * launcher start do, so waiting for the next Launch would be a lie about when it applies.
      */
+    private void saveExperimentalPreference() {
+        if (experimentalBox == null) {
+            return;
+        }
+        boolean on = experimentalBox.isSelected();
+        if (layout == null) {
+            append(tr("Choose the Starsector folder first: the experimental switch is stored in its"
+                            + " saves/common folder.",
+                    "Сначала выберите папку Starsector: переключатель эксперимента хранится в её папке"
+                            + " saves/common."));
+            return;
+        }
+        try {
+            boolean written = CoopLauncherConfig.setValue(layout.coopOptions(),
+                    CoopLauncherConfig.EXPERIMENTAL, on ? "true" : "");
+            LOG.info("Experimental mode " + (on ? "on" : "off") + (written ? " (saved)" : " (unchanged)"));
+            append(on
+                    ? tr("Experimental mode ON: R13 features under test are active after the next"
+                            + " launch. Expect rough edges - see docs/EXPERIMENTAL.md.",
+                    "Экспериментальный режим ВКЛЮЧЁН: после следующего запуска работают функции R13 из"
+                            + " docs/EXPERIMENTAL.md. Ждите шероховатостей - список известных там же.")
+                    : tr("Experimental mode off: stable behaviour.", "Экспериментальный режим выключен."));
+            // The channel decides which releases count as candidates, so re-ask GitHub now rather
+            // than leaving a stale stable/experimental answer on the chip.
+            startUpdateCheck(false);
+        } catch (Exception ex) {
+            LOG.warn("Could not save " + CoopLauncherConfig.EXPERIMENTAL, ex);
+            experimentalBox.setSelected(!on);
+            append(tr("Could not save the experimental switch: " + ex.getMessage(),
+                    "Не удалось сохранить переключатель эксперимента: " + ex.getMessage()));
+        }
+    }
+
     private void saveAutoUpdatePreference() {
         if (autoUpdateBox == null) {
             return;
@@ -3806,8 +3874,8 @@ public final class CoopLauncherApp {
         // Without this the check would keep "finding" the release it just installed.
         String live = installedOnDiskVersion();
         if (latestUpdateOutcome != null && !live.isEmpty()
-                && CoopUpdateCheck.compare(CoopUpdateCheck.normalise(live),
-                latestUpdateOutcome.version()) >= 0) {
+                && CoopUpdateCheck.compareRelease(live, latestUpdateOutcome.version(),
+                updateChannel()) >= 0) {
             return;
         }
         startStageUpdate(false);
@@ -3839,7 +3907,9 @@ public final class CoopLauncherApp {
             current = effectiveVersion();
         }
         final String versionForUpdate = current;
-        LOG.info("Staging the latest release for install on exit (" + target.modRoot() + ")");
+        final CoopUpdateCheck.Channel channel = updateChannel();
+        LOG.info("Staging the latest release for install on exit (" + target.modRoot() + ", "
+                + channel + " channel)");
         append(tr("Downloading the update in the background; it will be installed when Starsector"
                         + " exits.",
                 "Скачивание обновления в фоне; оно установится после выхода из игры."));
@@ -3849,8 +3919,8 @@ public final class CoopLauncherApp {
             CoopUpdateInstaller.UpdateResult result;
             try {
                 CoopUpdateCheck.ReleaseAsset asset =
-                        CoopUpdateCheck.resolveLatestAsset(versionForUpdate);
-                result = CoopUpdateInstaller.stage(target, versionForUpdate, asset, progress);
+                        CoopUpdateCheck.resolveLatestAsset(versionForUpdate, channel);
+                result = CoopUpdateInstaller.stage(target, versionForUpdate, asset, channel, progress);
             } catch (Throwable ex) {
                 LOG.error("Update staging threw an unexpected error", ex);
                 String msg = "Download failed: "
@@ -3911,7 +3981,8 @@ public final class CoopLauncherApp {
             current = effectiveVersion();
         }
         final String versionForUpdate = current;
-        LOG.info("Staged install requested for " + target.modRoot());
+        final CoopUpdateCheck.Channel channel = updateChannel();
+        LOG.info("Staged install requested for " + target.modRoot() + " (" + channel + " channel)");
         append(tr("Downloading and installing the latest Starsector Coop from GitHub into "
                         + target.modRoot() + "...",
                 "Скачивание и установка последней версии Starsector Coop с GitHub в "
@@ -3927,8 +3998,8 @@ public final class CoopLauncherApp {
             CoopUpdateInstaller.UpdateResult result;
             try {
                 CoopUpdateCheck.ReleaseAsset asset =
-                        CoopUpdateCheck.resolveLatestAsset(versionForUpdate);
-                result = CoopUpdateInstaller.installNow(target, versionForUpdate, asset, progress);
+                        CoopUpdateCheck.resolveLatestAsset(versionForUpdate, channel);
+                result = CoopUpdateInstaller.installNow(target, versionForUpdate, asset, channel, progress);
             } catch (Throwable ex) {
                 LOG.error("Staged install threw an unexpected error", ex);
                 String msg = "Install failed: "
@@ -3943,6 +4014,53 @@ public final class CoopLauncherApp {
         }, "coop-launcher-update-install");
         worker.setDaemon(true);
         worker.start();
+    }
+
+    /**
+     * Hands a staged (already downloaded, still locked) update to a helper script that swaps the
+     * folders after this launcher exits, then exits so the helper can work.
+     *
+     * <p>The launcher's own JVM holds every jar in {@code mods\coop\jars}, so no amount of retrying
+     * or elevation can move that folder while it runs - the live failure is "Could not move the
+     * current mod folder aside ... Процесс не может получить доступ к файлу" on a completely normal
+     * install. Waiting for the game is not enough either: the lock is the launcher.
+     */
+    private boolean handOverStagedSwap(CoopUpdateInstaller.UpdateResult result) {
+        try {
+            CoopInstallLayout target = layout;
+            if (target == null) {
+                return false;
+            }
+            java.nio.file.Path modDir = target.modRoot().toPath();
+            java.nio.file.Path staging = modDir.resolveSibling(modDir.getFileName()
+                    + CoopUpdatePlan.STAGING_SUFFIX);
+            String from = result.fromVersion() == null ? "" : result.fromVersion();
+            java.nio.file.Path backup = modDir.resolveSibling(modDir.getFileName()
+                    + CoopUpdatePlan.BACKUP_PREFIX + CoopUpdatePlan.safeVersion(from));
+            java.nio.file.Path script = CoopUpdateHandover.writeScript(modDir, staging, backup);
+            CoopUpdateHandover.launch(script, ProcessHandle.current().pid());
+            LOG.info("Update handed over to " + script + " (launcher pid "
+                    + ProcessHandle.current().pid() + "); launcher will exit and the script will"
+                    + " swap, then restart it");
+            append(tr("Update v" + result.toVersion() + " is downloaded and staged."
+                            + " The launcher will close now, install it in a couple of seconds and"
+                            + " start again.",
+                    "Обновление v" + result.toVersion() + " скачано и распаковано."
+                            + " Лаунчер сейчас закроется, через пару секунд поставит его и запустится"
+                            + " снова."));
+            SwingUtilities.invokeLater(() -> {
+                if (frame != null) {
+                    frame.dispose();
+                }
+                System.exit(0);
+            });
+            return true;
+        } catch (Exception ex) {
+            LOG.warn("Could not hand the staged swap over to a helper", ex);
+            append(tr("Could not start the update helper: " + ex.getMessage(),
+                    "Не удалось запустить помощник обновления: " + ex.getMessage()));
+            return false;
+        }
     }
 
     private void finishStagedInstall(CoopUpdateInstaller.UpdateResult result) {
@@ -3987,6 +4105,9 @@ public final class CoopLauncherApp {
                     restartLauncherNow();
                 }
             }
+        } else if (result.staged() && handOverStagedSwap(result)) {
+            // The swap is queued for a helper that runs after this JVM exits; nothing else to do.
+            startUpdateCheck(false);
         } else if (result.accessDenied()) {
             offerElevatedRelaunch();
             startUpdateCheck(false);
@@ -4095,9 +4216,10 @@ public final class CoopLauncherApp {
         String current = effectiveVersion();
         boolean includeRussian = installRussianBox != null && installRussianBox.isSelected();
         final boolean installRussianFinal = includeRussian;
+        final CoopUpdateCheck.Channel channel = updateChannel();
         final java.nio.file.Path localRuPathFinal = null;
-        LOG.info("One-click GitHub install requested for " + targetLayout
-                + (installRussianFinal ? " (+ RU)" : ""));
+        LOG.info("One-click GitHub install requested for " + targetLayout + " (" + channel
+                + " channel)" + (installRussianFinal ? " (+ RU)" : ""));
         append("Installing latest Starsector Coop"
                 + (installRussianFinal ? " + Russian translation" : "")
                 + " from GitHub into " + targetLayout.modRoot() + "...");
@@ -4123,7 +4245,7 @@ public final class CoopLauncherApp {
         Thread worker = new Thread(() -> {
             CoopModInstaller.InstallResult result;
             try {
-                result = CoopModInstaller.installLatest(targetLayout, current,
+                result = CoopModInstaller.installLatest(targetLayout, current, channel,
                         installRussianFinal, localRuPathFinal, (stage, percent) ->
                         SwingUtilities.invokeLater(() -> {
                             if (updateChip != null) {

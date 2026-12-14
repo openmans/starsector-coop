@@ -121,6 +121,20 @@ public final class CoopUpdatePlan {
      */
     public static Result forInstall(Path modDir, String installedVersion,
                                     String targetVersion, String digest) {
+        return forInstall(modDir, installedVersion, targetVersion, digest,
+                CoopUpdateCheck.Channel.STABLE);
+    }
+
+    /**
+     * Channel-aware plan. The digest and strictly-newer checks are unchanged; only the ordering
+     * understands the experimental channel, where {@code -exp.5} is newer than {@code -exp.4} of
+     * the same number and a final release promotes that exp line.
+     */
+    static Result forInstall(Path modDir, String installedVersion,
+                             String targetVersion, String digest,
+                             CoopUpdateCheck.Channel channel) {
+        CoopUpdateCheck.Channel targetChannel =
+                channel == null ? CoopUpdateCheck.Channel.STABLE : channel;
         if (modDir == null || modDir.getFileName() == null || modDir.getParent() == null) {
             return Result.reject(Problem.NO_MOD_FOLDER,
                     "No mod folder to update; choose the Starsector folder first.");
@@ -136,7 +150,7 @@ public final class CoopUpdatePlan {
                     "The installed Starsector Coop version could not be read; refusing to replace"
                             + " the mod folder blindly.");
         }
-        int order = CoopUpdateCheck.compare(target, installed);
+        int order = CoopUpdateCheck.compareRelease(targetVersion, installedVersion, targetChannel);
         if (order < 0) {
             return Result.reject(Problem.OLDER_VERSION,
                     "Refusing to install v" + target + " over the newer installed v" + installed + ".");

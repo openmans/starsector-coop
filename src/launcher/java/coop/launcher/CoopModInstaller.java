@@ -95,7 +95,15 @@ public final class CoopModInstaller {
      */
     public static InstallResult installLatest(CoopInstallLayout layout, String currentVersion,
                                               ProgressListener progress) {
-        return installLatest(layout, currentVersion, false, null, progress);
+        return installLatest(layout, currentVersion, CoopUpdateCheck.Channel.STABLE, false, null,
+                progress);
+    }
+
+    /** One-click install/update following the player's release channel. */
+    public static InstallResult installLatest(CoopInstallLayout layout, String currentVersion,
+                                              CoopUpdateCheck.Channel channel,
+                                              ProgressListener progress) {
+        return installLatest(layout, currentVersion, channel, false, null, progress);
     }
 
     /**
@@ -105,8 +113,21 @@ public final class CoopModInstaller {
     public static InstallResult installLatest(CoopInstallLayout layout, String currentVersion,
                                               boolean includeRussian, Path localRussianZip,
                                               ProgressListener progress) {
+        return installLatest(layout, currentVersion, CoopUpdateCheck.Channel.STABLE, includeRussian,
+                localRussianZip, progress);
+    }
+
+    /**
+     * Channel-aware full one-click install/update. The stable channel never resolves a
+     * pre-release; the experimental channel may resolve an {@code -exp.N} build.
+     */
+    public static InstallResult installLatest(CoopInstallLayout layout, String currentVersion,
+                                              CoopUpdateCheck.Channel channel,
+                                              boolean includeRussian, Path localRussianZip,
+                                              ProgressListener progress) {
+        CoopUpdateCheck.Channel target = channel == null ? CoopUpdateCheck.Channel.STABLE : channel;
         return installLatest(layout, currentVersion, includeRussian, localRussianZip,
-                CoopUpdateCheck::resolveLatestAsset,
+                version -> CoopUpdateCheck.resolveLatestAsset(version, target),
                 CoopUpdateCheck::resolveLatestRussianAsset,
                 CoopModInstaller::downloadHttps, progress);
     }

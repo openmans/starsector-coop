@@ -127,6 +127,7 @@ public record CoopOptionsView(List<Section> sections) {
         LABELS.put(CoopOptionsRegistry.RECONNECT_GRACE_SECONDS, "Reconnect grace");
         LABELS.put(CoopOptionsRegistry.ALLOW_GUEST_PAUSE, "Guest may pause the world");
         LABELS.put(CoopOptionsRegistry.PAUSE_ON_GUEST_SCREENS, "Pause while a guest reads a screen");
+        LABELS.put(CoopOptionsRegistry.EXPERIMENTAL, "Experimental mode (pre-release channel)");
         LABELS.put(CoopOptionsRegistry.LIVE_WORLD_IN_COMBAT, "Keep world running in combat (1x)");
         LABELS.put(CoopOptionsRegistry.NPC_GUEST_OWNS_CELLS,
                 "Guest simulates NPCs in its own location (P3 preview)");

@@ -24,8 +24,9 @@ import org.json.JSONObject;
  * <p>Check order:
  * <ol>
  *   <li>{@link #RELEASES_URL} ({@code /releases/latest}) — stable GitHub release.</li>
- *   <li>{@link #RELEASES_LIST_URL} ({@code /releases?per_page=5}) — fallback on HTTP 404 so
- *       pre-releases are still discovered before a stable release exists.</li>
+ *   <li>{@link #RELEASES_LIST_URL} ({@code /releases?per_page=5}) — consulted when no final
+ *       release exists yet, and always on the experimental channel, because that is the only
+ *       endpoint that returns pre-releases.</li>
  *   <li>{@link #MASTER_VERSION_URL} ({@code raw.githubusercontent.com/.../coop.version}) —
  *       fallback on HTTP 404 or GitHub API rate limits (403/429, common behind CGNAT), since raw
  *       file fetches do not consume the 60 req/hr unauthenticated REST API quota.</li>
@@ -33,6 +34,14 @@ import org.json.JSONObject;
  *
  * <p>Nothing is sent: a bare GET with no body. The 5 s timeouts keep a startup from hanging on a
  * captive portal that accepts the connection and then says nothing.
+ *
+ * <p><b>Channels.</b> A stable player must never be offered a pre-release, so the stable channel
+ * only accepts releases GitHub does not mark as {@code prerelease} and whose tag is not an
+ * {@code -exp.N} build. The experimental channel accepts both: stable releases always, and
+ * pre-releases cut from the {@code experimental} branch. GitHub's {@code /releases/latest} never
+ * returns a pre-release, so the experimental channel always also consults {@code /releases}; a
+ * stable release of the same number is treated as the promotion of that exp line, so turning the
+ * switch off never offers a downgrade back onto a pre-release.
  */
 public final class CoopUpdateCheck {
 
@@ -70,20 +79,42 @@ public final class CoopUpdateCheck {
     }
 
     /**
-     * @param kind    what was concluded
-     * @param version the release version for the first two kinds, empty otherwise
-     * @param url     the release page, empty unless there is one to open
-     * @param reason  a few words for the unavailable row, empty otherwise
+     * Which release line this launcher follows. The launch channel is the player's choice
+     * ({@code coop.experimental}); a stable player is never offered a pre-release.
      */
-    public record Outcome(Kind kind, String version, String url, String reason) {
+    public enum Channel {
+        /** Only releases GitHub publishes as final. */
+        STABLE,
+        /** Stable releases plus the {@code -exp.N} pre-releases of the experimental branch. */
+        EXPERIMENTAL;
+
+        public static Channel forExperimental(boolean on) {
+            return on ? EXPERIMENTAL : STABLE;
+        }
+    }
+
+    /**
+     * @param kind         what was concluded
+     * @param version      the release version for the first two kinds, empty otherwise
+     * @param url          the release page, empty unless there is one to open
+     * @param reason       a few words for the unavailable row, empty otherwise
+     * @param experimental true when the answered release is an experimental pre-release
+     */
+    public record Outcome(Kind kind, String version, String url, String reason,
+                          boolean experimental) {
         public Outcome {
             version = version == null ? "" : version;
             url = url == null ? "" : url;
             reason = reason == null ? "" : reason;
         }
 
+        /** Stable-channel outcome, for callers that predate channels. */
+        public Outcome(Kind kind, String version, String url, String reason) {
+            this(kind, version, url, reason, false);
+        }
+
         static Outcome unavailable(String reason) {
-            return new Outcome(Kind.UNAVAILABLE, "", "", reason);
+            return new Outcome(Kind.UNAVAILABLE, "", "", reason, false);
         }
     }
 
@@ -122,13 +153,19 @@ public final class CoopUpdateCheck {
     private CoopUpdateCheck() {
     }
 
-    /** Runs the real check. Blocking; call it off the event dispatch thread. */
+    /** Runs the real check on the stable channel. Blocking; call it off the event dispatch thread. */
     public static Outcome check(String currentVersion) {
+        return check(currentVersion, Channel.STABLE);
+    }
+
+    /** Runs the real check for a channel. Blocking; call it off the event dispatch thread. */
+    public static Outcome check(String currentVersion, Channel channel) {
+        Channel target = channel == null ? Channel.STABLE : channel;
         String override = System.getProperty(UPDATE_URL_PROPERTY, "").trim();
         if (!override.isEmpty()) {
-            return check(currentVersion, override, CoopUpdateCheck::fetch);
+            return check(currentVersion, target, override, CoopUpdateCheck::fetch);
         }
-        return checkWithFallback(currentVersion, CoopUpdateCheck::fetch);
+        return checkWithFallback(currentVersion, target, CoopUpdateCheck::fetch);
     }
 
     /**
@@ -138,14 +175,55 @@ public final class CoopUpdateCheck {
      * @throws IOException if GitHub cannot be reached or no release zip asset exists
      */
     public static ReleaseAsset resolveLatestAsset(String currentVersion) throws IOException {
-        return resolveLatestAsset(currentVersion, CoopUpdateCheck::fetch);
+        return resolveLatestAsset(currentVersion, Channel.STABLE);
+    }
+
+    /**
+     * Resolves the newest downloadable archive for a channel. The stable channel never returns a
+     * pre-release; the experimental channel also sees {@code -exp.N} pre-releases.
+     *
+     * @throws IOException if GitHub cannot be reached or no candidate archive exists
+     */
+    public static ReleaseAsset resolveLatestAsset(String currentVersion, Channel channel)
+            throws IOException {
+        return resolveLatestAsset(currentVersion, channel, CoopUpdateCheck::fetch);
     }
 
     static ReleaseAsset resolveLatestAsset(String currentVersion, Fetcher fetcher) throws IOException {
+        return resolveLatestAsset(currentVersion, Channel.STABLE, fetcher);
+    }
+
+    static ReleaseAsset resolveLatestAsset(String currentVersion, Channel channel, Fetcher fetcher)
+            throws IOException {
+        Channel target = channel == null ? Channel.STABLE : channel;
         String agent = userAgent(currentVersion);
+        // GitHub's /releases/latest never returns a pre-release, so the experimental channel reads
+        // the list first. Stable keeps the old order: latest, then the list only as a fallback.
+        if (target == Channel.EXPERIMENTAL) {
+            Response list = null;
+            try {
+                list = fetcher.get(RELEASES_LIST_URL, agent);
+            } catch (IOException ignored) {
+                // /releases/latest may still answer; ask it before giving up.
+            }
+            if (list != null && list.status() == 200) {
+                ReleaseAsset asset = parseReleaseListAsset(list.body(), target);
+                if (asset != null) {
+                    return asset;
+                }
+            }
+            if (list != null && (list.status() == 403 || list.status() == 429)) {
+                ReleaseAsset fallback = resolveDirectAssetFromVersionFile(agent, fetcher);
+                if (fallback != null) {
+                    return fallback;
+                }
+                throw new IOException("GitHub API rate limit (HTTP " + list.status()
+                        + "). Try again later or open " + RELEASES_PAGE_URL);
+            }
+        }
         Response latest = fetcher.get(RELEASES_URL, agent);
         if (latest != null && latest.status() == 200) {
-            ReleaseAsset asset = parseReleaseAsset(latest.body());
+            ReleaseAsset asset = parseReleaseAsset(latest.body(), target);
             if (asset != null) {
                 return asset;
             }
@@ -158,11 +236,13 @@ public final class CoopUpdateCheck {
             throw new IOException("GitHub API rate limit (HTTP " + latest.status()
                     + "). Try again later or open " + RELEASES_PAGE_URL);
         }
-        Response list = fetcher.get(RELEASES_LIST_URL, agent);
-        if (list != null && list.status() == 200) {
-            ReleaseAsset asset = parseReleaseListAsset(list.body());
-            if (asset != null) {
-                return asset;
+        if (target == Channel.STABLE) {
+            Response list = fetcher.get(RELEASES_LIST_URL, agent);
+            if (list != null && list.status() == 200) {
+                ReleaseAsset asset = parseReleaseListAsset(list.body(), target);
+                if (asset != null) {
+                    return asset;
+                }
             }
         }
         ReleaseAsset fallback = resolveDirectAssetFromVersionFile(agent, fetcher);
@@ -280,37 +360,79 @@ public final class CoopUpdateCheck {
     }
 
     static ReleaseAsset parseReleaseAsset(String jsonBody) {
+        return parseReleaseAsset(jsonBody, Channel.STABLE);
+    }
+
+    /** Parses one release object, refusing it when it is not a candidate for the channel. */
+    static ReleaseAsset parseReleaseAsset(String jsonBody, Channel channel) {
         try {
-            return extractAsset(new JSONObject(jsonBody));
+            JSONObject release = new JSONObject(jsonBody);
+            return isCandidate(release, channel) ? extractAsset(release) : null;
         } catch (Exception ex) {
             return null;
         }
     }
 
     static ReleaseAsset parseReleaseListAsset(String jsonBody) {
+        return parseReleaseListAsset(jsonBody, Channel.STABLE);
+    }
+
+    static ReleaseAsset parseReleaseListAsset(String jsonBody, Channel channel) {
         try {
             JSONArray array = new JSONArray(jsonBody);
+            ReleaseAsset best = null;
+            String bestVersion = "";
             for (int i = 0; i < array.length(); i++) {
                 JSONObject release = array.optJSONObject(i);
-                if (release == null || release.optBoolean("draft", false)) {
+                if (!isCandidate(release, channel)) {
                     continue;
                 }
+                // A release with no zip asset (source-only, or an upload in progress) must not
+                // mask an older release that does have one.
                 ReleaseAsset asset = extractAsset(release);
-                if (asset != null) {
-                    return asset;
+                if (asset == null) {
+                    continue;
+                }
+                String version = displayVersion(release.optString("tag_name", ""));
+                if (best == null || compareRelease(version, bestVersion, channel) > 0) {
+                    best = asset;
+                    bestVersion = version;
                 }
             }
+            return best;
         } catch (Exception ex) {
             return null;
         }
-        return null;
+    }
+
+    /**
+     * The newest release in a {@code /releases} array that the channel accepts, or null. GitHub
+     * orders by creation time, which is not version order (a hotfix can be cut after the next
+     * pre-release), so every candidate is compared rather than trusting the first row.
+     */
+    private static JSONObject selectBestRelease(JSONArray array, Channel channel) {
+        JSONObject best = null;
+        String bestTag = "";
+        for (int i = 0; i < array.length(); i++) {
+            JSONObject release = array.optJSONObject(i);
+            if (!isCandidate(release, channel)) {
+                continue;
+            }
+            String tag = release.optString("tag_name", "");
+            String version = displayVersion(tag);
+            if (best == null || compareRelease(version, bestTag, channel) > 0) {
+                best = release;
+                bestTag = version;
+            }
+        }
+        return best;
     }
 
     private static ReleaseAsset extractAsset(JSONObject release) {
         if (release == null) {
             return null;
         }
-        String version = normalise(release.optString("tag_name", ""));
+        String version = displayVersion(release.optString("tag_name", ""));
         if (version.isEmpty()) {
             return null;
         }
@@ -346,30 +468,69 @@ public final class CoopUpdateCheck {
     }
 
     /**
-     * Runs the full GitHub check with automatic fallbacks: {@code releases/latest} ->
-     * {@code releases?per_page=5} (pre-releases) -> {@code raw/.../main/coop.version}.
+     * Runs the full GitHub check with automatic fallbacks:
+     * {@code releases/latest} -> {@code releases?per_page=5} -> {@code raw/.../main/coop.version}.
      */
     static Outcome checkWithFallback(String currentVersion, Fetcher fetcher) {
+        return checkWithFallback(currentVersion, Channel.STABLE, fetcher);
+    }
+
+    /**
+     * Channel-aware full check. The stable channel keeps the old fallback order and never reads a
+     * pre-release. The experimental channel must read the list even when {@code /releases/latest}
+     * answered, because a pre-release is never the "latest" release: only the list can name a
+     * newer {@code -exp.N} build.
+     */
+    static Outcome checkWithFallback(String currentVersion, Channel channel, Fetcher fetcher) {
+        Channel target = channel == null ? Channel.STABLE : channel;
         String userAgent = userAgent(currentVersion);
-        Response latest;
+        Outcome primary;
+        Response latest = null;
         try {
             latest = fetcher.get(RELEASES_URL, userAgent);
+            primary = evaluate(currentVersion, target, latest);
+            if (target == Channel.STABLE
+                    && (primary.kind() == Kind.UPDATE_AVAILABLE
+                    || primary.kind() == Kind.UP_TO_DATE)) {
+                // Stable is answered by /releases/latest: a pre-release is not a candidate, and
+                // asking the list would only re-read the same final release.
+                return primary;
+            }
         } catch (IOException | RuntimeException ex) {
-            return Outcome.unavailable(describe(ex));
+            primary = Outcome.unavailable(describe(ex));
         }
 
-        Outcome primary = evaluate(currentVersion, latest);
-        if (primary.kind() != Kind.UNAVAILABLE) {
-            return primary;
-        }
-
-        // On 404 ("no stable release published yet"), check the releases list for pre-releases.
-        if (latest != null && latest.status() == 404) {
+        if (target == Channel.EXPERIMENTAL) {
+            // A pre-release never appears in /releases/latest, so the list has to be read even
+            // when the stable answer looked fine: it may name a higher-numbered exp build.
+            Outcome fromList = null;
             try {
                 Response listResponse = fetcher.get(RELEASES_LIST_URL, userAgent);
-                Outcome prerelease = evaluateReleaseList(currentVersion, listResponse);
-                if (prerelease.kind() != Kind.UNAVAILABLE) {
-                    return prerelease;
+                fromList = evaluateReleaseList(currentVersion, target, listResponse);
+            } catch (IOException | RuntimeException ignored) {
+                // Keep the stable answer as the fallback.
+            }
+            if (fromList != null) {
+                if (fromList.kind() == Kind.UPDATE_AVAILABLE
+                        && (primary.kind() != Kind.UPDATE_AVAILABLE
+                        || compareRelease(fromList.version(), primary.version(), target) > 0)) {
+                    return fromList;
+                }
+                if (fromList.kind() != Kind.UNAVAILABLE && primary.kind() == Kind.UNAVAILABLE) {
+                    return fromList;
+                }
+            }
+            if (primary.kind() != Kind.UNAVAILABLE) {
+                return primary;
+            }
+        } else if (latest != null && latest.status() == 404) {
+            // Stable: only a repository without a published final release needs the list, and it
+            // is still filtered so a pre-release can never be offered.
+            try {
+                Response listResponse = fetcher.get(RELEASES_LIST_URL, userAgent);
+                Outcome fromList = evaluateReleaseList(currentVersion, target, listResponse);
+                if (fromList.kind() != Kind.UNAVAILABLE) {
+                    return fromList;
                 }
             } catch (IOException | RuntimeException ignored) {
                 // Fall through to raw coop.version before giving up.
@@ -380,7 +541,7 @@ public final class CoopUpdateCheck {
         // behind CGNAT and before the first GitHub Release is tagged).
         try {
             Response versionFile = fetcher.get(MASTER_VERSION_URL, userAgent);
-            Outcome fromFile = evaluateVersionFile(currentVersion, versionFile);
+            Outcome fromFile = evaluateVersionFile(currentVersion, target, versionFile);
             if (fromFile.kind() != Kind.UNAVAILABLE) {
                 return fromFile;
             }
@@ -391,13 +552,17 @@ public final class CoopUpdateCheck {
     }
 
     static Outcome check(String currentVersion, String url, Fetcher fetcher) {
+        return check(currentVersion, Channel.STABLE, url, fetcher);
+    }
+
+    static Outcome check(String currentVersion, Channel channel, String url, Fetcher fetcher) {
         Response response;
         try {
             response = fetcher.get(url, userAgent(currentVersion));
         } catch (IOException | RuntimeException ex) {
             return Outcome.unavailable(describe(ex));
         }
-        return evaluate(currentVersion, response);
+        return evaluate(currentVersion, channel, response);
     }
 
     private static String userAgent(String currentVersion) {
@@ -407,6 +572,11 @@ public final class CoopUpdateCheck {
 
     /** The pure half: an HTTP answer in, a row's worth of conclusion out. */
     static Outcome evaluate(String currentVersion, Response response) {
+        return evaluate(currentVersion, Channel.STABLE, response);
+    }
+
+    /** Channel-aware pure half: a non-candidate for the channel is not an answer to the question. */
+    static Outcome evaluate(String currentVersion, Channel channel, Response response) {
         if (response == null) {
             return Outcome.unavailable("no answer");
         }
@@ -423,39 +593,50 @@ public final class CoopUpdateCheck {
         }
         String tag;
         String htmlUrl;
+        boolean prerelease;
         try {
             JSONObject json = new JSONObject(response.body());
             tag = json.optString("tag_name", "");
             htmlUrl = json.optString("html_url", "");
+            prerelease = json.optBoolean("prerelease", false);
         } catch (Exception ex) {
             // org.json in starsector-core throws a checked JSONException, so this has to be broad.
             return Outcome.unavailable("unreadable answer");
         }
-        return compareOutcome(currentVersion, tag, htmlUrl);
+        if (normalise(tag).isEmpty()) {
+            return Outcome.unavailable("no tag_name in the answer");
+        }
+        if (!isCandidate(tag, prerelease, channel)) {
+            return Outcome.unavailable(channel == Channel.EXPERIMENTAL
+                    ? "no experimental release" : "no stable release");
+        }
+        return compareOutcome(currentVersion, tag, htmlUrl, channel, prerelease);
     }
 
-    /** Parses GitHub's {@code /releases} JSON array, picking the newest non-draft release. */
+    /** Parses GitHub's {@code /releases} JSON array, picking the newest candidate release. */
     static Outcome evaluateReleaseList(String currentVersion, Response response) {
+        return evaluateReleaseList(currentVersion, Channel.STABLE, response);
+    }
+
+    static Outcome evaluateReleaseList(String currentVersion, Channel channel, Response response) {
         if (response == null || response.status() != 200) {
             return Outcome.unavailable("no release published yet");
         }
         try {
             JSONArray array = new JSONArray(response.body());
-            for (int i = 0; i < array.length(); i++) {
-                JSONObject release = array.optJSONObject(i);
-                if (release == null || release.optBoolean("draft", false)) {
-                    continue;
-                }
-                String tag = release.optString("tag_name", "");
-                if (!normalise(tag).isEmpty()) {
-                    String htmlUrl = release.optString("html_url", "");
-                    return compareOutcome(currentVersion, tag, htmlUrl.isEmpty() ? RELEASES_PAGE_URL : htmlUrl);
-                }
+            JSONObject best = selectBestRelease(array, channel);
+            if (best == null) {
+                return Outcome.unavailable(channel == Channel.EXPERIMENTAL
+                        ? "no experimental release published yet" : "no release published yet");
             }
+            String tag = best.optString("tag_name", "");
+            String htmlUrl = best.optString("html_url", "");
+            return compareOutcome(currentVersion, tag,
+                    htmlUrl.isEmpty() ? RELEASES_PAGE_URL : htmlUrl, channel,
+                    best.optBoolean("prerelease", false));
         } catch (Exception ex) {
             return Outcome.unavailable("unreadable answer");
         }
-        return Outcome.unavailable("no release published yet");
     }
 
     /**
@@ -463,6 +644,10 @@ public final class CoopUpdateCheck {
      * (whole-line and end-of-line {@code #} comments outside strings are stripped first).
      */
     static Outcome evaluateVersionFile(String currentVersion, Response response) {
+        return evaluateVersionFile(currentVersion, Channel.STABLE, response);
+    }
+
+    static Outcome evaluateVersionFile(String currentVersion, Channel channel, Response response) {
         if (response == null || response.status() != 200) {
             return Outcome.unavailable("version file unavailable");
         }
@@ -477,21 +662,23 @@ public final class CoopUpdateCheck {
             if (downloadUrl.isEmpty()) {
                 downloadUrl = RELEASES_PAGE_URL;
             }
-            return compareOutcome(currentVersion, remote, downloadUrl);
+            return compareOutcome(currentVersion, remote, downloadUrl, channel, false);
         } catch (Exception ex) {
             return Outcome.unavailable("unreadable coop.version");
         }
     }
 
-    private static Outcome compareOutcome(String currentVersion, String tagOrVersion, String url) {
-        String released = normalise(tagOrVersion);
+    private static Outcome compareOutcome(String currentVersion, String tagOrVersion, String url,
+                                          Channel channel, boolean prerelease) {
+        String released = displayVersion(tagOrVersion);
         if (released.isEmpty()) {
             return Outcome.unavailable("no tag_name in the answer");
         }
-        if (compare(released, normalise(currentVersion)) > 0) {
-            return new Outcome(Kind.UPDATE_AVAILABLE, released, url, "");
+        boolean experimental = prerelease || isExperimentalTag(released);
+        if (compareRelease(released, currentVersion, channel) > 0) {
+            return new Outcome(Kind.UPDATE_AVAILABLE, released, url, "", experimental);
         }
-        return new Outcome(Kind.UP_TO_DATE, released, url, "");
+        return new Outcome(Kind.UP_TO_DATE, released, url, "", experimental);
     }
 
     private static String parseModVersion(Object raw) {
@@ -565,23 +752,27 @@ public final class CoopUpdateCheck {
         return switch (outcome.kind()) {
             case UPDATE_AVAILABLE -> {
                 String targetUrl = outcome.url().isEmpty() ? RELEASES_PAGE_URL : outcome.url();
+                String channelNote = outcome.experimental() ? " (experimental)" : "";
                 String prefix = installed.isEmpty()
                         ? ""
                         : "Installed " + installed + ", latest on GitHub is " + outcome.version() + ". ";
+                String lead = outcome.experimental() ? "Experimental pre-release. " : "";
                 yield new CoopInstallCheck.Row(
-                        "Update available: " + outcome.version(),
+                        "Update available: " + outcome.version() + channelNote,
                         CoopInstallCheck.Status.WARN,
-                        prefix + "Both players must install the same release; open " + targetUrl,
+                        lead + prefix + "Both players must install the same release; open " + targetUrl,
                         "");
             }
             case UP_TO_DATE -> {
+                String remote = normalise(outcome.version());
                 String detail;
                 if (installed.isEmpty()) {
                     detail = "GitHub has no newer release";
-                } else if (compare(installed, outcome.version()) > 0) {
+                } else if (compare(installed, remote) > 0) {
                     detail = "Local build " + installed + " is ahead of GitHub release " + outcome.version();
                 } else {
-                    detail = "Installed " + installed + " matches latest GitHub release (" + outcome.version() + ")";
+                    detail = "Installed " + installed + " matches latest GitHub release ("
+                            + outcome.version() + ")";
                 }
                 yield new CoopInstallCheck.Row(
                         "Up to date: " + outcome.version(),
@@ -596,6 +787,109 @@ public final class CoopUpdateCheck {
                             + " to be sure you both have the same build.",
                     "");
         };
+    }
+
+    /**
+     * A release is a candidate for a channel when it is not a draft and belongs to that line:
+     * <ul>
+     *   <li>stable: GitHub does not mark it {@code prerelease} and the tag is not {@code -exp.};</li>
+     *   <li>experimental: any final release, plus a pre-release whose tag contains {@code -exp.}.
+     *       A pre-release from another line ({@code -rc1}) is not this channel's business.</li>
+     * </ul>
+     */
+    static boolean isCandidate(JSONObject release, Channel channel) {
+        if (release == null) {
+            return false;
+        }
+        return isCandidate(release.optString("tag_name", ""),
+                release.optBoolean("prerelease", false), channel);
+    }
+
+    static boolean isCandidate(String tag, boolean prerelease, Channel channel) {
+        if (normalise(tag).isEmpty()) {
+            return false;
+        }
+        Channel target = channel == null ? Channel.STABLE : channel;
+        boolean experimentalTag = isExperimentalTag(tag);
+        if (target == Channel.EXPERIMENTAL) {
+            return experimentalTag || !prerelease;
+        }
+        return !prerelease && !experimentalTag;
+    }
+
+    /** True when the tag names an experimental build cut from the experimental branch. */
+    public static boolean isExperimentalTag(String tag) {
+        String value = tag == null ? "" : tag.trim().toLowerCase(Locale.ROOT);
+        return value.contains("-exp.") || value.endsWith("-exp");
+    }
+
+    /**
+     * A tag as it should be shown and fed to {@link #compareRelease}: the leading {@code v} and
+     * build metadata go, the {@code -exp.N} suffix stays. {@code v0.7.0-exp.4} becomes
+     * {@code 0.7.0-exp.4}, {@code v0.7.0} becomes {@code 0.7.0}.
+     */
+    static String displayVersion(String tag) {
+        String trimmed = tag == null ? "" : tag.trim();
+        if (trimmed.startsWith("v") || trimmed.startsWith("V")) {
+            trimmed = trimmed.substring(1);
+        }
+        int plus = trimmed.indexOf('+');
+        if (plus >= 0) {
+            trimmed = trimmed.substring(0, plus);
+        }
+        return trimmed.trim();
+    }
+
+    /** The {@code N} of an {@code -exp.N} suffix, or {@code -1} when the version has none. */
+    static int experimentalSerial(String version) {
+        String value = version == null ? "" : version.toLowerCase(Locale.ROOT);
+        int marker = value.indexOf("-exp.");
+        if (marker < 0) {
+            return value.endsWith("-exp") ? 0 : -1;
+        }
+        int start = marker + "-exp.".length();
+        int end = start;
+        while (end < value.length() && Character.isDigit(value.charAt(end))) {
+            end++;
+        }
+        if (end == start) {
+            return -1;
+        }
+        try {
+            return Integer.parseInt(value.substring(start, end));
+        } catch (NumberFormatException ex) {
+            return -1;
+        }
+    }
+
+    /**
+     * Compares a candidate release version with the installed version, honouring the channel.
+     *
+     * <p>The numeric {@code major.minor.patch} compare comes first, exactly as before. Only on the
+     * experimental channel does the suffix break a tie: {@code -exp.5} is newer than
+     * {@code -exp.4}, a final release of the same number is the promotion of that exp line and so
+     * outranks any {@code -exp.N} of it, and an experimental tag never outranks a final release.
+     * That is what keeps a stable install from being "updated" onto a pre-release.
+     */
+    static int compareRelease(String candidate, String current, Channel channel) {
+        String cand = displayVersion(candidate);
+        String cur = displayVersion(current);
+        int base = compare(normalise(cand), normalise(cur));
+        if (base != 0 || channel != Channel.EXPERIMENTAL) {
+            return base;
+        }
+        int candExp = experimentalSerial(cand);
+        int curExp = experimentalSerial(cur);
+        if (candExp >= 0 && curExp >= 0) {
+            return Integer.compare(candExp, curExp);
+        }
+        if (candExp >= 0) {
+            return -1;
+        }
+        if (curExp >= 0) {
+            return 1;
+        }
+        return 0;
     }
 
     /**

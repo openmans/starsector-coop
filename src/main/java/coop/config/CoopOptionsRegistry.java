@@ -250,6 +250,13 @@ public final class CoopOptionsRegistry {
     public static final String ALLOW_GUEST_PAUSE = "coop.allowGuestPause";
     public static final String PAUSE_ON_GUEST_SCREENS = "coop.pauseOnGuestScreens";
     public static final String LIVE_WORLD_IN_COMBAT = "coop.liveWorldInCombat";
+
+    /**
+     * Experimental channel. Off by default; the launcher owns the switch and its update check
+     * only considers pre-releases when it is on. Read by the mod at launch when a build that
+     * has experimental features is installed.
+     */
+    public static final String EXPERIMENTAL = "coop.experimental";
     /**
      * P3 preparation (R13): the guest stops culling NPC fleets in the one cell it owns - the
      * location its local player fleet is standing in - and keeps culling every other cell. Off by
@@ -401,6 +408,11 @@ public final class CoopOptionsRegistry {
                         + " touch the two hardwired pause intents: interaction dialogs (the market"
                         + " open-snapshot model trades against open-time state, so that pause is"
                         + " correctness) and combat auto-pause. Wired in milestone 2."));
+        options.add(boolOption(EXPERIMENTAL, Tier.LAUNCH, "false", "R13 experimental",
+                "next launch", ApplyBoundary.IMMEDIATE,
+                "Experimental channel. The launcher offers pre-release builds (vX.Y.Z-exp.N)"
+                        + " only while this is on, and a build with experimental features"
+                        + " reads it at launch. Off is the stable channel."));
         options.add(boolOption(LIVE_WORLD_IN_COMBAT, Tier.POLICY, "true",
                 "Bannerlord Combat Mode", "immediately", ApplyBoundary.IMMEDIATE,
                 "true keeps the shared campaign world running at 1x speed (disabling fast-forward)"
