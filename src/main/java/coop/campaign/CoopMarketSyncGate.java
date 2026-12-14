@@ -167,6 +167,21 @@ public final class CoopMarketSyncGate {
         return marketId;
     }
 
+    /** Whether the gate is currently armed for a market (even after it timed out). */
+    public boolean isArmed() {
+        return marketId != null;
+    }
+
+    /** Whether the current arming ran out its budget without a complete snapshot. */
+    public boolean timedOut() {
+        return timedOut;
+    }
+
+    /** The distinct submarket ids already applied for the current arming, in arrival order. */
+    public List<String> appliedSubmarkets() {
+        return List.copyOf(appliedSubmarkets);
+    }
+
     /**
      * Per-frame: has this gate just run out of patience? True exactly once per arming, so the caller
      * logs one line and re-enables one time. The gate stays armed after that (so a snapshot arriving

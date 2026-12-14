@@ -10,6 +10,14 @@ package coop.ui;
  *
  * <p>So: never close while a snapshot is outstanding, and give the engine longer than any legitimate
  * wait before concluding the dialog is broken.
+ *
+ * <p>Live test 0.7.0-exp.5/exp.6: the second player opened Trade while the first was trading, and
+ * the guard reported the dock dialog empty (and in exp.5 closed it, taking the trade screen with
+ * it). Vanilla's {@code OpenCoreTab.execute} clears the dock dialog's option panel before showing
+ * the Trade/Fleet/Refit core UI; the dialog stays {@code getCurrentInteractionDialog()} and only
+ * repopulates its options in {@code coreUIDismissed} ({@code FireAll PopulateOptions}). A core tab
+ * being open is therefore the normal reason for an empty dock-dialog option panel, not a broken
+ * window, and must never be reported as one.
  */
 public final class CoopEmptyDialogPolicy {
 
@@ -38,13 +46,23 @@ public final class CoopEmptyDialogPolicy {
      *
      * @param hasOptions        the panel has at least one option (nothing to report)
      * @param gatePending       a market snapshot is outstanding for the open dialog
+     * @param coreTabOpen       a vanilla core UI tab (Trade/Fleet/Refit/...) is open
      * @param emptyForMillis    how long this dialog has been empty, in the same clock as the caller
      * @return true when the caller should log the empty dialog once
      */
-    public static boolean shouldReport(boolean hasOptions, boolean gatePending, long emptyForMillis) {
-        if (hasOptions || gatePending) {
+    public static boolean shouldReport(boolean hasOptions, boolean gatePending, boolean coreTabOpen,
+                                       long emptyForMillis) {
+        if (hasOptions || gatePending || coreTabOpen) {
             return false;
         }
         return emptyForMillis >= GRACE_MILLIS;
+    }
+
+    /**
+     * Compatibility overload for callers that have already folded the core-tab case out of the
+     * answer. Same rules as the four-argument form with no core tab open.
+     */
+    public static boolean shouldReport(boolean hasOptions, boolean gatePending, long emptyForMillis) {
+        return shouldReport(hasOptions, gatePending, false, emptyForMillis);
     }
 }

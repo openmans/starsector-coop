@@ -1380,6 +1380,11 @@ public final class CoopCampaignReplicator
         // Phase 20 M6: the dialog is gone, so there is nothing left to gate. A snapshot that arrives
         // after this just applies to a market nobody is looking at, which is the pre-existing model.
         if (marketSyncGate.onResolved(market.getId())) {
+            // Same ordering rule as every other exit from the gate: put the options back before
+            // forgetting the gate. The close path mostly runs with the dialog already gone, but
+            // dismissing it can still leave a frame where the panel is reachable, and a bare
+            // clear() would leave it greyed with nothing left to re-enable it.
+            releaseMarketSyncGate("dialog closed");
             CoopLog.info(CoopCampaignReplicator.class,
                     "Coop market sync gate dropped: the dialog closed before the snapshot arrived"
                             + " market=" + market.getId());

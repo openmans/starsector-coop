@@ -188,6 +188,29 @@ class CoopMarketSyncGateTest {
     }
 
     @Test
+    void theGateExposesItsStateForDiagnostics() {
+        CoopMarketSyncGate gate = new CoopMarketSyncGate();
+        assertFalse(gate.isArmed());
+        assertFalse(gate.timedOut());
+        assertTrue(gate.appliedSubmarkets().isEmpty());
+
+        gate.onOpenRequested("sindria", 1000L);
+        assertTrue(gate.isArmed());
+        assertFalse(gate.timedOut());
+        gate.onResolved("sindria", "open_market", 2);
+        assertEquals(java.util.List.of("open_market"), gate.appliedSubmarkets());
+
+        assertTrue(gate.pollTimedOut(1000L + CoopMarketSyncGate.TIMEOUT_MILLIS));
+        assertTrue(gate.timedOut(), "the timed-out state stays visible even after isBlocking is false");
+        assertTrue(gate.isArmed(), "the gate stays armed for a late snapshot");
+
+        gate.clear();
+        assertFalse(gate.isArmed());
+        assertFalse(gate.timedOut());
+        assertTrue(gate.appliedSubmarkets().isEmpty());
+    }
+
+    @Test
     void theTradeOptionIdsCoverEveryVanillaRouteToASubmarketScreen() {
         // From starsector-core/data/campaign/rules.csv. Refit is on the list because the refit screen
         // buys weapons and wings out of the same open-submarket cargo a snapshot replaces.
