@@ -112,6 +112,12 @@ public final class CoopUpdateInstaller {
      */
     static String busyProcess() {
         try {
+            // The launcher runs with -cp mods\coop\jars\*, so ITS OWN JVM holds every jar the swap
+            // needs to rename. Windows refuses to rename a folder with an open file inside, and
+            // elevation does not change that - the lock is the process, not the ACL.
+            if (selfIsLauncher()) {
+                return "the Coop Launcher itself";
+            }
             return ProcessHandle.allProcesses()
                     .filter(p -> p.pid() != ProcessHandle.current().pid())
                     .map(ProcessHandle::info)
@@ -125,6 +131,37 @@ public final class CoopUpdateInstaller {
         } catch (RuntimeException ex) {
             return "";
         }
+    }
+
+    /** True when this JVM is the launcher (its command line names the launcher's own jars). */
+    static boolean selfIsLauncher() {
+        try {
+            String commandLine = ProcessHandle.current().info().commandLine().orElse("");
+            if (commandLine.contains("coop-launcher.jar")) {
+                return true;
+            }
+        } catch (RuntimeException ex) {
+            // fall through to the class-path answer
+        }
+        String classPath = System.getProperty("java.class.path", "");
+        return classPath.contains("coop-launcher.jar");
+    }
+
+    /**
+     * Whether a move failure is "somebody holds the folder". Windows words this differently per
+     * locale ("Access is denied", "Процесс не может получить доступ к файлу..."), and the Java
+     * exception type is not always {@code AccessDeniedException}; the file being in use is what it
+     * has always meant, so the text is matched as well as the type.
+     */
+    static boolean looksLikeInUse(String message) {
+        if (message == null) {
+            return false;
+        }
+        String lower = message.toLowerCase(java.util.Locale.ROOT);
+        return lower.contains("access is denied") || lower.contains("доступ к файлу")
+                || lower.contains("being used by another process")
+                || lower.contains("используется другим процессом")
+                || lower.contains("cannot access the file");
     }
 
     private static String fileNameOf(String command) {
@@ -442,7 +479,8 @@ public final class CoopUpdateInstaller {
                     + " update installs before the game window opens.";
             details.add(message);
             LOG.warn(message);
-            return new UpdateResult(false, true, false, false, liveVersion, toVersion, null,
+            boolean selfHold = busy.contains("Launcher");
+            return new UpdateResult(false, true, selfHold, false, liveVersion, toVersion, null,
                     message, details);
         }
 
@@ -468,7 +506,8 @@ public final class CoopUpdateInstaller {
                         LOG.error("Could not undo the half-made backup " + backup, undo);
                     }
                 }
-                boolean held = ex instanceof AccessDeniedException;
+                boolean held = ex instanceof AccessDeniedException
+                        || looksLikeInUse(describe(ex));
                 String message = held && restored
                         ? "Windows would not let the launcher move " + modDir.getFileName()
                                 + " aside: the folder is still open (the Coop Launcher itself, or a"

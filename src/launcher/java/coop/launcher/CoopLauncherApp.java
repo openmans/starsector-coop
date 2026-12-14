@@ -3637,6 +3637,12 @@ public final class CoopLauncherApp {
                 // on disk before this run.
                 refreshSaveIndex("the game exited");
                 if (applied != null) {
+                    // The launcher itself still holds mods\coop\jars after the game exits, so an
+                    // exit-time swap fails exactly like "Update now" does. Hand it to the helper
+                    // instead of reporting an error the user cannot act on.
+                    if (!applied.ok() && applied.staged() && handOverStagedSwap(applied)) {
+                        return;
+                    }
                     reportExitUpdate(applied);
                 }
             });
@@ -4010,6 +4016,53 @@ public final class CoopLauncherApp {
         worker.start();
     }
 
+    /**
+     * Hands a staged (already downloaded, still locked) update to a helper script that swaps the
+     * folders after this launcher exits, then exits so the helper can work.
+     *
+     * <p>The launcher's own JVM holds every jar in {@code mods\coop\jars}, so no amount of retrying
+     * or elevation can move that folder while it runs - the live failure is "Could not move the
+     * current mod folder aside ... Процесс не может получить доступ к файлу" on a completely normal
+     * install. Waiting for the game is not enough either: the lock is the launcher.
+     */
+    private boolean handOverStagedSwap(CoopUpdateInstaller.UpdateResult result) {
+        try {
+            CoopInstallLayout target = layout;
+            if (target == null) {
+                return false;
+            }
+            java.nio.file.Path modDir = target.modRoot().toPath();
+            java.nio.file.Path staging = modDir.resolveSibling(modDir.getFileName()
+                    + CoopUpdatePlan.STAGING_SUFFIX);
+            String from = result.fromVersion() == null ? "" : result.fromVersion();
+            java.nio.file.Path backup = modDir.resolveSibling(modDir.getFileName()
+                    + CoopUpdatePlan.BACKUP_PREFIX + CoopUpdatePlan.safeVersion(from));
+            java.nio.file.Path script = CoopUpdateHandover.writeScript(modDir, staging, backup);
+            CoopUpdateHandover.launch(script, ProcessHandle.current().pid());
+            LOG.info("Update handed over to " + script + " (launcher pid "
+                    + ProcessHandle.current().pid() + "); launcher will exit and the script will"
+                    + " swap, then restart it");
+            append(tr("Update v" + result.toVersion() + " is downloaded and staged."
+                            + " The launcher will close now, install it in a couple of seconds and"
+                            + " start again.",
+                    "Обновление v" + result.toVersion() + " скачано и распаковано."
+                            + " Лаунчер сейчас закроется, через пару секунд поставит его и запустится"
+                            + " снова."));
+            SwingUtilities.invokeLater(() -> {
+                if (frame != null) {
+                    frame.dispose();
+                }
+                System.exit(0);
+            });
+            return true;
+        } catch (Exception ex) {
+            LOG.warn("Could not hand the staged swap over to a helper", ex);
+            append(tr("Could not start the update helper: " + ex.getMessage(),
+                    "Не удалось запустить помощник обновления: " + ex.getMessage()));
+            return false;
+        }
+    }
+
     private void finishStagedInstall(CoopUpdateInstaller.UpdateResult result) {
         if (installUpdateButton != null) {
             installUpdateButton.setEnabled(true);
@@ -4052,6 +4105,9 @@ public final class CoopLauncherApp {
                     restartLauncherNow();
                 }
             }
+        } else if (result.staged() && handOverStagedSwap(result)) {
+            // The swap is queued for a helper that runs after this JVM exits; nothing else to do.
+            startUpdateCheck(false);
         } else if (result.accessDenied()) {
             offerElevatedRelaunch();
             startUpdateCheck(false);
