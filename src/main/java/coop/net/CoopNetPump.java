@@ -17819,6 +17819,14 @@ public class CoopNetPump implements EveryFrameScript {
             allyJoinDialogs.tick();
             return;
         }
+        // R13: the standing banner is the join path for a wire-announced fight (the partner's
+        // engine holds the battle; their campaign pump is stopped, so no ALLY_JOIN_OFFER arrives
+        // mid-fight). Pressing the panel's row presses the banner — same ALLY_JOIN_REPLY, same
+        // consent rule: only the player's press sends it.
+        if (battleJoin.isActive()) {
+            battleJoin.requestJoin();
+            return;
+        }
         CoopFeed.post(CoopUiLang.tr(
                         "Co-op: joining goes through the partner's reinforcement prompt - it arrives"
                                 + " while their battle runs within the join range.",
@@ -17925,6 +17933,11 @@ public class CoopNetPump implements EveryFrameScript {
      */
     private boolean partnerBattleJoinable() {
         try {
+            // R13: a wire-announced partner battle (BATTLE_BEGIN) has no local mirror BattleAPI;
+            // its standing join banner is the source of truth for "there is a fight to join".
+            if (battleJoin.isActive()) {
+                return true;
+            }
             SectorAPI sector = Global.getSector();
             CampaignFleetAPI player = sector == null ? null : sector.getPlayerFleet();
             if (player == null) {
@@ -18084,6 +18097,17 @@ public class CoopNetPump implements EveryFrameScript {
 
     private coop.ui.CoopPartnerWhere computePartnerWhere() {
         String name = safeRemoteDisplayName();
+        boolean remoteBattle = false;
+        String remoteBattlePlace = "";
+        try {
+            remoteBattle = battleBridge != null && battleBridge.isRemoteBattleActive();
+            if (remoteBattle) {
+                String place = battleBridge.remoteBattleLocationName();
+                remoteBattlePlace = place == null ? "" : place.trim();
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // No wire read: the mirror-only row below is still the honest answer.
+        }
         try {
             String partnerId = sessionState.remotePlayerId();
             CampaignFleetAPI mirror = findPartnerMirrorFleet(partnerId);
@@ -18091,15 +18115,26 @@ public class CoopNetPump implements EveryFrameScript {
                 mirror = partnerMirrorElsewhere(partnerId);
             }
             if (mirror == null) {
-                return partnerWhereWithoutMirror(name);
+                return remoteBattle && !remoteBattlePlace.isEmpty()
+                        ? remotePartnerBattleWhere(name, remoteBattlePlace)
+                        : partnerWhereWithoutMirror(name);
             }
             com.fs.starfarer.api.campaign.LocationAPI theirLocation = mirror.getContainingLocation();
             coop.ui.CoopMapMark.Owner own = ownMapFrame();
             if (theirLocation == null || own == null) {
-                return partnerWhereWithoutMirror(name);
+                return remoteBattle && !remoteBattlePlace.isEmpty()
+                        ? remotePartnerBattleWhere(name, remoteBattlePlace)
+                        : partnerWhereWithoutMirror(name);
             }
             boolean same = !own.locationId().isEmpty()
                     && own.locationId().equals(theirLocation.getId());
+            String systemName = theirLocation.getName() == null ? "" : theirLocation.getName();
+            if (remoteBattle && !remoteBattlePlace.isEmpty()) {
+                // The mirror is a snapshot that may predate the fight's system (or never carried
+                // the partner's own-engine BattleAPI): the BATTLE_BEGIN place is the fresher truth.
+                systemName = remoteBattlePlace;
+                same = remoteBattlePlace.equalsIgnoreCase(localSystemName().trim());
+            }
             float distance = 0f;
             if (same) {
                 org.lwjgl.util.vector.Vector2f position = mirror.getLocation();
@@ -18109,12 +18144,21 @@ public class CoopNetPump implements EveryFrameScript {
                     distance = (float) Math.sqrt((double) dx * dx + (double) dy * dy);
                 }
             }
-            return coop.ui.CoopPartnerWhere.at(name,
-                    theirLocation.getName() == null ? "" : theirLocation.getName(),
-                    same, theirLocation.isHyperspace(), distance, mirrorInBattle(mirror));
+            return coop.ui.CoopPartnerWhere.at(name, systemName,
+                    same, theirLocation.isHyperspace(), distance,
+                    remoteBattle || mirrorInBattle(mirror));
         } catch (RuntimeException | LinkageError ex) {
-            return partnerWhereWithoutMirror(name);
+            return remoteBattle && !remoteBattlePlace.isEmpty()
+                    ? remotePartnerBattleWhere(name, remoteBattlePlace)
+                    : partnerWhereWithoutMirror(name);
         }
+    }
+
+    /** The partner is fighting in {@code place} as the wire says, with no readable mirror. */
+    private coop.ui.CoopPartnerWhere remotePartnerBattleWhere(String name, String place) {
+        String local = localSystemName();
+        boolean same = !place.isEmpty() && place.equalsIgnoreCase(local.trim());
+        return coop.ui.CoopPartnerWhere.inBattleAt(name, place, same, false);
     }
 
     /**
@@ -19195,9 +19239,14 @@ public class CoopNetPump implements EveryFrameScript {
 
     /**
      * The wire half of {@link #tickBattleJoinPrompt}: the partner's fight as announced, not as
-     * observed. Never touches a banner the local scan raised — the scan knows the real distance, and
-     * this side cannot measure a fleet in another system at all, which is exactly why it passes
-     * {@link Float#NaN}.
+     * observed.
+     *
+     * <p><b>0.7.0-exp.6 live fix:</b> the arrival decision is made against this player's actual
+     * location ({@link coop.combat.CoopBattleJoinArrival}), not a hard-coded {@link Float#NaN}.
+     * The partner's mirror fleet still never carries a {@code BattleAPI} for a fight running in the
+     * partner's own engine, so this wire half is the only witness that can see the fight — and it
+     * has to notice when this player jumps into the fight's system, measure the mirror there when
+     * possible, and turn the banner into a usable join (or name the real distance).
      */
     private void syncBattleJoinFromWire(long now) {
         if (service.role() == CoopConnectionRole.NONE || !isGameplaySessionActive()) {
@@ -19216,8 +19265,31 @@ public class CoopNetPump implements EveryFrameScript {
         if (partnerId == null || partnerId.isBlank()) {
             return;
         }
-        battleJoin.onPartnerBattleStarted(partnerId, displayNameFor(partnerId.trim()),
-                battleBridge.remoteBattleLocationName(), Float.NaN, now);
+        String id = partnerId.trim();
+        String battlePlace = battleBridge.remoteBattleLocationName();
+        String localPlace = localSystemName();
+        boolean mirrorHere = false;
+        float mirrorDistance = Float.NaN;
+        try {
+            SectorAPI sector = Global.getSector();
+            CampaignFleetAPI player = sector == null ? null : sector.getPlayerFleet();
+            CampaignFleetAPI mirror = findPartnerMirrorFleet(id);
+            if (player != null && mirror != null && player.getLocation() != null
+                    && mirror.getLocation() != null) {
+                mirrorHere = true;
+                mirrorDistance = com.fs.starfarer.api.util.Misc.getDistance(
+                        player.getLocation(), mirror.getLocation());
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            // An unreadable sector is "not here": the prompt stays honest about the place name.
+            mirrorHere = false;
+            mirrorDistance = Float.NaN;
+        }
+        coop.combat.CoopBattleJoinArrival.Decision reach =
+                coop.combat.CoopBattleJoinArrival.decide(battlePlace, localPlace, mirrorHere,
+                        mirrorDistance,
+                        coop.combat.CoopAllyReinforceCoordinator.configuredJoinRangeSu());
+        battleJoin.onPartnerBattleStarted(id, displayNameFor(id), battlePlace, reach, now);
     }
 
     /**

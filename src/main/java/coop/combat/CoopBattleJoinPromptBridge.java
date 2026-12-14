@@ -104,6 +104,12 @@ public final class CoopBattleJoinPromptBridge {
      * watch, so only the wire can retire it — see {@link #onPartnerBattleEnded()}.
      */
     private boolean raisedFromWire;
+    /**
+     * True when the last wire sync put this player in the announced battle's system. Used to speak
+     * the arrival edge once: entering the fight's system is the moment the 0.6.6 banner stopped
+     * being a "another part of the map" notice and became (or named why it is not yet) a join.
+     */
+    private boolean wireBattleInLocalSystem;
 
     public CoopBattleJoinPromptBridge(LongSupplier clock, Channel channel, PartnerNames names) {
         this.clock = clock == null ? System::currentTimeMillis : clock;
@@ -320,6 +326,22 @@ public final class CoopBattleJoinPromptBridge {
      */
     public boolean onPartnerBattleStarted(String partnerPlayerId, String partnerName,
                                           String placeName, float distanceSu, long nowMillis) {
+        return onPartnerBattleStarted(partnerPlayerId, partnerName, placeName,
+                CoopBattleJoinArrival.fromDistance(distanceSu,
+                        CoopAllyReinforceCoordinator.configuredJoinRangeSu()),
+                nowMillis);
+    }
+
+    /**
+     * The 0.7.0-exp.6 live fix: the wire-announced battle with the arrival decision. Same wire
+     * frame as the 0.6.6 entry point — only the distance/place reading is now computed by
+     * {@link CoopBattleJoinArrival} against the player's actual location, so jumping into the
+     * partner's system turns the far banner into a usable join (or names the real distance when the
+     * fight is still too far away) and speaks + logs the arrival once.
+     */
+    public boolean onPartnerBattleStarted(String partnerPlayerId, String partnerName,
+                                          String placeName,
+                                          CoopBattleJoinArrival.Decision reach, long nowMillis) {
         String partner = partnerPlayerId == null ? "" : partnerPlayerId.trim();
         if (partner.isEmpty()) {
             return false;
@@ -338,22 +360,41 @@ public final class CoopBattleJoinPromptBridge {
             return false;
         }
         this.partnerPlayerId = partner;
-        boolean inRange = CoopAllyReinforceCoordinator.isWithinJoinRange(
-                distanceSu, CoopAllyReinforceCoordinator.configuredJoinRangeSu());
+        boolean inRange = reach != null && reach.joinable();
+        boolean nowInLocalSystem = reach != null && reach.sameSystem();
+        boolean arrived = !raised && nowInLocalSystem && !wireBattleInLocalSystem;
         boolean rangeChanged = prompt.availableInRange(inRange);
         raisedFromWire = true;
-        if (!raised && !rangeChanged) {
-            // The wire repeats this frame at campaign rate; the banner is already right.
-            return false;
-        }
+        wireBattleInLocalSystem = nowInLocalSystem;
         if (raised) {
             promptRaisedAtMillis = nowMillis;
         }
-        speakNow(inRange
-                        ? "Кооп: " + partnerLabel(partnerName) + " воюет в " + placeLabel(placeName)
-                                + ". Можно вступить (флагман / весь флот) или смотреть."
-                        : rangeReasonLine(partnerName, placeName, distanceSu),
-                true);
+        if (!raised && !arrived && !rangeChanged) {
+            // The wire repeats this frame at campaign rate; the banner is already right.
+            return false;
+        }
+        if (raised || arrived) {
+            speakNow(inRange
+                            ? "Кооп: " + partnerLabel(partnerName) + " воюет в " + placeLabel(placeName)
+                                    + ". Можно вступить (флагман / весь флот) или смотреть."
+                            : rangeReasonLine(partnerName, placeName, reach),
+                    true);
+        } else {
+            speakNow(inRange
+                            ? "Кооп: бой рядом — можно вступить."
+                            : rangeReasonLine(partnerName, placeName, reach),
+                    !inRange);
+        }
+        CoopLog.info(CoopBattleJoinPromptBridge.class, "Coop battle join: partner=" + partner
+                + " place=\"" + placeLabel(placeName) + "\""
+                + " sameSystem=" + nowInLocalSystem
+                + " distanceSu=" + (reach != null && reach.distanceKnown()
+                        ? String.valueOf(Math.round(reach.distanceSu())) : "unknown")
+                + " joinable=" + inRange
+                + " raised=" + raised
+                + " arrived=" + arrived
+                + " rangeChanged=" + rangeChanged
+                + " state=" + prompt.state());
         return true;
     }
 
@@ -374,6 +415,7 @@ public final class CoopBattleJoinPromptBridge {
         String was = prompt.partnerName();
         boolean changed = prompt.onBattleEnded();
         raisedFromWire = false;
+        wireBattleInLocalSystem = false;
         partnerPlayerId = "";
         if (changed) {
             speakNow(was.isEmpty() ? "Кооп: бой закончился."
@@ -400,6 +442,19 @@ public final class CoopBattleJoinPromptBridge {
                     .append(" su), подлети ближе.");
         }
         return line.toString();
+    }
+
+    /**
+     * The same sentence against the arrival decision: unknown distance means the fight is in
+     * another system (or its system is unknown), a known distance means the player is in the
+     * fight's system but farther than {@code coop.allyJoinRange}.
+     */
+    private String rangeReasonLine(String partnerName, String placeName,
+                                   CoopBattleJoinArrival.Decision reach) {
+        if (reach == null || !reach.distanceKnown()) {
+            return rangeReasonLine(partnerName, placeName, Float.NaN);
+        }
+        return rangeReasonLine(partnerName, placeName, reach.distanceSu());
     }
 
     private static String partnerLabel(String name) {
@@ -500,6 +555,7 @@ public final class CoopBattleJoinPromptBridge {
         battleLastSeenAtMillis = 0L;
         partnerPlayerId = "";
         raisedFromWire = false;
+        wireBattleInLocalSystem = false;
         return changed;
     }
 
@@ -512,6 +568,7 @@ public final class CoopBattleJoinPromptBridge {
         lastLocationKey = "";
         partnerPlayerId = "";
         raisedFromWire = false;
+        wireBattleInLocalSystem = false;
     }
 
     // ---- world scan ----------------------------------------------------------------------------
