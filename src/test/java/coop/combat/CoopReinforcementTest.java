@@ -82,6 +82,68 @@ class CoopReinforcementTest {
         assertNull(CoopReinforcement.resolve("", "", roster));
     }
 
+    // ---- local hulls and id spaces --------------------------------------------------------------
+
+    @Test
+    void aHullIdFallbackPrefersADeployableSiblingOverALiveOne() {
+        List<CoopReinforcement.Candidate> roster = List.of(
+                hull("m-1", "hammerhead", true, false, false, false),
+                hull("m-2", "hammerhead", false, false, false, false));
+
+        assertEquals("m-2", CoopReinforcement.resolve("rebuilt", "hammerhead", roster).memberId(),
+                "with two Hammerheads the live one must not swallow the request for the second");
+    }
+
+    @Test
+    void aLocalHullWhoseMemberIdIsNotInTheCampaignFleetResolvesByHullId() {
+        List<CoopReinforcement.Candidate> roster = List.of(
+                hull("camp-shirt", "apogee", true, false, false, false),
+                hull("camp-2", "hammerhead", false, false, false, false));
+
+        CoopReinforcement.Candidate local = CoopReinforcement.resolveLocalDeploy(
+                "arena-projected-77", "hammerhead", roster, CoopAllyDeployFilter.Mode.COMBAT,
+                java.util.Set.of());
+
+        assertEquals("camp-2", local.memberId(),
+                "the arena's projected member id is not a campaign id; the hull class is the bridge");
+        assertEquals("hammerhead", local.hullId());
+    }
+
+    @Test
+    void aLocalArenaMarkerFallsBackToTheNextDeployableCampaignHull() {
+        List<CoopReinforcement.Candidate> roster = List.of(
+                hull("camp-1", "apogee", true, false, false, false),
+                hull("camp-2", "hammerhead", false, false, false, false));
+
+        CoopReinforcement.Candidate local = CoopReinforcement.resolveLocalDeploy(
+                "arena-marker", "hound", roster, CoopAllyDeployFilter.Mode.COMBAT,
+                java.util.Set.of());
+
+        assertEquals("camp-2", local.memberId(),
+                "a marker the player did not own still becomes a real reinforcement they do own");
+        assertNull(CoopReinforcement.resolveLocalDeploy("arena-marker", "hound", List.of(),
+                CoopAllyDeployFilter.Mode.COMBAT, java.util.Set.of()),
+                "an empty roster has nothing to ask for");
+    }
+
+    @Test
+    void aCampaignHullIsLiveWhenTheStreamNamesItsShipNameOrItsIdWasSettled() {
+        List<CoopReinforcement.LiveHull> live = List.of(
+                new CoopReinforcement.LiveHull("mirror-engine-id-9", "apogee", "ISS Laika"));
+
+        assertTrue(CoopReinforcement.isCampaignHullLive("campaign-id-1", "apogee", "ISS Laika",
+                live, java.util.Set.of()),
+                "mirror ids differ from campaign ids; the ship name closes the gap");
+        assertTrue(CoopReinforcement.isCampaignHullLive("campaign-id-1", "apogee", "ISS Laika",
+                List.of(), java.util.Set.of("campaign-id-1")),
+                "a settled verdict marks the campaign hull itself");
+        assertTrue(CoopReinforcement.isCampaignHullLive("mirror-engine-id-9", "apogee", "",
+                live, java.util.Set.of()));
+        assertFalse(CoopReinforcement.isCampaignHullLive("campaign-id-2", "hammerhead",
+                "ISS Other", live, java.util.Set.of()),
+                "a different hull and name is not live");
+    }
+
     // ---- the authority's latch ------------------------------------------------------------------
 
     @Test

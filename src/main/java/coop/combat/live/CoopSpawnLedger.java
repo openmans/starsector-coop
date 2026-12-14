@@ -328,6 +328,21 @@ public final class CoopSpawnLedger {
         return out;
     }
 
+    /**
+     * The spawn frames of every hull this arena still holds, for the reinforcement roster: the
+     * stream names authority mirror ids, so the hull id and ship name are what let the client
+     * recognise its own campaign hull among them.
+     */
+    public List<ShipSpawn> liveSpawns() {
+        List<ShipSpawn> out = new ArrayList<>();
+        for (Entry entry : entries.values()) {
+            if (entry.live && !entry.gone && entry.spawn != null) {
+                out.add(entry.spawn);
+            }
+        }
+        return out;
+    }
+
     /** When the next retry for this hull is due, or 0 when there is nothing to retry. */
     long nextAttemptAtMillis(int netId) {
         Entry entry = entries.get(netId);

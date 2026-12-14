@@ -153,6 +153,19 @@ public final class CoopReinforcement {
         }
     }
 
+    /**
+     * One hull that is live in the client's arena, as the authority's spawn stream named it. The
+     * stream speaks in authority mirror ids, not in this player's campaign fleet ids; the hull id
+     * and ship name are what let the client recognise one of its own campaign hulls in it.
+     */
+    public record LiveHull(String memberId, String hullId, String shipName) {
+        public LiveHull {
+            memberId = memberId == null ? "" : memberId.trim();
+            hullId = hullId == null ? "" : hullId.trim();
+            shipName = shipName == null ? "" : shipName.trim();
+        }
+    }
+
     /** One request or verdict on the wire. */
     public record Request(String battleId, String memberId, String hullId, State state, Reason reason) {
         public Request {
@@ -264,13 +277,129 @@ public final class CoopReinforcement {
             }
         }
         if (!hull.isEmpty()) {
+            Candidate first = null;
             for (Candidate candidate : roster) {
-                if (candidate != null && hull.equals(candidate.hullId())) {
+                if (candidate == null || !hull.equals(candidate.hullId())) {
+                    continue;
+                }
+                if (first == null) {
+                    first = candidate;
+                }
+                // Several ships of one class: prefer one that is still deployable over the first
+                // row, or a request for the second Hammerhead resolves to the live first one and
+                // the authority answers ALREADY_PRESENT for a hull the player does not have in
+                // the fight.
+                if (!candidate.live() && !candidate.dead() && !candidate.mothballed()) {
+                    return candidate;
+                }
+            }
+            return first;
+        }
+        return null;
+    }
+
+    /**
+     * The hull a local deployment in the client's arena should ask the authority for.
+     *
+     * <p>The arena's own hulls are projected fleet members made by the engine ({@code
+     * CoopLiveCombatClient.buildSyncedMember}) or the arena's marker; their fleet member ids are
+     * not this player's campaign fleet ids, so matching only the member id missed every one of
+     * them and the hull stayed on the caller's screen only. The order here is:
+     *
+     * <ol>
+     *   <li>the member id, when the ids happen to be the same (an older peer or a hull spawned from
+     *       the campaign fleet);</li>
+     *   <li>the hull id, picking a hull of that class that is not already live, dead, mothballed
+     *       or in flight;</li>
+     *   <li>the next deployable hull of the fleet, so a locally deployed arena marker/dummy still
+     *       turns into a real reinforcement both players can see instead of a silent local ship.</li>
+     * </ol>
+     */
+    public static Candidate resolveLocalDeploy(String localMemberId, String localHullId,
+                                               List<Candidate> roster,
+                                               CoopAllyDeployFilter.Mode mode,
+                                               Set<String> inFlight) {
+        if (roster == null || roster.isEmpty()) {
+            return null;
+        }
+        String member = clean(localMemberId);
+        if (!member.isEmpty()) {
+            for (Candidate candidate : roster) {
+                if (candidate != null && member.equals(candidate.memberId())) {
                     return candidate;
                 }
             }
         }
-        return null;
+        String hull = clean(localHullId);
+        if (!hull.isEmpty()) {
+            String chosenByHull = null;
+            for (Candidate candidate : roster) {
+                if (candidate == null || candidate.memberId().isEmpty()
+                        || !hull.equals(candidate.hullId())) {
+                    continue;
+                }
+                chosenByHull = candidate.memberId();
+                if (offerable(candidate, mode, inFlight)) {
+                    return candidate;
+                }
+            }
+            if (chosenByHull != null) {
+                // The class exists in the fleet, but every hull of it is live/dead/etc.: hand the
+                // caller the first one so it can name the reason instead of silently skipping.
+                return resolve("", hull, roster);
+            }
+        }
+        return next(roster, mode, inFlight);
+    }
+
+    /**
+     * Whether a campaign fleet hull is already represented in the fight.
+     *
+     * <p>The spawn stream names authority mirror member ids, which are freshly created engine ids
+     * and never equal to this player's campaign fleet ids. Recognising a live hull therefore also
+     * matches the streamed ship name (and a streamed member id when one does match). A hull that
+     * was granted/settled through a verdict is matched by its campaign id, which is the id the
+     * request carried.
+     */
+    public static boolean isCampaignHullLive(String memberId, String hullId, String shipName,
+                                             List<LiveHull> live, Set<String> settled) {
+        String member = clean(memberId);
+        String name = clean(shipName);
+        if (member.isEmpty()) {
+            return false;
+        }
+        if (settled != null && settled.contains(member)) {
+            return true;
+        }
+        if (live == null) {
+            return false;
+        }
+        for (LiveHull hull : live) {
+            if (hull == null) {
+                continue;
+            }
+            if (member.equals(hull.memberId())) {
+                return true;
+            }
+            if (!name.isEmpty() && name.equals(hull.shipName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean offerable(Candidate candidate, CoopAllyDeployFilter.Mode mode,
+                                     Set<String> inFlight) {
+        CoopAllyDeployFilter.Mode effectiveMode =
+                mode == null ? CoopAllyDeployFilter.Mode.COMBAT : mode;
+        if (candidate.memberId().isEmpty() || candidate.live() || candidate.dead()
+                || candidate.mothballed()) {
+            return false;
+        }
+        if (candidate.civilian() && CoopAllyDeployFilter.keepsCivilianHulls(effectiveMode)) {
+            return false;
+        }
+        return inFlight == null || !inFlight.contains(candidate.memberId());
     }
 
     /**

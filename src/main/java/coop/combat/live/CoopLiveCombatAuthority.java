@@ -227,6 +227,8 @@ public final class CoopLiveCombatAuthority {
     private long nextSpawnAuditAtMillis;
     /** One diagnostic line per battle: what the mirror roster looked like against what the engine has. */
     private boolean discoveryDiagnosticsLogged;
+    /** True once the initial deploy's hulls have been discovered; later admissions are mid-battle. */
+    private boolean discoverySettled;
     /** And one more the moment the first remote-owned hull is actually matched. */
     private boolean firstOwnedShipLogged;
     /** Wall clock of the authority's first combat frame, for the "nobody matched" warning. */
@@ -509,6 +511,7 @@ public final class CoopLiveCombatAuthority {
         clientsWithInit.clear();
         rejoinedAsObserver.clear();
         discoveryDiagnosticsLogged = false;
+        discoverySettled = false;
         firstOwnedShipLogged = false;
         battleStartedAtMillis = 0L;
         noOwnedShipsWarned = false;
@@ -556,6 +559,11 @@ public final class CoopLiveCombatAuthority {
         if (allShips == null || allShips.isEmpty()) {
             return List.of();
         }
+        // The first discovery pass is the initial deploy. Any hull admitted after that entered the
+        // battle mid-fight (a vanilla reinforcement, a modded spawn): advertised with its own line
+        // so a live log shows the announcement and the client's "mid-battle hull" line matches it.
+        boolean midBattlePass = discoverySettled;
+        discoverySettled = true;
         // The gate describes exactly one battle: a different battle id starts it from nothing, and
         // an id that is already open keeps its own table (R13: two battles may be live at once).
         spawnGate.beginBattle(battleId);
@@ -613,6 +621,15 @@ public final class CoopLiveCombatAuthority {
                         + (memberId.isEmpty() ? "<unknown>" : memberId)
                         + " hull=" + (safeHullId(ship).isEmpty() ? "<unknown>" : safeHullId(ship))
                         + " netId=" + netId + " source=reinforce");
+            }
+            if (midBattlePass) {
+                CoopLog.info(CoopLiveCombatAuthority.class,
+                        "Coop live combat: mid-battle hull announced member="
+                                + (memberId.isEmpty() ? "<unknown>" : memberId)
+                                + " hull=" + (safeHullId(ship).isEmpty() ? "<unknown>" : safeHullId(ship))
+                                + " name=\"" + safeShipName(ship) + "\" owner=" + owner
+                                + " netId=" + netId
+                                + " source=" + admission.source().logName());
             }
             if (!fighter && owner == 0) {
                 owner0NonFighter++;
